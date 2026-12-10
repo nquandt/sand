@@ -1486,6 +1486,107 @@ reads. Until each broker on a shared engine runs recipe 25, an older broker stil
 - A mount of an existing volume checks the driver and the options (`checkExistingVolume`); the upgrade note gives the
   command that lists the old volumes.
 
+## BuildKit in a sandbox (design, 2026-12-10)
+
+The goal: a plain `docker build`, `docker buildx build` and `docker compose build` work in a sandbox with BuildKit
+(`RUN --mount=type=cache|secret|ssh`, heredocs, `COPY --link`, parallel stages, `# syntax=` frontends), with the
+security of today: no privileged or insecure steps, no host network, the egress of each step and pull through the
+egress of the sandbox, no access to the images or the build cache of other sandboxes, images in the namespace of the
+sandbox, CPU, memory and disk limits, and one behavior on the Docker backend and on Azure.
+
+Facts (checked 2026-12-10):
+
+- The classic builder is deprecated since Docker Engine 23, with no removal date; `DOCKER_BUILDKIT=0` "will no longer
+  be possible in a future release" (docs.docker.com/engine/deprecated). Thus the classic builder is not a base to keep.
+- buildx v0.39.1 (2026-11-19) is the current release; BuildKit v0.35.2 (2026-12-10) is the current release, with fixes
+  for advisories about malicious clients and build contexts (github.com/moby/buildkit/releases).
+- The buildx `remote` driver connects to an existing buildkitd, also with `docker-container://<container>`, which runs
+  `buildctl dial-stdio` through `docker exec`; `default-load=true` loads the result into the engine with
+  `docker load` (docs.docker.com/build/builders/drivers/remote).
+- Rootless buildkitd (moby/buildkit `docs/rootless.md`, v0.35.2): it needs the seccomp, AppArmor and system paths
+  confinement off, or `--oci-worker-no-process-sandbox` instead of the system paths (then a step can kill or ptrace
+  the buildkitd of its container); the network mode of the steps is always the network namespace of buildkitd
+  ("host"); Ubuntu 24.04 needs `kernel.apparmor_restrict_unprivileged_userns=0` on the host.
+- buildkitd refuses the entitlements `security.insecure` and `network.host` unless `insecure-entitlements` lists them
+  (off by default).
+
+### Decision: option A, a rootless buildkitd per sandbox, made by the broker
+
+The broker of each sandbox makes, on first use, one BuildKit container for the sandbox, on the engine it already
+uses. The code is the broker, so the Docker backend and Azure (the broker on the Docker host) are the same.
+
+- **The container.** `moby/buildkit:v0.35.2-rootless` pinned by digest (overridable with `SAND_BROKER_BUILDKIT_IMAGE`).
+  Engine name `sand-builder-<id>`, a name that the agent cannot make (as `sand-socket-<id>`). Label `sand.builder=<id>`,
+  no `sand.broker` (the agent does not list, prune, stop or exec into it) and no `sand.sandbox` (`sand list` does not
+  read it as a sandbox). On the sandbox network (internal when the egress is not open), with the proxy variables of the
+  sandbox in its environment, so the pulls of buildkitd (`FROM`, frontends) and the steps go through the egress of the
+  sandbox. The CPU, memory and process limits of the sandbox. No privilege, no added capabilities.
+- **The confinement.** A seccomp profile of Sand: the default profile of moby (docker-v29.10.1) and the calls that
+  rootless BuildKit needs for its user and mount namespaces (`mount`, `umount2`, `pivot_root`, `setns`,
+  `sethostname`, the new mount API). `unshare` and `clone` are allowed only without `CLONE_NEWNET`: a step cannot make
+  a network namespace (the kernel attack surface of nf_tables and of virtual network devices stays closed), and
+  steps share the network of buildkitd, the sandbox network. `apparmor=unconfined` only on an engine with AppArmor.
+  buildkitd runs `--oci-worker-no-process-sandbox --oci-worker-net=host`, with no insecure entitlements: buildkitd
+  itself refuses `security.insecure` and `network.host`.
+- **The control is the container, not the gRPC.** The broker does not read the BuildKit requests; it does not need to.
+  Each request is served by the buildkitd of the sandbox, in a container that has only what the sandbox has. A step
+  that escapes into buildkitd (kill, ptrace) is in the same container: the same network, limits, egress and cache.
+- **The client.** The base image has buildx. The sandbox has a builder `sand` (the `remote` driver,
+  `docker-container://sand-builder`, `default-load=true`) as the default. The broker maps the name `sand-builder` to
+  `sand-builder-<id>` and allows on it only an inspect and an exec of exactly `buildctl dial-stdio` (and the start,
+  resize and inspect of that exec). The connection is the exec stream that the broker already serves (on Azure through
+  the tunnel): no new port or route.
+- **Images.** `default-load` sends the image to `POST /images/load`. The broker now allows a load: it reads the tar
+  stream, rewrites the names of `manifest.json` and `index.json` into the namespace of the sandbox (`sand.invalid/<id>/`,
+  "Image names"), refuses a reserved name, links or odd entries at those names, `..` paths and a compressed archive,
+  and passes the layers on as they are. `docker load` works with the same rewrite.
+- **Cache.** The cache is in the volume `sand-builder-<id>`, of one sandbox. `docker buildx prune` prunes it.
+  `POST /build/prune` on the engine stays refused, with a hint to `docker buildx prune`.
+- **Disk.** buildkitd garbage collects at a cap (`--oci-worker-gc-keepstorage`, 10 GB by default,
+  `SAND_BROKER_BUILDKIT_KEEP_MB`). The local volume driver has no hard quota: the cap is a target, as for the volumes
+  of the agent.
+- **Lifecycle.** The broker makes or starts the builder at the first `sand-builder` request, and makes it again when
+  its configuration changes (a label with a hash of the image, network and limits). The Docker backend stops it with
+  the sandbox, removes the container with a placement and the volume with the sandbox. On Azure the Docker host goes
+  with the sandbox; the idle count of the Docker host counts only the containers of the agent.
+- **The classic builder** stays for `DOCKER_BUILDKIT=0`, with its policy, until Docker removes it.
+
+### Refused
+
+- `--allow security.insecure` and `--allow network.host` (refused by buildkitd, no insecure entitlements), and
+  `RUN --network=host` (the "host" of the builder is the sandbox network: no host network).
+- A buildx `docker-container` or `kubernetes` builder: a container with privilege or with seccomp off is refused by
+  the broker as before; the message names the builder `sand`.
+- `/grpc` and `/session` (the BuildKit of the engine) and `POST /build?version=2`: refused, with a hint to the builder
+  `sand`.
+- A remote builder that the agent reaches on the network (`tcp://`): allowed by the egress of the sandbox, as any
+  other network service; it is not a way around the egress.
+
+### Rejected options
+
+- **B, the BuildKit of the engine, with the broker in the gRPC stream.** The cache mount IDs come from the frontend
+  inside the engine, so a `--mount=type=cache,id=x` of two sandboxes is one cache on a shared engine (the Docker
+  backend), and the broker cannot rewrite them; the steps run on the network of the engine host, not the sandbox
+  network; entitlements and exports are in gRPC messages. Safe on Azure alone (one engine per sandbox), not at parity.
+- **The broker translates `/session`, the engine keeps the `docker` driver.** buildkitd has no `moby` exporter, and the
+  translation is large and fragile.
+- **The buildx `docker-container` driver, as is.** It needs a privileged container or seccomp off, made by the agent.
+- **A rootful privileged buildkitd per sandbox.** An escape from a step on the Docker backend is root in the virtual
+  machine of Docker Desktop of the person.
+- **BuildKit's proxy network (`proxyNetwork`, new in 2026).** It intercepts TLS with an injected authority; the
+  rootless behavior is not clear yet. A later option for the egress of steps.
+
+### Limits
+
+- `FROM <an image built in this sandbox>` does not resolve with a remote builder (buildkitd does not read the engine
+  images): use a multi-stage Dockerfile or a registry.
+- A loaded image has no `sand.broker` label: `docker image prune` (label filter) does not remove it; `docker rmi`
+  does.
+- The builder image is pulled by the engine: on Azure in mode `deny` the pull fails, and the build gets a `sand:`
+  message.
+- Azure needs a POC check after the release: unprivileged user namespaces and AppArmor in the kernel of the Docker
+  host sandbox.
+
 ## Open items
 
 1. The throughput and latency of the exec stream for the tunnel: a first measure with a fake is in "Slice 4:
