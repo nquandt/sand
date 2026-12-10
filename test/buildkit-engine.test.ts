@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerSettings } from "../src/backends/docker.ts";
 import { builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
+import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
 const MITM_HOST = "auth.docker.io";
@@ -23,8 +24,15 @@ const root = join(import.meta.dir, "..");
 /** The images of the test, by digest (alpine 3.22, and oven/bun 1.3.14 alpine for the egress proxy). */
 const ALPINE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
 const BUN = "oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0";
-/** The hosts that the egress of sandbox A lets out (allow-list): Docker Hub, and the packages of Alpine. */
-const ALLOW_HOSTS = ["registry-1.docker.io", "auth.docker.io", "production.cloudfront.docker.com", "dl-cdn.alpinelinux.org"];
+/**
+ * The egress allow list of sandbox A: Docker Hub (the content hosts of src/control/feeds.ts, and the other blob hosts
+ * of the Docker allow list: Docker Hub picks one) and the Alpine packages.
+ */
+const ALLOW_HOSTS = [...new Set([
+  "registry-1.docker.io", "auth.docker.io", ...KNOWN_CONTENT_HOSTS["registry-1.docker.io"]!,
+  "production.cloudflare.docker.com", "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+  "dl-cdn.alpinelinux.org",
+])];
 
 interface Result {
   code: number;

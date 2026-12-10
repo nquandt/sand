@@ -59,7 +59,8 @@ export const KNOWN_CONTENT_HOSTS: Readonly<Record<string, readonly string[]>> = 
   "pypi.org": ["files.pythonhosted.org"],
   "nuget.pkg.github.com": ["nugetregistryv2prod.blob.core.windows.net"],
   "npm.pkg.github.com": ["pkg-npm.githubusercontent.com"],
-  "registry-1.docker.io": ["auth.docker.io", "production.cloudfront.docker.com"],
+  // The blobs: a redirect to CloudFront, then to S3 (seen 2026-12-10 by the BuildKit job of CI).
+  "registry-1.docker.io": ["auth.docker.io", "production.cloudfront.docker.com", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com"],
   "ghcr.io": ["pkg-containers.githubusercontent.com"],
 };
 
