@@ -22,7 +22,7 @@ This page lists configuration from `src/cli/main.ts`, `src/control/serve.ts` and
 | `azure.region` | The Azure region. | Unset. |
 | `azure.image` | The default Azure disk image. | `sand-base` |
 | `profile` | The default profile of `sand new`. | Unset; no profile. |
-| `profiles.<name>` | A profile: `backend`, `image`, `harness`, `env`, `mcpServers`, `feeds` (feed names of the control plane's catalog, added to the defaults of `sand new`; see [package feeds](package-feeds.md)). Sand ignores the old key `credentials` (removed in 0.12.0). See [MCP servers](mcp.md#profiles). | Empty. |
+| `profiles.<name>` | A profile: `backend`, `image`, `harness`, `env`, `mcpServers`, `feeds` (deprecated, removed in the next release: feed names of the control plane's catalog; they change only the public feeds, a sandbox gets the feeds with a credential without them; see [package feeds](package-feeds.md#52-who-gets-which-feed)). Sand ignores the old key `credentials` (removed in 0.12.0). See [MCP servers](mcp.md#profiles). | Empty. |
 
 `SAND_AZURE_SUBSCRIPTION`, `SAND_AZURE_RESOURCE_GROUP`, `SAND_AZURE_GROUP` and `SAND_AZURE_REGION` override the matching `azure` values.
 
@@ -83,8 +83,8 @@ The `SAND_CONTROL_TOKEN` and `SAND_AZURE_TOKEN` values are credentials. Do not c
 | `--profile <name>` | Uses the defaults of a profile of `config.json`. A flag wins. | The `profile` of `config.json`. |
 | `--no-profile` | Uses no profile. | — |
 | `--mcp <server>=<JSON entry>` | Adds an MCP server to the sandbox. Repeat for more. See [MCP servers](mcp.md). | No extra servers. |
-| `--feed <name>` | Adds a package feed of the control plane's catalog. Repeat for more. It needs a control plane. See [package feeds](package-feeds.md). | The `feeds` of the profile and the catalog's defaults. |
-| `--no-default-feeds` | Leaves out the feeds with `default: true` of the catalog. | The defaults apply. |
+| `--feed <name>` | Deprecated (a warning; removed in the next release). Adds a public feed of the control plane's catalog; a feed with a credential needs no selection. See [package feeds](package-feeds.md#52-who-gets-which-feed). | The `feeds` of the profile and the catalog's defaults. |
+| `--no-default-feeds` | Deprecated (a warning; removed in the next release). Leaves out the public feeds with `default: true` of the catalog. | The defaults apply. |
 
 The credentials mode of a Docker sandbox has no option: it follows the control plane address. With a control plane at an `https://` address, the credentials are outside the sandbox; with no control plane or an `http://` one (the development of sand), they are inside. Azure control-plane sandboxes use credentials outside the sandbox always. The option `--credentials` was removed in 0.12.0 and gives an error. See [agent identities](agent-identity.md).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { feedNamesProblem, type FeedSelection } from "../contract/feeds.ts";
+import { feedNamesProblem, feedSelectionDeprecation, type FeedSelection } from "../contract/feeds.ts";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -1321,21 +1321,27 @@ export async function main(argv: string[]): Promise<number> {
           console.error(`sand: the profile "${selected.name}" has the key "credentials"; sand ignores it (removed in 0.12.0): the credentials mode follows the control plane address. Remove it: sand profile unset ${selected.name} credentials`);
         }
         values.env = [...Object.entries(profile.env ?? {}).map(([key, value]) => `${key}=${value}`), ...(values.env ?? [])];
-        // The feed selection (docs/package-feeds.md, section 5.2): the profile's feeds and --feed, with the defaults of
-        // the catalog unless --no-default-feeds. No option: the selection of the --fresh source, else the defaults.
+        // The feed selection (docs/package-feeds.md, section 5.2), deprecated: the profile's feeds, --feed and
+        // --no-default-feeds. A sandbox gets each feed with a credential that its owner can use with no selection; the
+        // selection changes only the public feeds, for one more release. No option: the selection of the --fresh source.
         const feedNames = [...new Set([...(profile.feeds ?? []), ...(values.feed ?? [])])];
-        const feeds: FeedSelection | undefined = feedNames.length > 0 || values["no-default-feeds"]
+        const deprecated = feedSelectionDeprecation({ profile: selected && profile.feeds?.length ? selected.name : null, feed: (values.feed ?? []).length > 0, noDefaults: values["no-default-feeds"] === true });
+        if (deprecated) console.error(deprecated);
+        let feeds: FeedSelection | undefined = feedNames.length > 0 || values["no-default-feeds"]
           ? { names: feedNames, defaults: !values["no-default-feeds"] }
           : source?.spec.feeds;
         if (feeds) {
           const problem = feedNamesProblem(feeds.names, "--feed");
           if (problem) throw new SandError("invalid", problem);
-          if (!control) throw new SandError("invalid", 'the feeds of a sandbox need a control plane. Run: sand config control <address>');
-          if (feeds.names.length > 0) {
+          if (!control) {
+            console.error("sand: no control plane, so the feed selection has no effect");
+            feeds = undefined;
+          } else if (feeds.names.length > 0) {
             const known = new Set((await control.feedCatalog()).map((entry) => entry.name));
             const unknown = feeds.names.filter((feed) => !known.has(feed));
             if (unknown.length > 0) {
-              throw new SandError("invalid", `no feed ${unknown.map((feed) => `"${feed}"`).join(", ")} in the catalog of the control plane${known.size ? ` (feeds: ${[...known].join(", ")})` : " (it has no feeds)"}. Run: sand feeds`);
+              console.error(`sand: no feed ${unknown.map((feed) => `"${feed}"`).join(", ")} in the catalog of the control plane; sand leaves ${unknown.length === 1 ? "it" : "them"} out. Run: sand feeds`);
+              feeds = { ...feeds, names: feeds.names.filter((feed) => known.has(feed)) };
             }
           }
         }

@@ -6,7 +6,7 @@ import { profileCommand } from "../src/cli/profiles.ts";
 import { readConfig, selectProfile } from "../src/client/config.ts";
 import { AzureBackend } from "../src/backends/azure.ts";
 import { FakeBackend } from "../src/backends/fake.ts";
-import { feedNamesProblem, feedSelectionProblem } from "../src/contract/feeds.ts";
+import { feedNamesProblem, feedSelectionDeprecation, feedSelectionProblem } from "../src/contract/feeds.ts";
 import { SessionPolicy, sessionPolicyProblem } from "../src/contract/session.ts";
 import { parseAgentSettings } from "../src/control/agents.ts";
 import { catalogView, effectiveFeeds, feedEgressHosts, parseFeedCatalog, routePrefix, unknownIdentityFeeds } from "../src/control/feeds.ts";
@@ -133,38 +133,54 @@ describe("the effective set", () => {
   const person = { agent: null, cloud: true };
   const names = (result: ReturnType<typeof effectiveFeeds>) => result.feeds.map((feed) => [feed.entry.name, feed.credential.owner === "public" ? "public" : `${feed.credential.owner}:${feed.credential.source}`]);
 
-  test("a person's sandbox: the defaults, plus the selection; person before shared, never agent", () => {
-    const result = effectiveFeeds(catalog(), { names: ["contoso-npm", "agent-only", "pypi"], defaults: true }, person, null);
-    expect(names(result)).toEqual([["contoso-npm", "person:azure-devops"], ["pypi", "public"], ["contoso-nuget", "person:azure-devops"], ["nuget", "public"]]);
+  test("a person's sandbox: each feed with a person or shared credential, with no selection; person before shared, never agent", () => {
+    const result = effectiveFeeds(catalog(), null, person, null);
+    expect(names(result)).toEqual([["contoso-nuget", "person:azure-devops"], ["contoso-npm", "person:azure-devops"], ["nuget", "public"]]);
     expect(result.leftOut).toEqual([{ name: "agent-only", reason: "the feed has no credential for a person's sandbox" }]);
-    expect(names(effectiveFeeds(catalog(), null, person, null))).toEqual([["contoso-nuget", "person:azure-devops"], ["nuget", "public"]]);
-    expect(names(effectiveFeeds(catalog(), { names: ["pypi"], defaults: false }, person, null))).toEqual([["pypi", "public"]]);
+    const shared = parseFeedCatalog(JSON.stringify({ gh: { kind: "npm", url: "https://npm.pkg.github.com/", credential: { shared: { secret: "gh-read" } } } }));
+    expect(names(effectiveFeeds(shared, null, person, null))).toEqual([["gh", "shared:secret"]]);
   });
 
-  test("an agent sandbox: only the feeds of its identity (public feeds always); agent on the cloud, else shared", () => {
+  test("an agent sandbox with no selection gets the feeds of its identity; agent on the cloud, else shared", () => {
     const agent = { identity: "agent-a", feeds: ["contoso-nuget", "contoso-npm", "agent-only"] };
-    const selection = { names: ["contoso-npm", "agent-only"], defaults: true };
-    expect(names(effectiveFeeds(catalog(), selection, { agent, cloud: true }, null))).toEqual([
-      ["contoso-npm", "shared:secret"], ["agent-only", "agent:secret"], ["contoso-nuget", "agent:managedIdentity"], ["nuget", "public"],
+    expect(names(effectiveFeeds(catalog(), null, { agent, cloud: true }, null))).toEqual([
+      ["contoso-nuget", "agent:managedIdentity"], ["contoso-npm", "shared:secret"], ["agent-only", "agent:secret"], ["nuget", "public"],
     ]);
-    const local = effectiveFeeds(catalog(), selection, { agent, cloud: false }, null);
+    // Agent Plane sends no selection and no `defaultFeeds`: an empty selection gives the same set.
+    expect(names(effectiveFeeds(catalog(), { names: [], defaults: true }, { agent, cloud: true }, null))).toEqual(names(effectiveFeeds(catalog(), null, { agent, cloud: true }, null)));
+    const local = effectiveFeeds(catalog(), null, { agent, cloud: false }, null);
     expect(names(local)).toEqual([["contoso-npm", "shared:secret"], ["nuget", "public"]]);
     expect(local.leftOut.map((item) => item.reason)).toEqual(["an agent credential serves only a sandbox on the cloud backend", "an agent credential serves only a sandbox on the cloud backend"]);
-    const none = effectiveFeeds(catalog(), selection, { agent: { identity: "agent-b" }, cloud: true }, null);
+    const none = effectiveFeeds(catalog(), null, { agent: { identity: "agent-b" }, cloud: true }, null);
     expect(names(none)).toEqual([["nuget", "public"]]);
     expect(none.leftOut.map((item) => item.reason)).toEqual(Array(3).fill('the identity "agent-b" does not name it in "feeds"'));
   });
 
-  test("the policy of the session only narrows; an unknown name is no error", () => {
+  test("the deprecated selection changes only the public feeds; it never adds or removes a feed with a credential", () => {
+    const agent = { identity: "agent-a", feeds: ["contoso-nuget"] };
+    // A name of a feed with a credential that the identity does not name: still left out.
+    const chosen = effectiveFeeds(catalog(), { names: ["pypi", "agent-only"], defaults: false }, { agent, cloud: true }, null);
+    expect(names(chosen)).toEqual([["contoso-nuget", "agent:managedIdentity"], ["pypi", "public"]]);
+    expect(names(effectiveFeeds(catalog(), { names: ["pypi"], defaults: true }, person, null))).toEqual([
+      ["contoso-nuget", "person:azure-devops"], ["contoso-npm", "person:azure-devops"], ["nuget", "public"], ["pypi", "public"],
+    ]);
+    const gone = effectiveFeeds(catalog(), { names: ["gone"], defaults: true }, person, null);
+    expect(gone.leftOut[0]).toEqual({ name: "gone", reason: "not in the catalog of the deployment" });
+  });
+
+  test("the policy of the session only narrows; [] gives none; an unknown name is no error", () => {
     const result = effectiveFeeds(catalog(), { names: ["pypi"], defaults: true }, person, ["nuget", "not-there"]);
     expect(names(result)).toEqual([["nuget", "public"]]);
-    expect(result.leftOut.map((item) => item.name)).toEqual(["pypi", "contoso-nuget"]);
+    expect(result.leftOut.map((item) => item.name)).toEqual(["contoso-nuget", "contoso-npm", "agent-only", "pypi"]);
     expect(names(effectiveFeeds(catalog(), null, person, []))).toEqual([]);
+    const agent = { identity: "agent-a", feeds: ["contoso-nuget", "contoso-npm", "agent-only"] };
+    expect(names(effectiveFeeds(catalog(), null, { agent, cloud: true }, ["contoso-npm"]))).toEqual([["contoso-npm", "shared:secret"]]);
+    expect(names(effectiveFeeds(catalog(), null, { agent, cloud: true }, []))).toEqual([]);
   });
 
   test("the egress hosts: the host and content hosts of each public feed; only the content hosts of a credentialed feed (its host is a route)", () => {
     const result = effectiveFeeds(catalog(), { names: ["pypi"], defaults: true }, person, null);
-    expect(feedEgressHosts(result.feeds)).toEqual(["pypi.org", "files.pythonhosted.org", "*.blob.core.windows.net", "api.nuget.org", "globalcdn.nuget.org"]);
+    expect(feedEgressHosts(result.feeds)).toEqual(["*.blob.core.windows.net", "api.nuget.org", "globalcdn.nuget.org", "pypi.org", "files.pythonhosted.org"]);
   });
 });
 
@@ -262,7 +278,7 @@ describe("the control plane", () => {
     expect(JSON.stringify(answer.body)).not.toContain("feeds-npm-pat");
   });
 
-  test("a create keeps the selection; an unknown name is refused; the feeds route shows the effective set", async () => {
+  test("a create keeps the deprecated selection; an unknown name is refused; the feeds route shows the effective set", async () => {
     const refused = await api("POST", "/v1/sandboxes", { name: "web", spec: { feeds: { names: ["nope"], defaults: true } } });
     expect(refused.status).toBe(400);
     expect(refused.body.error.message).toContain('no feed "nope"');
@@ -277,16 +293,21 @@ describe("the control plane", () => {
     expect(feeds.body).toEqual({
       selection: { names: ["pypi"], defaults: false },
       feeds: [{ name: "pypi", kind: "pypi", url: "https://pypi.org/simple/", credential: { owner: "public" }, rules: [], egressHosts: ["pypi.org", "files.pythonhosted.org"], configure: false }],
-      leftOut: [],
+      // The feeds with a credential do not depend on the selection: this control plane cannot serve them.
+      leftOut: [
+        { name: "contoso-nuget", reason: "this control plane has no Azure DevOps login (SAND_AZURE_DEVOPS_ORGS)" },
+        { name: "contoso-npm", reason: "this control plane has no Azure DevOps login (SAND_AZURE_DEVOPS_ORGS)" },
+        { name: "agent-only", reason: "the feed has no credential for a person's sandbox" },
+      ],
       policy: null,
     });
-    // No selection: the defaults of the catalog.
+    // No selection: the public defaults of the catalog, and each feed with a person credential.
     const plain = (await api("POST", "/v1/sandboxes", { name: "other" })).body.sandbox.sandboxId as string;
     const defaults = (await api("GET", `/v1/sandboxes/${plain}/feeds`)).body;
     expect(defaults.selection).toEqual({ names: [], defaults: true });
     // This control plane has no Azure DevOps login: the feed of the person's login is left out, with the reason.
     expect(defaults.feeds.map((item: { name: string }) => item.name)).toEqual(["nuget"]);
-    expect(defaults.leftOut).toEqual([{ name: "contoso-nuget", reason: "this control plane has no Azure DevOps login (SAND_AZURE_DEVOPS_ORGS)" }]);
+    expect(defaults.leftOut.map((item: { name: string }) => item.name)).toEqual(["contoso-nuget", "contoso-npm", "agent-only"]);
     expect((await api("GET", "/v1/sandboxes/sbx_none/feeds")).status).toBe(404);
   });
 
@@ -336,5 +357,18 @@ describe("the profile key feeds", () => {
     expect(config.profiles?.work?.feeds).toEqual(["contoso-nuget", "pypi"]);
     expect(selectProfile(config, "work")!.profile.feeds).toEqual(["contoso-nuget", "pypi"]);
     expect(() => selectProfile({ profiles: { bad: { feeds: "pypi" as never } } }, "bad")).toThrow('the profile "bad": "feeds"');
+  });
+});
+
+describe("the deprecated feed selection", () => {
+  test("a warning names each part used, never an error", () => {
+    expect(feedSelectionDeprecation({ profile: null, feed: false, noDefaults: false })).toBeNull();
+    const one = feedSelectionDeprecation({ profile: null, feed: true, noDefaults: false })!;
+    expect(one).toStartWith("sand: --feed is deprecated");
+    expect(one).not.toContain("sand profile unset");
+    const all = feedSelectionDeprecation({ profile: "work", feed: true, noDefaults: true })!;
+    expect(all).toContain('the key "feeds" of the profile "work", --feed, --no-default-feeds are deprecated');
+    expect(all).toContain("only the public feeds");
+    expect(all).toEndWith("sand profile unset work feeds");
   });
 });

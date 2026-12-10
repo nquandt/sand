@@ -122,8 +122,8 @@ async function api(method: string, path: string, body?: unknown, token = "alice"
 }
 
 /** A cloud sandbox with its rules set: the sandbox token (from the rules) and the rules. */
-async function sandbox(feeds: { names: string[]; defaults: boolean } = { names: ["work-npm", "other-team"], defaults: true }) {
-  const id = (await api("POST", "/v1/sandboxes", { name: "web", spec: { feeds } })).body.sandbox.sandboxId as string;
+async function sandbox() {
+  const id = (await api("POST", "/v1/sandboxes", { name: "web" })).body.sandbox.sandboxId as string;
   expect((await api("POST", `/v1/sandboxes/${id}/token`)).status).toBe(201);
   const ref = (await store.getSandbox("id-alice", id))!.cloud!.ref;
   const rules = cloud.rules.get(ref)!;
@@ -140,14 +140,17 @@ function forward(token: string, host: string, target: string, init: { method?: s
 const audits = async (action: string) => (await store.listAudit(100)).filter((event) => event.action === action).map((event) => event.detail as Record<string, unknown>);
 
 describe("the feed rules", () => {
-  test("each prefix of each feed with a credential is a GET/HEAD rule to /feeds/forward; a public feed has none", async () => {
+  test("each prefix of each feed with a credential is a rule for every method to /feeds/forward; a public feed has none", async () => {
     const { rules, token, ref } = await sandbox();
     const feedRules = rules.filter((rule) => rule.forward?.path === "/feeds/forward");
+    // The feeds of the set, then the refusal route of the catalog feed that the sandbox does not get (shared-only). Every
+    // method: Sand answers the methods it does not forward.
     expect(feedRules.map((rule) => [rule.host, rule.path, rule.methods])).toEqual([
-      ["pkgs.dev.azure.com", "/contoso/build/_packaging/internal/npm/*", ["GET", "HEAD"]],
-      ["pkgs.dev.azure.com", "/contoso/other/_packaging/secret/nuget/*", ["GET", "HEAD"]],
-      ["pkgs.dev.azure.com", `${BY_NAME}*`, ["GET", "HEAD"]],
-      ["pkgs.dev.azure.com", `${BY_ID}*`, ["GET", "HEAD"]],
+      ["pkgs.dev.azure.com", `${BY_NAME}*`, undefined],
+      ["pkgs.dev.azure.com", `${BY_ID}*`, undefined],
+      ["pkgs.dev.azure.com", "/contoso/build/_packaging/internal/npm/*", undefined],
+      ["pkgs.dev.azure.com", "/contoso/other/_packaging/secret/nuget/*", undefined],
+      ["pkgs.dev.azure.com", "/contoso/build/_packaging/shared/nuget/*", undefined],
     ]);
     for (const rule of feedRules) {
       expect(rule.headers).toEqual({ authorization: `Bearer ${token}` });
@@ -162,7 +165,7 @@ describe("the feed rules", () => {
       { host: "pkgs.dev.azure.com", path: `${BY_NAME}*`, methods: ["GET", "HEAD"] },
       { host: "pkgs.dev.azure.com", path: `${BY_ID}*`, methods: ["GET", "HEAD"] },
     ]);
-    expect(view.body.leftOut).toEqual([]);
+    expect(view.body.leftOut.map((item: { name: string }) => item.name)).toEqual(["shared-only"]);
   });
 
   test("the local proxy sends a feed request to /feeds/forward with the sandbox token, not the header of the sandbox", async () => {
@@ -173,17 +176,24 @@ describe("the feed rules", () => {
     const out = outgoing(file, match, "https", "pkgs.dev.azure.com", `${BY_ID}v3/flat2/contoso.lib/index.json`, new Headers({ authorization: "Basic c2FuZDpzdG9sZW4=" }));
     expect(out.url).toBe("http://control.test/feeds/forward");
     expect(out.headers.get("authorization")).toBe(`Bearer ${token}`);
-    expect(findRule(file, { host: "pkgs.dev.azure.com", scheme: "https", path: `${BY_ID}v3/flat2/x`, method: "PUT" })).toBeNull();
+    // A write method goes to the control plane too (it answers 405), not to the feed with no credential.
+    expect(findRule(file, { host: "pkgs.dev.azure.com", scheme: "https", path: `${BY_ID}v3/flat2/x`, method: "PUT" })?.forward?.path).toBe("/feeds/forward");
     expect(findRule(file, { host: "pkgs.dev.azure.com", scheme: "https", path: "/contoso/build/_packaging/elsewhere/nuget/v3/index.json", method: "GET" })).toBeNull();
   });
 
   test("a feed with no credential this control plane serves is left out, with the reason", async () => {
-    const { id, rules } = await sandbox({ names: ["shared-only"], defaults: false });
-    expect(rules.some((rule) => rule.forward?.path === "/feeds/forward")).toBe(false);
+    const { id, rules } = await sandbox();
+    // Its prefix is a refusal route: the control plane answers it.
+    expect(rules.some((rule) => rule.path === "/contoso/build/_packaging/shared/nuget/*" && rule.forward?.path === "/feeds/forward")).toBe(true);
     expect((await api("GET", `/v1/sandboxes/${id}/feeds`)).body.leftOut).toEqual([{ name: "shared-only", reason: "this control plane has no managed identity or Key Vault for the credential shared secret (a cloud deployment has them)" }]);
     await makeService({ ado: false });
-    const other = await sandbox({ names: [], defaults: true });
-    expect((await api("GET", `/v1/sandboxes/${other.id}/feeds`)).body.leftOut).toEqual([{ name: "work", reason: "this control plane has no Azure DevOps login (SAND_AZURE_DEVOPS_ORGS)" }]);
+    const other = await sandbox();
+    expect(other.rules.filter((rule) => rule.forward?.path === "/feeds/forward").length).toBe(5);
+    const noLogin = "this control plane has no Azure DevOps login (SAND_AZURE_DEVOPS_ORGS)";
+    expect((await api("GET", `/v1/sandboxes/${other.id}/feeds`)).body.leftOut).toEqual([
+      { name: "work", reason: noLogin }, { name: "work-npm", reason: noLogin }, { name: "other-team", reason: noLogin },
+      { name: "shared-only", reason: "this control plane has no managed identity or Key Vault for the credential shared secret (a cloud deployment has them)" },
+    ]);
   });
 });
 
@@ -244,8 +254,9 @@ describe("/feeds/forward", () => {
 
   test("refused: a feed that is not in the effective set, with a sand: text and one audit row an hour", async () => {
     await login();
-    const { token, id } = await sandbox({ names: [], defaults: false });
-    for (const path of [`${BY_ID}v3/flat2/contoso.lib/index.json`, `${BY_ID}v3/flat2/other/index.json`]) {
+    const { token, id } = await sandbox();
+    // Paths of a feed that the catalog does not have, on the host of the feeds.
+    for (const path of ["/contoso/build/_packaging/elsewhere/nuget/v3/index.json", "/contoso/build/_packaging/elsewhere/npm/registry/x"]) {
       const answer = await forward(token, "pkgs.dev.azure.com", path);
       expect(answer.status).toBe(403);
       const text = await answer.text();
@@ -261,17 +272,40 @@ describe("/feeds/forward", () => {
   });
 
 
-  test("refused: a method other than GET and HEAD", async () => {
+  test("refused: a method other than GET and HEAD gets Sand's own 405, with one audit row for each method", async () => {
     await login();
-    const { token } = await sandbox();
-    for (const method of ["PUT", "POST", "DELETE", "PATCH"]) {
-      const answer = await forward(token, "pkgs.dev.azure.com", `${BY_ID}v3/flat2/contoso.lib/index.json`, { method });
+    const { token, id } = await sandbox();
+    for (const method of ["PUT", "POST", "DELETE", "PATCH", "PUT"]) {
+      const answer = await forward(token, "pkgs.dev.azure.com", `${BY_ID}v3/flat2/contoso.lib/index.json`, { method, headers: { "x-nuget-apikey": "secret-key" } });
       expect(answer.status).toBe(405);
       expect(answer.headers.get("allow")).toBe("GET, HEAD");
-      expect(await answer.text()).toContain(`${method} is not permitted`);
+      const text = await answer.text();
+      expect(text).toStartWith(`sand: The feed "work" is read only in Sand: ${method} is not permitted. Publish is not supported yet.`);
+      expect(text).not.toMatch(/personal access token|\bPAT\b|nuget\.config|\.npmrc/i);
     }
     expect(seen).toEqual([]);
-    expect((await audits("feed.refused")).length).toBe(1);
+    const rows = await audits("feed.refused");
+    // The second PUT within the hour adds no row.
+    expect(rows.map((row) => row.method).sort()).toEqual(["DELETE", "PATCH", "POST", "PUT"]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ sandboxId: id, owner: "id-alice", feed: "work", reason: "method", path: `${BY_ID}v3/flat2/contoso.lib/index.json` });
+      expect(JSON.stringify(row)).not.toContain("secret-key");
+    }
+  });
+
+  test("refused: a feed of the catalog that the sandbox does not get is answered by Sand (403), not by the feed", async () => {
+    await login();
+    const { token, id } = await sandbox();
+    // shared-only: this control plane has no Key Vault, so the sandbox does not get it; its route is a refusal route.
+    for (const method of ["GET", "PUT"]) {
+      const answer = await forward(token, "pkgs.dev.azure.com", "/contoso/build/_packaging/shared/nuget/v3/index.json", { method });
+      expect(answer.status).toBe(403);
+      expect(await answer.text()).toStartWith('sand: This sandbox does not get the package feed "shared-only" (this control plane has no managed identity or Key Vault');
+    }
+    expect(seen).toEqual([]);
+    const rows = await audits("feed.refused");
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ sandboxId: id, owner: "id-alice", feed: "shared-only", reason: "not in the feeds of the sandbox", method: "GET" });
   });
 
   test("refused: a redirect to a host that the feed does not permit, or not https", async () => {

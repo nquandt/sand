@@ -20,6 +20,23 @@ export interface FeedSelection {
   defaults: boolean;
 }
 
+/**
+ * The warning of the deprecated feed selection (0.24.0: the profile key `feeds`, `sand new --feed`,
+ * `--no-default-feeds`), or null when none is used. It is accepted for one more release and then removed: a sandbox
+ * gets each feed with a credential that its owner can use without it, and the project names its feeds in its own
+ * client settings (docs/package-feeds.md, section 5.2).
+ */
+export function feedSelectionDeprecation(used: { profile: string | null; feed: boolean; noDefaults: boolean }): string | null {
+  const parts = [
+    ...(used.profile !== null ? [`the key "feeds" of the profile "${used.profile}"`] : []),
+    ...(used.feed ? ["--feed"] : []),
+    ...(used.noDefaults ? ["--no-default-feeds"] : []),
+  ];
+  if (parts.length === 0) return null;
+  const remove = used.profile !== null ? ` Remove it: sand profile unset ${used.profile} feeds` : "";
+  return `sand: ${parts.join(", ")} ${parts.length === 1 ? "is" : "are"} deprecated and will be removed in the next release. A sandbox gets each package feed with a credential that it may use without a selection; the selection now changes only the public feeds (default: true in the catalog).${remove}`;
+}
+
 /** The most names in one selection or one list. */
 export const MAX_FEED_NAMES = 50;
 

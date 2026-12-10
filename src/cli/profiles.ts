@@ -1,4 +1,4 @@
-import { feedNamesProblem } from "../contract/feeds.ts";
+import { feedNamesProblem, feedSelectionDeprecation } from "../contract/feeds.ts";
 import { editProfile, PROFILE_KEYS, readConfig, useProfile } from "../client/config.ts";
 import { parseEntry, type McpLayerEntry } from "../client/mcp-servers.ts";
 import { SandError } from "../contract/types.ts";
@@ -39,7 +39,7 @@ const HELP = `Use:
   sand profile show [<name>]                one profile as JSON
   sand profile use <name> | --off           set or clear the default profile of "sand new"
   sand profile set <name> <key> <value>     key: ${PROFILE_KEYS.join(", ")}, or env.<VAR>
-                                            feeds: names separated by commas (docs/package-feeds.md)
+                                            feeds (deprecated): names separated by commas (docs/package-feeds.md)
   sand profile unset <name> <key>
   sand profile mcp add <name> <server> <JSON entry>
   sand profile mcp rm <name> <server>
@@ -107,6 +107,7 @@ export function profileCommand(home: string, args: string[], options: { json: bo
         const names = value!.split(",").map((item) => item.trim()).filter(Boolean);
         const problem = feedNamesProblem(names, '"feeds"');
         if (problem) throw new SandError("invalid", problem);
+        console.error(feedSelectionDeprecation({ profile: name, feed: false, noDefaults: false }));
         record[key] = names;
       } else if (action === "set") record[key] = value;
       else delete record[key];

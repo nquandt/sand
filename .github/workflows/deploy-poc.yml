@@ -240,6 +240,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          # For a new Azure login after a disk image (the federated assertion of azure/login lives about 5 minutes,
+          # AADSTS700024): the script logs in again with a new GitHub OIDC token (scripts/deploy-control.ts, githubRelogin).
+          SAND_LOGIN_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          SAND_LOGIN_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
           # Optional (platform ADR 0009): the status endpoint for the platform dashboard. Both or nothing.
           PLATFORM_STATUS_KEY: ${{ secrets.PLATFORM_STATUS_KEY }}
           PLATFORM_DASHBOARD_IDS: ${{ vars.PLATFORM_DASHBOARD_IDS }}

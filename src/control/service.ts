@@ -95,7 +95,7 @@ import { RelayGrants } from "./relay-grants.ts";
 import { RelayLife, type RelayGroup, type RelayLifeOptions } from "./relay-life.ts";
 import { AZURE_AGENT_DEFAULT_LIMITS } from "../backends/azure.ts";
 import type { DockerTunnelOptions } from "./docker-tunnel.ts";
-import { catalogView, effectiveFeeds, feedEgressHosts, feedFor, feedRedirectAllowed, feedRoutes, feedViews, FEED_METHODS, unknownFeeds, type EffectiveFeed, type FeedCatalog } from "./feeds.ts";
+import { catalogFeedFor, catalogView, effectiveFeeds, feedEgressHosts, feedFor, feedMethods, feedRedirectAllowed, feedRefusalRoutes, feedRoutes, feedViews, unknownFeeds, type EffectiveFeed, type FeedCatalog } from "./feeds.ts";
 import { FeedTokenError, type FeedTokens } from "./feed-tokens.ts";
 import { feedSelectionProblem, type FeedCredentialUse, type FeedSelection, type SandboxFeeds } from "../contract/feeds.ts";
 import { callerLabels, labelProblem, matchesLabels, parseLabelFilter, patchLabels, RESERVED_LABEL_PREFIX, type Session, type SessionPolicy } from "../contract/session.ts";
@@ -1685,7 +1685,7 @@ export class ControlPlane {
 
   /**
    * A feed request of a sandbox (docs/package-feeds.md, section 4.1). The egress layer matched a feed route (the real
-   * host, a path prefix of the feed, GET or HEAD) and sent the request here with the sandbox token and the original
+   * host, a path prefix of the feed, any method) and sent the request here with the sandbox token and the original
    * host and target. The service checks that the feed is in the effective set of the sandbox, adds the credential of
    * the owner of the work, sends the request, and streams the answer back. It does not follow a redirect: the client
    * gets it, and fetches a signed content URL with no Sand credential. A refusal is a `sand:` text with no token detail.
@@ -1707,16 +1707,27 @@ export class ControlPlane {
     if (!target) throw new HttpError(400, "invalid", "the request has no valid original host and path");
 
     const method = request.method.toUpperCase();
-    const { feeds } = await this.feedsOf(entry);
+    const { feeds, leftOut } = await this.feedsOf(entry);
     const feed = feedFor(feeds, target.hostname, target.pathname);
     if (!feed) {
-      await this.feedAudit(caller, entry, target.hostname, "feed.refused", { reason: "not in the feeds of the sandbox", host: target.hostname, path: target.pathname, method });
-      return feedRefusal(403, [`sand: This sandbox has no package feed for ${target.hostname}${target.pathname}.`, "sand: Run \"sand feeds <sandbox>\" outside the sandbox to see its feeds.", FEED_GO_AROUND]);
+      // A feed of the catalog that this sandbox does not get (a refusal route), or no feed at all.
+      const known = catalogFeedFor(this.feeds, target.hostname, target.pathname);
+      const why = known ? leftOut.find((item) => item.name === known.name)?.reason : undefined;
+      await this.feedAudit(caller, entry, known?.name ?? target.hostname, "feed.refused", { reason: "not in the feeds of the sandbox", host: target.hostname, path: target.pathname, method });
+      return feedRefusal(403, [
+        known
+          ? `sand: This sandbox does not get the package feed "${known.name}"${why ? ` (${why})` : ""}.`
+          : `sand: This sandbox has no package feed for ${target.hostname}${target.pathname}.`,
+        "sand: Run \"sand feeds <sandbox>\" outside the sandbox to see its feeds.",
+        FEED_GO_AROUND,
+      ]);
     }
     const name = feed.entry.name;
-    if (!(FEED_METHODS as readonly string[]).includes(method)) {
-      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "method", method, path: target.pathname });
-      return feedRefusal(405, [`sand: The feed "${name}" is read only from a sandbox: ${method} is not permitted.`, FEED_GO_AROUND], { allow: FEED_METHODS.join(", ") });
+    const methods = feedMethods(feed.entry);
+    if (!methods.includes(method)) {
+      // Every method on the paths of the feed comes here (the egress rule matches all), so Sand answers, not the feed.
+      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "method", method, path: target.pathname }, method);
+      return feedRefusal(405, [`sand: The feed "${name}" is read only in Sand: ${method} is not permitted. Publish is not supported yet.`, FEED_GO_AROUND], { allow: methods.join(", ") });
     }
     const credential = await this.feedCredential(entry, feed);
     if ("lines" in credential) {
@@ -1790,14 +1801,15 @@ export class ControlPlane {
   }
 
   /** A feed refusal in the audit: at most one row an hour for each sandbox, feed and action (section 4.1). */
-  private async feedAudit(caller: Caller, entry: SandboxEntry, feed: string, action: "feed.refused" | "feed.credential_failed", detail: Record<string, unknown>): Promise<void> {
-    const key = `${entry.userId}/${entry.sandboxId} ${feed} ${action}`;
+  private async feedAudit(caller: Caller, entry: SandboxEntry, feed: string, action: "feed.refused" | "feed.credential_failed", detail: Record<string, unknown>, method = ""): Promise<void> {
+    // A refused method has its own row (an hour for each method), so that a publish try is seen.
+    const key = `${entry.userId}/${entry.sandboxId} ${feed} ${action} ${method}`;
     const now = this.now().getTime();
     const last = this.feedAudits.get(key);
     if (last !== undefined && now - last < FEED_AUDIT_EVERY_MS) return;
     if (this.feedAudits.size >= 10_000) this.feedAudits.clear();
     this.feedAudits.set(key, now);
-    await this.audit(caller, action, { sandboxId: entry.sandboxId, feed, ...detail });
+    await this.audit(caller, action, { sandboxId: entry.sandboxId, owner: entry.userId, ...(entry.identity ? { identity: entry.identity } : {}), feed, ...detail });
   }
 
   /**
@@ -4973,9 +4985,11 @@ export class ControlPlane {
     }
     rules.push(...relay);
     // The feed routes (docs/package-feeds.md, section 4.1): the real host and path prefix of each feed with a credential,
-    // GET and HEAD only, to /feeds/forward. Other methods do not match: in mode "open" they go out with no credential.
-    for (const route of feedRoutes(feeds)) {
-      rules.push({ host: route.host, path: route.path, methods: route.methods, headers: bearer, forward: { host: control.host, scheme, path: "/feeds/forward" } });
+    // every method, to /feeds/forward. The control plane forwards GET and HEAD and answers the other methods itself. A
+    // feed of the catalog that the sandbox does not get has the same route, and the control plane refuses it: the client
+    // never gets the uncredentialed answer of the feed service.
+    for (const route of [...feedRoutes(feeds), ...feedRefusalRoutes(this.feeds, feeds)]) {
+      rules.push({ host: route.host, path: route.path, headers: bearer, forward: { host: control.host, scheme, path: "/feeds/forward" } });
     }
     return rules;
   }

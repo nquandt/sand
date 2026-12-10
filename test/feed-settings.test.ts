@@ -113,6 +113,22 @@ test("connectSandbox writes the feed settings of the sandbox, and the hint says 
   expect(files.files.get(NUGET_CONFIG_PATH)).toBe('<?xml version="1.0" encoding="utf-8"?>\n<configuration>\n  <packageSources>\n  </packageSources>\n</configuration>\n');
 });
 
+test("configure is off by default: a feed with no configure gets no settings file", async () => {
+  const { parseFeedCatalog, feedViews, effectiveFeeds } = await import("../src/control/feeds.ts");
+  const catalog = parseFeedCatalog(JSON.stringify({
+    work: { kind: "nuget", url: work.url, credential: { person: "azure-devops" } },
+    "work-npm": { kind: "npm", url: npmWork.url, credential: { person: "azure-devops" } },
+    npmjs: { kind: "npm", url: "https://registry.npmjs.org/", public: true, default: true },
+  }));
+  const views = feedViews(effectiveFeeds(catalog, null, { agent: null, cloud: true }, null).feeds);
+  expect(views.map((view) => [view.name, view.configure])).toEqual([["work", false], ["work-npm", false], ["npmjs", false]]);
+  const files = new Files();
+  await connectSandbox(files, control({ selection: { names: [], defaults: true }, feeds: views, leftOut: [], policy: null }), { id: "sb1", name: "demo" });
+  expect(files.files.has(NUGET_CONFIG_PATH)).toBe(false);
+  expect(files.files.has(NPMRC_PATH)).toBe(false);
+  expect(HANDOFF_HINT).toContain("use the project's own feed settings");
+});
+
 test("connectSandbox with a control plane before the feeds (404) or with no feed route writes no feed settings", async () => {
   for (const answer of [new SandError("not_found", "no such path"), null]) {
     const files = new Files();

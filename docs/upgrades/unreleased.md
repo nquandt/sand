@@ -31,6 +31,19 @@ Behaviour changes for the agent in a sandbox:
 - `docker network create` takes only the options mtu, icc and the interface prefix, no subnet and no IPAM driver.
 - A volume with driver options or another driver, made before recipe 24, is no longer mounted.
 
+Package feeds (`docs/package-feeds.md`, section 5.2): a sandbox gets each feed with a credential that its owner can
+use, with no selection. Check the catalog before the deploy:
+
+- A person's sandbox now gets every feed with a `person` or `shared` credential (before: only the selected ones and
+  those with `default: true`). An agent sandbox gets the feeds that its identity names in `identities[].feeds`.
+  To limit a session, use `policy.feeds`.
+- `default: true` matters only for a public feed. `configure` stays opt-in: set `configure: true` only for a feed
+  whose client settings Sand must write; else the project's own `nuget.config` or `.npmrc` names the feed.
+- The profile key `feeds`, `sand new --feed` and `--no-default-feeds` are deprecated (a warning; they change only
+  the public feeds). Remove them from the profiles: `sand profile unset <profile> feeds`.
+- The workflow `deploy-poc.yml` gives the Deploy step `SAND_LOGIN_CLIENT_ID` and `SAND_LOGIN_TENANT_ID` (the same
+  secrets or variables as `azure/login`). A fork with its own workflow adds them to log in again after a disk image.
+
 ## The deploy
 
 The usual command.
