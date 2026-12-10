@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+## 0.25.0
+
 - Change (package feeds, `docs/package-feeds.md` section 5.2): Sand only makes the authentication of a feed possible; the project names its feeds in its own `nuget.config` or `.npmrc` with the real URLs. The selection level of the effective set is gone for the feeds with a credential: an agent sandbox gets the feeds of the catalog that its identity names in `identities[].feeds` (an Agent Plane sandbox with no selection got none before), and a person's sandbox gets each feed with a `person` or `shared` credential. The policy of the session still narrows (`[]`: none; not set: no limit). A public feed opens its egress hosts in `deny` and `allow-list` when it has `default: true`, as before. `default` has no effect on a feed with a credential.
 - Deprecated: the profile key `feeds`, `sand new --feed` and `--no-default-feeds` (and `sandbox.new.feeds`/`defaultFeeds` of the session API). They are still accepted, with a warning in the CLI, and change only the public feeds; they go in the next release. A name that the catalog does not have is now a warning of the CLI (left out), not an error.
 - Change (package feeds): `configure` stays opt-in (default `false`): Sand writes no `NuGet.Config` and no `.npmrc` for a feed without `configure: true`. The Sand block of `CLAUDE.md` and `AGENTS.md` now says to use the project's own feed settings with the real URLs and no credential, and never to look for a token.

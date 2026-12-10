@@ -28,7 +28,7 @@
     },
     "apps/sand-web": {
       "name": "sand-web",
-      "version": "0.24.0",
+      "version": "0.25.0",
       "dependencies": {
         "@sand/client-core": "workspace:*",
         "@sand/ui-session": "workspace:*",
@@ -52,11 +52,11 @@
     },
     "packages/client-core": {
       "name": "@sand/client-core",
-      "version": "0.24.0",
+      "version": "0.25.0",
     },
     "packages/contract": {
       "name": "@sand/contract",
-      "version": "0.24.0",
+      "version": "0.25.0",
     },
     "packages/entra": {
       "name": "@sand/entra",
@@ -79,7 +79,7 @@
     },
     "packages/ui-session": {
       "name": "@sand/ui-session",
-      "version": "0.24.0",
+      "version": "0.25.0",
       "dependencies": {
         "@pierre/diffs": "1.7.1",
         "@sand/client-core": "workspace:*",
