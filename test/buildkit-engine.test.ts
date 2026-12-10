@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
-import { BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
+import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
@@ -302,9 +302,13 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(built.err).toContain('building with "sand" instance using remote driver');
     const images = await docker("a", ["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     expect(images.out.split("\n")).toContain(`bk-features-${id}:latest`);
-    // The image of the builder is Sand's: the engine has it, the image list of the sandbox does not.
-    expect((await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE])).code).toBe(0);
-    expect(images.out).not.toContain(BUILDKIT_REPOSITORY);
+    // The image of the builder is Sand's: the engine has it, the image list of the sandbox does not (other images of
+    // the repository, as moby/buildkit:buildx-stable-1 of the runner, can be there).
+    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE])).out;
+    expect(builderId).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const listed = (await docker("a", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
+    expect(listed).not.toContain(builderId);
+    expect(listed).not.toContain(BUILDKIT_DIGEST);
     const ran = await docker("a", ["run", "--rm", `bk-features-${id}`]);
     expect(ran.out, ran.err).toBe("heredoc\ncopied-with-link\ncached");
     // In the engine, the image is in the namespace of the sandbox.
@@ -451,6 +455,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // The names of the builder images in the engine, for the log.
     const names = await engine(["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Tag}} {{.Digest}} {{.ID}}"]);
     console.log(`the builder images of the engine:\n${names.out.split("\n").filter((line) => line.includes("buildkit")).join("\n")}`);
-    expect((await docker("d", ["images", "--all", "--format", "{{.Repository}}"])).out).not.toContain("buildkit");
+    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_LOCAL_IMAGE])).out;
+    const listed = (await docker("d", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
+    expect(listed).not.toContain(builderId);
+    expect(listed).not.toContain("sand-builder.invalid");
   }, 600_000);
 });
