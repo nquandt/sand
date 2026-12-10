@@ -1,0 +1,611 @@
+// BuildKit in a sandbox (docs/docker-design.md, "BuildKit in a sandbox"): the builder of the sandbox (builder.ts),
+// its routes in the broker, `docker load` with the names of the sandbox (load.ts), and the events of the sandbox only.
+// Unit tests, and a fake engine for the request handler. No real engine, no timers.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { connect } from "node:net";
+import { Readable } from "node:stream";
+import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, startBroker, streamError } from "../src/docker-broker/broker.ts";
+import { BUILDER_NAME, BUILDKIT_IMAGE, builderContainer, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
+import { ChunkedBody, ChunkEncoder, entryPath, LengthBody, LoadRefusal, LoadRewriter, rewriteIndex, rewriteManifest } from "../src/docker-broker/load.ts";
+
+const scope: BrokerScope = {
+  sandbox: "s1",
+  network: "sand-box-g1",
+  nanoCpus: 2e9,
+  memoryBytes: 2048 * 1024 * 1024,
+  pidsLimit: 2048,
+  env: { HTTP_PROXY: "http://sand-proxy:3128", HTTPS_PROXY: "http://sand-proxy:3128" },
+};
+
+function refusal(action: () => unknown): Refusal {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof Refusal) return error;
+    throw error;
+  }
+  throw new Error("no refusal");
+}
+
+// == A small tar writer (ustar), for the archives of the tests.
+
+interface Entry {
+  name: string;
+  data?: string | Buffer;
+  type?: string;
+  linkname?: string;
+  /** A PAX header with these records before the entry. */
+  pax?: Record<string, string>;
+  /** A GNU long name header ("L") before the entry. */
+  longName?: string;
+  /** A wrong checksum. */
+  badChecksum?: boolean;
+}
+
+function header(name: string, size: number, type: string, linkname = "", badChecksum = false): Buffer {
+  const block = Buffer.alloc(512);
+  block.write(name.slice(0, 100), 0, "latin1");
+  block.write("0000644\0", 100, "latin1");
+  block.write("0000000\0", 108, "latin1");
+  block.write("0000000\0", 116, "latin1");
+  block.write(`${size.toString(8).padStart(11, "0")}\0`, 124, "latin1");
+  block.write("00000000000\0", 136, "latin1");
+  block.write(type, 156, "latin1");
+  block.write(linkname, 157, "latin1");
+  block.write("ustar\0", 257, "latin1");
+  block.write("00", 263, "latin1");
+  block.fill(0x20, 148, 156);
+  let sum = 0;
+  for (const byte of block) sum += byte;
+  if (badChecksum) sum += 1;
+  block.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "latin1");
+  return block;
+}
+
+function padded(data: Buffer): Buffer {
+  return Buffer.concat([data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+}
+
+function paxData(records: Record<string, string>): Buffer {
+  return Buffer.from(
+    Object.entries(records)
+      .map(([key, value]) => {
+        const body = ` ${key}=${value}\n`;
+        let length = body.length + 1;
+        while (`${length}${body}`.length !== length) length = `${length}${body}`.length;
+        return `${length}${body}`;
+      })
+      .join(""),
+  );
+}
+
+function tar(entries: Entry[], end = true): Buffer {
+  const parts: Buffer[] = [];
+  for (const entry of entries) {
+    if (entry.pax) {
+      const data = paxData(entry.pax);
+      parts.push(header("PaxHeader", data.length, "x"), padded(data));
+    }
+    if (entry.longName) {
+      const data = Buffer.from(`${entry.longName}\0`);
+      parts.push(header("././@LongLink", data.length, "L"), padded(data));
+    }
+    const data = typeof entry.data === "string" ? Buffer.from(entry.data) : (entry.data ?? Buffer.alloc(0));
+    parts.push(header(entry.name, data.length, entry.type ?? "0", entry.linkname, entry.badChecksum), padded(data));
+  }
+  if (end) parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+}
+
+/** The entries of a tar: name, type and data (no PAX or long names: the rewriter writes plain headers). */
+function untar(archive: Buffer): { name: string; type: string; data: Buffer }[] {
+  const entries: { name: string; type: string; data: Buffer }[] = [];
+  let offset = 0;
+  let longName: string | undefined;
+  while (offset + 512 <= archive.length) {
+    const block = archive.subarray(offset, offset + 512);
+    if (block.every((byte) => byte === 0)) break;
+    const name = block.subarray(0, 100).toString("latin1").replace(/\0.*$/s, "");
+    const size = Number.parseInt(block.subarray(124, 136).toString("latin1").replace(/\0.*$/s, "").trim() || "0", 8);
+    const type = String.fromCharCode(block[156]!);
+    const data = archive.subarray(offset + 512, offset + 512 + size);
+    offset += 512 + size + ((512 - (size % 512)) % 512);
+    if (type === "L") {
+      longName = data.toString("latin1").replace(/\0.*$/s, "");
+      continue;
+    }
+    if (type === "x") continue;
+    entries.push({ name: longName ?? name, type, data: Buffer.from(data) });
+    longName = undefined;
+  }
+  return entries;
+}
+
+/** The archive through the rewriter, in pieces of `step` bytes: the output, or the refusal. */
+async function rewrite(archive: Buffer, step = archive.length): Promise<Buffer> {
+  const rewriter = new LoadRewriter("s1");
+  const chunks: Buffer[] = [];
+  rewriter.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const done = new Promise<void>((resolve, reject) => {
+    rewriter.on("end", resolve);
+    rewriter.on("error", reject);
+  });
+  for (let offset = 0; offset < archive.length; offset += step) rewriter.write(archive.subarray(offset, offset + step));
+  rewriter.end();
+  await done;
+  return Buffer.concat(chunks);
+}
+
+async function rewriteRefusal(archive: Buffer): Promise<string> {
+  try {
+    await rewrite(archive);
+  } catch (error) {
+    if (error instanceof LoadRefusal) return error.message;
+    throw error;
+  }
+  throw new Error("no refusal");
+}
+
+const LAYER = Buffer.alloc(3000, 7);
+const MANIFEST = JSON.stringify([{ Config: "blobs/sha256/c", RepoTags: ["app:1", "ghcr.io/org/tool:2"], Layers: ["blobs/sha256/l"] }]);
+const INDEX = JSON.stringify({
+  schemaVersion: 2,
+  manifests: [
+    { mediaType: "application/vnd.oci.image.manifest.v1+json", digest: "sha256:m", size: 1, annotations: { "io.containerd.image.name": "docker.io/library/app:1", "org.opencontainers.image.ref.name": "1" } },
+    { mediaType: "application/vnd.oci.image.manifest.v1+json", digest: "sha256:n", size: 1, annotations: { "org.opencontainers.image.ref.name": "web:2" } },
+    { mediaType: "application/vnd.oci.image.manifest.v1+json", digest: "sha256:o", size: 1 },
+  ],
+});
+
+describe("BuildKit: the builder container", () => {
+  test("the builder: the sandbox network, the limits, the proxy variables, a volume, no privilege, its labels", () => {
+    const body = builderContainer(scope, DEFAULT_BUILDER, false);
+    const host = body.HostConfig as Record<string, unknown>;
+    expect(body.Image).toBe(BUILDKIT_IMAGE);
+    expect(BUILDKIT_IMAGE).toMatch(/^moby\/buildkit@sha256:[0-9a-f]{64}$/);
+    expect(body.Cmd).toEqual(["--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", "--oci-worker-gc-keepstorage=5120,0,10240"]);
+    expect(body.Env).toEqual(["HTTP_PROXY=http://sand-proxy:3128", "HTTPS_PROXY=http://sand-proxy:3128"]);
+    expect(host).toMatchObject({ NetworkMode: "sand-box-g1", NanoCpus: 2e9, Memory: scope.memoryBytes, MemorySwap: scope.memoryBytes, PidsLimit: 2048 });
+    expect(host.Mounts).toEqual([{ Type: "volume", Source: "sand-builder-s1", Target: "/home/user/.local/share/buildkit" }]);
+    for (const field of ["Privileged", "CapAdd", "Devices", "PidMode", "UsernsMode", "CgroupParent", "Binds"]) expect(host[field]).toBeUndefined();
+    const security = host.SecurityOpt as string[];
+    expect(security).toHaveLength(1);
+    expect(security[0]!.startsWith("seccomp={")).toBe(true);
+    expect(security.some((option) => /unconfined/.test(option) && !option.startsWith("seccomp="))).toBe(false);
+    expect(body.Labels).toEqual({ [LABEL_BUILDER]: "s1", [LABEL_BUILDER_CONFIG]: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect((body.Labels as Record<string, string>)[LABEL_BROKER]).toBeUndefined();
+    // AppArmor: only an engine with AppArmor gets the option (its default profile refuses the mounts).
+    expect((builderContainer(scope, DEFAULT_BUILDER, true).HostConfig as Record<string, unknown>).SecurityOpt).toContain("apparmor=unconfined");
+  });
+
+  test("the hash of the settings changes with the network, the limits and the image", () => {
+    const config = (body: Record<string, unknown>) => (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
+    const base = config(builderContainer(scope, DEFAULT_BUILDER, false));
+    expect(config(builderContainer(scope, DEFAULT_BUILDER, false))).toBe(base);
+    expect(config(builderContainer({ ...scope, network: "sand-box-g2" }, DEFAULT_BUILDER, false))).not.toBe(base);
+    expect(config(builderContainer({ ...scope, memoryBytes: 1 }, DEFAULT_BUILDER, false))).not.toBe(base);
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: "x@sha256:1" }, false))).not.toBe(base);
+  });
+
+  test("the seccomp profile: the default of the engine, mounts, and namespaces but no network namespace", () => {
+    const profile = builderSeccomp() as { defaultAction: string; syscalls: { names: string[]; action: string; args?: unknown[]; includes?: unknown; excludes?: unknown }[] };
+    expect(profile.defaultAction).toBe("SCMP_ACT_ERRNO");
+    const allowedAlways = (name: string) => profile.syscalls.some((rule) => rule.names.includes(name) && rule.action === "SCMP_ACT_ALLOW" && !rule.args?.length && !rule.includes);
+    for (const name of ["mount", "umount2", "pivot_root", "setns", "sethostname", "fsopen", "open_tree"]) expect(allowedAlways(name)).toBe(true);
+    // unshare and clone: never with no condition; the Sand rules mask CLONE_NEWNET.
+    for (const name of ["unshare", "clone", "clone3", "bpf", "perf_event_open", "keyctl", "ptrace_attach_unknown"]) expect(allowedAlways(name)).toBe(false);
+    const sand = profile.syscalls.filter((rule) => (rule.names.includes("unshare") || rule.names.includes("clone")) && !rule.includes);
+    for (const rule of sand.filter((rule) => !rule.excludes || !(rule.excludes as { caps?: unknown }).caps)) {
+      expect(rule.args).toEqual([{ index: 0, value: 0x40000000, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }]);
+    }
+    expect(sand.filter((rule) => rule.names.includes("unshare") && rule.action === "SCMP_ACT_ALLOW")).toHaveLength(1);
+    // The vendored default is not changed by a call.
+    expect((builderSeccomp() as { syscalls: unknown[] }).syscalls.length).toBe(profile.syscalls.length);
+  });
+
+  test("an exec in the builder: only buildctl dial-stdio, as buildx sends it", () => {
+    const exec = builderExec({ User: "", Privileged: false, Tty: false, AttachStdin: true, AttachStderr: true, AttachStdout: true, Detach: false, DetachKeys: "", Env: null, WorkingDir: "", Cmd: ["buildctl", "dial-stdio"] });
+    expect(exec).toMatchObject({ AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: false });
+    expect((exec.Cmd as string[]).slice(0, 2)).toEqual(["sh", "-c"]);
+    expect((exec.Cmd as string[])[2]).toEndWith("exec buildctl dial-stdio");
+    for (const spec of [
+      { Cmd: ["sh"] },
+      { Cmd: ["buildctl", "dial-stdio", "--addr", "tcp://x"] },
+      { Cmd: ["buildctl"] },
+      { Cmd: "buildctl dial-stdio" },
+      { Cmd: ["buildctl", "dial-stdio"], User: "0" },
+      { Cmd: ["buildctl", "dial-stdio"], Privileged: true },
+      { Cmd: ["buildctl", "dial-stdio"], Env: ["BUILDKIT_HOST=tcp://x"] },
+      { Cmd: ["buildctl", "dial-stdio"], WorkingDir: "/" },
+      { Cmd: ["buildctl", "dial-stdio"], Tty: true },
+    ]) {
+      expect(() => builderExec(spec)).toThrow("buildctl dial-stdio");
+    }
+  });
+});
+
+describe("BuildKit: the routes of the builder", () => {
+  test("sand-builder: an inspect, the logs and a checked exec reach the builder of the sandbox", () => {
+    expect(planRequest(scope, "GET", "/v1.47/containers/sand-builder/json", undefined)).toMatchObject({ target: "/v1.47/containers/sand-builder-s1/json", builder: "inspect", owned: [] });
+    expect(planRequest(scope, "GET", "/containers/sand-builder/logs?stdout=1", undefined)).toMatchObject({ target: "/containers/sand-builder-s1/logs?stdout=1", builder: "logs" });
+    const exec = planRequest(scope, "POST", "/containers/sand-builder/exec", { Cmd: ["buildctl", "dial-stdio"], AttachStdin: true });
+    expect(exec).toMatchObject({ target: "/containers/sand-builder-s1/exec", builder: "exec", json: true });
+    expect((exec.body!.Cmd as string[])[0]).toBe("sh");
+  });
+
+  test("each other request on sand-builder, and a container named sand-builder, is refused", () => {
+    for (const [method, target, body] of [
+      ["POST", "/containers/sand-builder/exec", { Cmd: ["sh"] }],
+      ["POST", "/containers/sand-builder/stop", undefined],
+      ["POST", "/containers/sand-builder/kill", undefined],
+      ["POST", "/containers/sand-builder/start", undefined],
+      ["DELETE", "/containers/sand-builder", undefined],
+      ["POST", "/containers/sand-builder/update", { Memory: 1 }],
+      ["GET", "/containers/sand-builder/archive?path=/", undefined],
+      ["PUT", "/containers/sand-builder/archive?path=/", undefined],
+      ["POST", "/containers/sand-builder/attach", undefined],
+      ["GET", "/containers/sand-builder/export", undefined],
+      ["POST", "/containers/sand-builder/commit", undefined],
+    ] as const) {
+      const error = refusal(() => planRequest(scope, method, target, body as Record<string, unknown> | undefined));
+      expect([target, error.status]).toEqual([target, 403]);
+      expect(error.message).toStartWith("sand: ");
+    }
+    for (const target of ["/containers/create?name=sand-builder", "/containers/create?name=%2Fsand-builder", "/containers/web/rename?name=sand-builder"]) {
+      expect(refusal(() => planRequest(scope, "POST", target, { Image: "alpine" })).status).toBe(409);
+    }
+    // The engine name of the builder is not a name of the agent: it gets the prefix of the sandbox.
+    expect(planRequest(scope, "GET", "/containers/sand-builder-s1/json", undefined).owned).toEqual([{ kind: "container", ref: "sand-s1-sand-builder-s1" }]);
+  });
+
+  test("a buildx docker-container builder (privileged) is refused with the name of the builder sand", () => {
+    const error = refusal(() => planRequest(scope, "POST", "/containers/create?name=buildx_buildkit_x0", { Image: "moby/buildkit:buildx-stable-1", HostConfig: { Privileged: true } }));
+    expect(error.status).toBe(403);
+    expect(error.message).toContain('builder "sand"');
+  });
+});
+
+describe("BuildKit: docker load with the names of the sandbox", () => {
+  test("manifest.json and index.json: the names go into the namespace", () => {
+    expect(JSON.parse(rewriteManifest("s1", Buffer.from(MANIFEST)).toString())[0].RepoTags).toEqual(["sand.invalid/s1/app:1", "sand.invalid/s1/ghcr.io/org/tool:2"]);
+    const index = JSON.parse(rewriteIndex("s1", Buffer.from(INDEX)).toString());
+    expect(index.manifests[0].annotations).toEqual({ "io.containerd.image.name": "sand.invalid/s1/app:1", "org.opencontainers.image.ref.name": "1" });
+    // A ref name with no image name: the engine reads it as the name.
+    expect(index.manifests[1].annotations).toEqual({ "io.containerd.image.name": "sand.invalid/s1/web:2", "org.opencontainers.image.ref.name": "2" });
+    expect(index.manifests[2].annotations).toBeUndefined();
+    expect(index.schemaVersion).toBe(2);
+  });
+
+  test("a name under sand.invalid, a digest only, a name that is not valid: refused", () => {
+    for (const name of ["sand.invalid/s2/app:1", "SAND.INVALID/s2/app:1", "app@sha256:" + "a".repeat(64), "Not Valid", ""]) {
+      expect(() => rewriteManifest("s1", Buffer.from(JSON.stringify([{ RepoTags: [name] }])))).toThrow(LoadRefusal);
+    }
+    expect(() => rewriteIndex("s1", Buffer.from(JSON.stringify({ manifests: [{ annotations: { "io.containerd.image.name": "sand.invalid/s2/x:1" } }] })))).toThrow(LoadRefusal);
+    expect(() => rewriteManifest("s1", Buffer.from("{}"))).toThrow(LoadRefusal);
+  });
+
+  test("an archive: the layers go as they are, the names change, repositories goes; any split of the stream", async () => {
+    const archive = tar([
+      { name: "blobs/", type: "5" },
+      { name: "blobs/sha256/l", data: LAYER },
+      { name: "legacy/layer.tar", type: "2", linkname: "../blobs/sha256/l" },
+      { name: "index.json", data: INDEX },
+      { name: "manifest.json", data: MANIFEST },
+      { name: "oci-layout", data: '{"imageLayoutVersion":"1.0.0"}' },
+      { name: "repositories", data: '{"app":{"1":"x"}}' },
+    ]);
+    const whole = await rewrite(archive);
+    for (const step of [1, 7, 511, 512, 513, 4096]) expect((await rewrite(archive, step)).equals(whole)).toBe(true);
+    const entries = untar(whole);
+    expect(entries.map((entry) => entry.name)).toEqual(["blobs/", "blobs/sha256/l", "legacy/layer.tar", "index.json", "manifest.json", "oci-layout"]);
+    expect(entries[1]!.data.equals(LAYER)).toBe(true);
+    expect(JSON.parse(entries[4]!.data.toString())[0].RepoTags).toEqual(["sand.invalid/s1/app:1", "sand.invalid/s1/ghcr.io/org/tool:2"]);
+    expect(JSON.parse(entries[3]!.data.toString()).manifests[0].annotations["io.containerd.image.name"]).toBe("sand.invalid/s1/app:1");
+    expect(whole.length % 512).toBe(0);
+  });
+
+  test("long names: a PAX path and a GNU long name are read (also for manifest.json)", async () => {
+    const long = `blobs/${"d".repeat(120)}/layer`;
+    const archive = tar([
+      { name: "short", pax: { path: long }, data: LAYER },
+      { name: "x", longName: "manifest.json", data: MANIFEST },
+      { name: "y", pax: { path: "./index.json" }, data: INDEX },
+    ]);
+    const entries = untar(await rewrite(archive));
+    expect(entries.map((entry) => entry.name)).toEqual(["short", "manifest.json", "index.json"]);
+    expect(JSON.parse(entries[1]!.data.toString())[0].RepoTags[0]).toBe("sand.invalid/s1/app:1");
+    expect(JSON.parse(entries[2]!.data.toString()).manifests[1].annotations["io.containerd.image.name"]).toBe("sand.invalid/s1/web:2");
+  });
+
+  test("refused: compressed, links or twice at a name file, absolute paths, '..', a wrong checksum, sparse files", async () => {
+    const plain = tar([{ name: "manifest.json", data: MANIFEST }]);
+    expect(await rewriteRefusal(Buffer.concat([Buffer.from([0x1f, 0x8b, 8, 0, 0, 0]), plain]))).toContain("decompress");
+    expect(await rewriteRefusal(Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 0]), plain]))).toContain("decompress");
+    expect(await rewriteRefusal(tar([{ name: "manifest.json", type: "2", linkname: "evil.json" }]))).toContain("not a plain file");
+    expect(await rewriteRefusal(tar([{ name: "./index.json", type: "1", linkname: "x" }]))).toContain("not a plain file");
+    expect(await rewriteRefusal(tar([{ name: "manifest.json", data: MANIFEST }, { name: "./manifest.json", data: "[]" }]))).toContain("twice");
+    expect(await rewriteRefusal(tar([{ name: "/etc/passwd", data: "x" }]))).toContain("absolute");
+    expect(await rewriteRefusal(tar([{ name: "a/../../x", data: "x" }]))).toContain("..");
+    expect(await rewriteRefusal(tar([{ name: "x", pax: { path: "../manifest.json" }, data: "x" }]))).toContain("..");
+    expect(await rewriteRefusal(tar([{ name: "a", data: "x", badChecksum: true }]))).toContain("checksum");
+    expect(await rewriteRefusal(tar([{ name: "a", type: "S", data: "x" }]))).toContain("sparse");
+    expect(await rewriteRefusal(tar([{ name: "a", pax: { "GNU.sparse.map": "0,1" }, data: "x" }]))).toContain("sparse");
+    expect(await rewriteRefusal(tar([{ name: "manifest.json", data: JSON.stringify([{ RepoTags: ["sand.invalid/s2/x:1"] }]) }]))).toContain("sand.invalid");
+    expect(await rewriteRefusal(tar([{ name: "a", data: "x".repeat(1000) }], false).subarray(0, 700))).toContain("middle");
+    expect(entryPath("./a//b/")).toBe("a/b");
+  });
+
+  test("the body of the request: a length, chunks, and the chunks again", async () => {
+    const collect = async (stream: NodeJS.ReadableStream, input: Buffer[]) => {
+      const chunks: Buffer[] = [];
+      const done = new Promise<void>((resolve, reject) => {
+        stream.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+        stream.on("end", resolve);
+        stream.on("error", reject);
+      });
+      for (const part of input) (stream as unknown as NodeJS.WritableStream).write(part);
+      await done;
+      return Buffer.concat(chunks).toString();
+    };
+    expect(await collect(new LengthBody(5), [Buffer.from("ab"), Buffer.from("cdefg")])).toBe("abcde");
+    const chunked = Buffer.from("3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n");
+    expect(await collect(new ChunkedBody(), [...chunked].map((byte) => Buffer.from([byte])))).toBe("abcde");
+    const encoder = new ChunkEncoder();
+    const out = collect(encoder, [Buffer.from("abc")]);
+    encoder.end();
+    expect(await out).toBe("3\r\nabc\r\n0\r\n\r\n");
+  });
+});
+
+describe("isolation: the events and the disk use of other sandboxes", () => {
+  const event = (sandbox: string | null, name: string) =>
+    `${JSON.stringify({ Type: "container", Action: "start", Actor: { ID: "c", Attributes: { name, image: `sand.invalid/${sandbox ?? "x"}/app:1`, ...(sandbox ? { [LABEL_BROKER]: sandbox } : {}) } } })}\n`;
+
+  test("an event goes only with the label of the sandbox, without the namespace; any split of the stream", () => {
+    const stream = event("s1", "sand-s1-web") + event("s2", "sand-s2-db") + event(null, "other") + "not json\n" + event("s1", "sand-s1-api");
+    const run = (step: number) => {
+      const filter = new LineFilter("s1", ownEvent("s1", LABEL_BROKER));
+      const parts: Buffer[] = [];
+      for (let offset = 0; offset < stream.length; offset += step) parts.push(filter.push(Buffer.from(stream.slice(offset, offset + step))));
+      parts.push(filter.end());
+      return Buffer.concat(parts).toString();
+    };
+    const whole = run(stream.length);
+    for (const step of [1, 5, 64]) expect(run(step)).toBe(whole);
+    const lines = whole.trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines.map((line) => line.Actor.Attributes.name)).toEqual(["sand-s1-web", "sand-s1-api"]);
+    expect(lines[0].Actor.Attributes.image).toBe("app:1");
+    expect(whole).not.toContain("s2");
+  });
+
+  test("the HTTP answer of /events: chunked, filtered", async () => {
+    const body = event("s1", "mine") + event("s2", "theirs");
+    const answer = `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`;
+    const stream = new NamespaceStream("s1", ownEvent("s1", LABEL_BROKER));
+    const out: Buffer[] = [];
+    stream.on("data", (chunk: Buffer) => out.push(chunk));
+    const done = new Promise((resolve) => stream.on("end", resolve));
+    Readable.from([Buffer.from(answer)]).pipe(stream);
+    await done;
+    const text = Buffer.concat(out).toString();
+    expect(text).toContain('"name":"mine"');
+    expect(text).not.toContain("theirs");
+  });
+
+  test("the events get the label filter of the sandbox; the disk use of the engine is refused", () => {
+    const plan = planRequest(scope, "GET", `/events?filters=${encodeURIComponent(JSON.stringify({ label: ["sand.broker=s2"], type: ["container"] }))}`, undefined);
+    const filters = JSON.parse(new URL(plan.target, "http://x").searchParams.get("filters")!);
+    // The labels of a filter all apply: the label of another sandbox and of this one match no object.
+    expect(filters.label).toEqual(["sand.broker=s2", "sand.broker=s1"]);
+    for (const target of ["/system/df", "/v1.47/system/df?type=image"]) expect(refusal(() => planRequest(scope, "GET", target, undefined)).status).toBe(403);
+  });
+
+  test("streamError reads the error of a pull", () => {
+    expect(streamError(Buffer.from('{"status":"Pulling"}\n{"errorDetail":{"message":"denied"},"error":"denied"}\n'))).toBe("denied");
+    expect(streamError(Buffer.from('{"status":"Done"}\n'))).toBeNull();
+  });
+});
+
+describe("BuildKit: the request handler with a fake engine", () => {
+  interface Seen {
+    method: string;
+    path: string;
+    search: string;
+    body: Buffer;
+  }
+  const seen: Seen[] = [];
+  /** The builder container of the fake engine (null: none). */
+  let builder: { labels: Record<string, string>; running: boolean } | null = null;
+  let hasImage = false;
+  let pullError: string | null = null;
+  let engine: ReturnType<typeof Bun.serve>;
+  let broker: { close: () => void };
+  let port = 0;
+
+  beforeAll(async () => {
+    engine = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        const url = new URL(request.url);
+        const path = decodeURIComponent(url.pathname.replace(/^\/v[\d.]+\//, "/"));
+        let body: Buffer;
+        try {
+          body = Buffer.from(await request.arrayBuffer());
+        } catch {
+          return new Response("", { status: 400 });
+        }
+        const record = () => seen.push({ method: request.method, path, search: url.search, body });
+        if (path === "/info") return Response.json({ SecurityOptions: ["name=seccomp,profile=builtin"] });
+        if (request.method === "GET" && path === "/containers/sand-builder-s1/json") {
+          if (!builder) return Response.json({ message: "No such container" }, { status: 404 });
+          return Response.json({ Id: "b1", Name: "/sand-builder-s1", Config: { Labels: builder.labels, Env: [] }, State: { Running: builder.running } });
+        }
+        if (request.method === "GET" && path === "/containers/b1/json") {
+          return Response.json({ Id: "b1", Name: "/sand-builder-s1", Config: { Labels: builder?.labels ?? {} } });
+        }
+        if (request.method === "GET" && path === "/containers/c9/json") {
+          return Response.json({ Id: "c9", Name: "/sand-s2-web", Config: { Labels: { [LABEL_BROKER]: "s2" } } });
+        }
+        if (request.method === "GET" && path === `/images/${BUILDKIT_IMAGE}/json`) {
+          return hasImage ? Response.json({ Id: "sha256:bk" }) : Response.json({ message: "No such image" }, { status: 404 });
+        }
+        if (request.method === "GET" && path.startsWith("/exec/") && path.endsWith("/json")) {
+          const id = path.split("/")[2];
+          return Response.json({ ID: id, ContainerID: id === "x1" ? "b1" : "c9", OpenStdin: true });
+        }
+        record();
+        if (path === "/images/create") {
+          if (pullError) return new Response(`{"status":"Pulling"}\n{"errorDetail":{"message":"${pullError}"},"error":"${pullError}"}\n`, { status: 200 });
+          hasImage = true;
+          return new Response('{"status":"Downloaded"}\n', { status: 200 });
+        }
+        if (path === "/volumes/create") return Response.json({ Name: "sand-builder-s1" }, { status: 201 });
+        if (path === "/containers/create") {
+          builder = { labels: JSON.parse(body.toString()).Labels, running: false };
+          return Response.json({ Id: "b1", Warnings: [] }, { status: 201 });
+        }
+        if (path === "/containers/sand-builder-s1/start") {
+          builder!.running = true;
+          return new Response(null, { status: 204 });
+        }
+        if (request.method === "DELETE" && path === "/containers/sand-builder-s1") {
+          builder = null;
+          return new Response(null, { status: 204 });
+        }
+        if (path === "/containers/sand-builder-s1/exec") return Response.json({ Id: "x1" }, { status: 201 });
+        if (path.startsWith("/exec/")) return new Response("dial", { status: 200 });
+        if (path === "/images/load") return new Response(`{"stream":"Loaded image: sand.invalid/s1/app:1\\n"}\n`, { status: 200 });
+        return Response.json({});
+      },
+    });
+    broker = startBroker({ scope, engine: { host: "127.0.0.1", port: engine.port } }, "127.0.0.1:0");
+    port = (await (broker as ReturnType<typeof startBroker>).ready).port!;
+  });
+
+  afterAll(() => {
+    broker.close();
+    engine.stop(true);
+  });
+
+  function send(method: string, path: string, headers: string[], body: string | Buffer = "", raw = false): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const socket = connect({ host: "127.0.0.1", port }, () => {
+        const length = raw ? [] : [`Content-Length: ${Buffer.byteLength(body)}`];
+        socket.write(`${method} ${path} HTTP/1.1\r\nHost: docker\r\n${[...headers, ...length, "Connection: close"].join("\r\n")}\r\n\r\n`);
+        socket.write(body);
+      });
+      const chunks: Buffer[] = [];
+      socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      socket.on("end", () => {
+        const text = Buffer.concat(chunks).toString();
+        const end = text.indexOf("\r\n\r\n");
+        resolve({ status: Number(text.split(" ")[1]), body: text.slice(end + 4) });
+      });
+      socket.on("error", reject);
+    });
+  }
+  const json = ["Content-Type: application/json"];
+  const take = () => seen.splice(0, seen.length).map((entry) => `${entry.method} ${entry.path}${entry.search}`);
+
+  test("the first inspect makes the builder: the pull, the volume, the container, the start; then it is there", async () => {
+    take();
+    const first = await send("GET", "/v1.47/containers/sand-builder/json", []);
+    expect(first.status).toBe(200);
+    expect(JSON.parse(first.body).Name).toBe("/sand-builder");
+    expect(take()).toEqual([
+      `POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`,
+      "POST /volumes/create",
+      "POST /containers/create?name=sand-builder-s1",
+      "POST /containers/sand-builder-s1/start",
+    ]);
+    expect(builder!.labels[LABEL_BUILDER]).toBe("s1");
+    expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+    expect(take()).toEqual([]);
+    // Stopped (the sandbox stopped): a start only.
+    builder!.running = false;
+    expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+    expect(take()).toEqual(["POST /containers/sand-builder-s1/start"]);
+    // Other settings (an older broker made it): made again; the volume stays.
+    builder!.labels = { ...builder!.labels, [LABEL_BUILDER_CONFIG]: "old" };
+    expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+    expect(take()).toEqual(["DELETE /containers/sand-builder-s1?force=1", "POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
+  });
+
+  test("the exec of buildctl dial-stdio: made with the checked command, and its start is of the sandbox", async () => {
+    take();
+    const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+    expect(made.status).toBe(201);
+    expect(JSON.parse(made.body)).toEqual({ Id: "x1" });
+    const [exec] = seen.splice(0, seen.length);
+    expect(exec!.path).toBe("/containers/sand-builder-s1/exec");
+    expect(JSON.parse(exec!.body.toString()).Cmd[2]).toEndWith("exec buildctl dial-stdio");
+    expect((await send("POST", "/exec/x1/start", json, JSON.stringify({ Detach: false }))).status).toBe(200);
+    expect(take()).toEqual(["POST /exec/x1/start"]);
+    // An exec of a container of another sandbox: no.
+    expect((await send("POST", "/exec/x2/start", json, JSON.stringify({ Detach: false }))).status).toBe(404);
+    // Another command in the builder: refused before the engine.
+    const refused = await send("POST", "/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["sh"] }));
+    expect(refused.status).toBe(403);
+    expect(take()).toEqual([]);
+  });
+
+  test("an image that the engine cannot pull: a clear message", async () => {
+    take();
+    builder = null;
+    hasImage = false;
+    pullError = "connection refused";
+    const answer = await send("GET", "/containers/sand-builder/json", []);
+    expect(answer.status).toBe(502);
+    expect(JSON.parse(answer.body).message).toBe(`sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`);
+    expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
+    pullError = null;
+  });
+
+  test("docker load: the engine gets the archive with the names of the sandbox, chunked; the answer has the short names", async () => {
+    take();
+    const archive = tar([
+      { name: "blobs/sha256/l", data: LAYER },
+      { name: "manifest.json", data: MANIFEST },
+    ]);
+    const answer = await send("POST", "/v1.47/images/load?quiet=1", ["Content-Type: application/x-tar"], archive);
+    expect(answer.status).toBe(200);
+    expect(answer.body).toContain("Loaded image: app:1");
+    const [load] = seen.splice(0, seen.length);
+    expect(`${load!.path}${load!.search}`).toBe("/images/load?quiet=1");
+    const entries = untar(load!.body);
+    expect(entries[0]!.data.equals(LAYER)).toBe(true);
+    expect(JSON.parse(entries[1]!.data.toString())[0].RepoTags).toEqual(["sand.invalid/s1/app:1", "sand.invalid/s1/ghcr.io/org/tool:2"]);
+    // A chunked request body (the Docker CLI streams the archive).
+    const chunked = Buffer.concat([Buffer.from(`${archive.length.toString(16)}\r\n`), archive, Buffer.from("\r\n0\r\n\r\n")]);
+    const again = await send("POST", "/images/load", ["Content-Type: application/x-tar", "Transfer-Encoding: chunked"], chunked, true);
+    expect(again.status).toBe(200);
+    expect(JSON.parse(untar(seen.splice(0, seen.length)[0]!.body)[1]!.data.toString())[0].RepoTags[0]).toBe("sand.invalid/s1/app:1");
+  });
+
+  test("docker load of a refused archive: a sand: message, and the engine loads nothing", async () => {
+    take();
+    const archive = tar([
+      { name: "blobs/sha256/l", data: LAYER },
+      { name: "manifest.json", data: JSON.stringify([{ RepoTags: ["sand.invalid/s2/theirs:1"] }]) },
+    ]);
+    const answer = await send("POST", "/images/load", ["Content-Type: application/x-tar"], archive);
+    expect(answer.status).toBe(403);
+    expect(JSON.parse(answer.body).message).toStartWith("sand: docker load: ");
+    expect(take()).toEqual([]);
+    const gz = await send("POST", "/images/load", ["Content-Type: application/x-tar"], Buffer.concat([Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0]), archive]));
+    expect(gz.status).toBe(403);
+    expect(JSON.parse(gz.body).message).toContain("decompress");
+    expect(take()).toEqual([]);
+  });
+
+  test("the builder name is not an object of the agent in other routes", async () => {
+    take();
+    expect((await send("POST", "/containers/sand-builder/stop", [])).status).toBe(403);
+    expect((await send("DELETE", "/containers/sand-builder?force=1", [])).status).toBe(403);
+    expect((await send("POST", `/containers/create?name=${BUILDER_NAME}`, json, JSON.stringify({ Image: "alpine" }))).status).toBe(409);
+    expect(take()).toEqual([]);
+    expect(builderName("s1")).toBe("sand-builder-s1");
+  });
+});

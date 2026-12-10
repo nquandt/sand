@@ -1,3 +1,4 @@
+import { DEFAULT_BUILDER } from "../src/docker-broker/builder.ts";
 import { listenPort } from "./forwarder-port.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
@@ -388,7 +389,9 @@ describe("docker broker: settings", () => {
   test("the scope and the engine address", () => {
     expect(() => scopeFromEnvironment({})).toThrow("required");
     const fromEnv = scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_CPUS: "0.5", SAND_BROKER_ENV: '{"a":"b"}' });
-    expect(fromEnv).toEqual({ sandbox: "x", network: "n", nanoCpus: 5e8, memoryBytes: 2048 * 1024 * 1024, pidsLimit: 2048, env: { a: "b" } });
+    expect(fromEnv).toEqual({ sandbox: "x", network: "n", nanoCpus: 5e8, memoryBytes: 2048 * 1024 * 1024, pidsLimit: 2048, env: { a: "b" }, builder: DEFAULT_BUILDER });
+    const custom = scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_IMAGE: "registry.example/buildkit@sha256:1", SAND_BROKER_BUILDKIT_KEEP_MB: "500" });
+    expect(custom.builder).toEqual({ image: "registry.example/buildkit@sha256:1", keepMb: 500 });
     expect(engineAddress(undefined)).toEqual({ path: "/var/run/docker.sock" });
     expect(engineAddress("tcp://h:2375")).toEqual({ host: "h", port: 2375 });
     expect(engineAddress("unix:///x.sock")).toEqual({ path: "/x.sock" });
