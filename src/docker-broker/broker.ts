@@ -51,6 +51,8 @@
  *   reads it: the BuildKit of the engine (whose steps run on the network of the engine) is refused in each sandbox.
  * - SAND_BROKER_BUILDKIT_IMAGE: optional, the image of the builder (default: moby/buildkit v0.35.2-rootless, by digest).
  * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
+ * - SAND_BROKER_BUILDKIT_APPARMOR: optional, the AppArmor profile of the builder (default: `sand-builder` on a host
+ *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -69,11 +71,11 @@ import { connect, isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { connectHalfOpen, listenHalfOpen, type HalfOpenSocket } from "./half-open.ts";
 import { lookup } from "node:dns/promises";
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_NAME, type BuilderSettings, builderContainer, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1395,7 +1397,8 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
   const settings = scope.builder ?? DEFAULT_BUILDER;
   const info = await engineRequest(engine, "GET", "/info");
   const securityOptions = info.status === 200 ? (((JSON.parse(info.body.toString()) as Json).SecurityOptions ?? []) as unknown[]) : [];
-  const apparmor = securityOptions.some((option) => typeof option === "string" && /^name=apparmor(,|$)/.test(option));
+  const engineHasAppArmor = securityOptions.some((option) => typeof option === "string" && /^name=apparmor(,|$)/.test(option));
+  const apparmor = builderAppArmor(settings, engineHasAppArmor, engineHasAppArmor && usernsRestricted(engine));
   const body = builderContainer(scope, settings, apparmor);
   const config = (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
   const failed = (what: string, answer: Response) => new Refusal(502, `sand: the BuildKit builder of the sandbox: ${what}: ${engineMessage(answer)}`);
@@ -1429,7 +1432,28 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
   const made = await engineRequest(engine, "POST", `/containers/create?name=${encodeURIComponent(name)}`, body);
   if (made.status >= 300) throw failed("the container cannot be made", made);
   const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
-  if (started.status >= 300 && started.status !== 304) throw failed("the start failed", started);
+  if (started.status >= 300 && started.status !== 304) {
+    if (apparmor === BUILDER_APPARMOR_PROFILE && !settings.apparmor) {
+      throw new Refusal(502, `sand: the BuildKit builder of the sandbox cannot start: the host restricts the user namespaces (kernel.apparmor_restrict_unprivileged_userns=1), and rootless BuildKit needs the AppArmor profile ${BUILDER_APPARMOR_PROFILE} of Sand; the host administrator loads it (sudo apparmor_parser -r infra/apparmor/${BUILDER_APPARMOR_PROFILE}, docs/docker-design.md, "BuildKit in a sandbox"): ${engineMessage(started)}`);
+    }
+    throw failed("the start failed", started);
+  }
+}
+
+/** The switch of Ubuntu 23.10 and later: AppArmor refuses a user namespace to the unconfined programs. */
+const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/**
+ * True if the engine is on this host (a Unix socket) and the host restricts the user namespaces of unconfined
+ * programs. The sysctl is of the kernel, not of a namespace: a broker in a container reads the value of the host.
+ */
+function usernsRestricted(engine: EngineAddress): boolean {
+  if (!engine.path) return false;
+  try {
+    return readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
+  } catch {
+    return false;
+  }
 }
 
 /** The inspect answer of the builder: the name that the agent gave. */
@@ -1951,6 +1975,7 @@ export function scopeFromEnvironment(env: Record<string, string | undefined>): B
     builder: {
       image: env.SAND_BROKER_BUILDKIT_IMAGE || DEFAULT_BUILDER.image,
       keepMb: env.SAND_BROKER_BUILDKIT_KEEP_MB ? Number(env.SAND_BROKER_BUILDKIT_KEEP_MB) : DEFAULT_BUILDER.keepMb,
+      ...(env.SAND_BROKER_BUILDKIT_APPARMOR ? { apparmor: env.SAND_BROKER_BUILDKIT_APPARMOR } : {}),
     },
     ...(env.SAND_BROKER_SOCKET_VOLUME
       ? {

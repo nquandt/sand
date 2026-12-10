@@ -47,9 +47,32 @@ export function builderName(sandbox: string): string {
 export interface BuilderSettings {
   image: string;
   keepMb: number;
+  /**
+   * The AppArmor profile of the builder on an engine with AppArmor (SAND_BROKER_BUILDKIT_APPARMOR). Not set: the broker
+   * picks it (builderAppArmor).
+   */
+  apparmor?: string;
 }
 
 export const DEFAULT_BUILDER: BuilderSettings = { image: BUILDKIT_IMAGE, keepMb: BUILDKIT_KEEP_MB };
+
+/**
+ * The AppArmor profile that lets rootless BuildKit make its user namespace on a host that restricts them
+ * (kernel.apparmor_restrict_unprivileged_userns=1, the default of Ubuntu 23.10 and later): `unconfined` plus the
+ * `userns` permission, for the builder only. The host loads it (infra/apparmor/sand-builder); the sysctl stays 1.
+ */
+export const BUILDER_APPARMOR_PROFILE = "sand-builder";
+
+/**
+ * The AppArmor profile of the builder: the one of the settings, else `sand-builder` if the host restricts the user
+ * namespaces of unconfined programs (`restricted`), else `unconfined` (the default profile of the engine refuses the
+ * mounts of rootless BuildKit). null: the engine has no AppArmor.
+ */
+export function builderAppArmor(settings: BuilderSettings, engineHasAppArmor: boolean, restricted: boolean): string | null {
+  if (!engineHasAppArmor) return null;
+  if (settings.apparmor) return settings.apparmor;
+  return restricted ? BUILDER_APPARMOR_PROFILE : "unconfined";
+}
 
 /** CLONE_NEWNET: a new network namespace. */
 const CLONE_NEWNET = 0x40000000;
@@ -96,10 +119,10 @@ export interface BuilderScope {
 }
 
 /**
- * The create body of the builder container. `apparmor`: the engine has AppArmor (its default profile refuses the
- * mounts of rootless BuildKit). The labels have the hash of the rest of the body.
+ * The create body of the builder container. `apparmor`: its AppArmor profile (builderAppArmor), null on an engine
+ * with no AppArmor. The labels have the hash of the rest of the body.
  */
-export function builderContainer(scope: BuilderScope, settings: BuilderSettings, apparmor: boolean): Record<string, unknown> {
+export function builderContainer(scope: BuilderScope, settings: BuilderSettings, apparmor: string | null): Record<string, unknown> {
   const reserved = Math.floor(settings.keepMb / 2);
   const body: Record<string, unknown> = {
     Image: settings.image,
@@ -111,7 +134,7 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
       Memory: scope.memoryBytes,
       MemorySwap: scope.memoryBytes,
       PidsLimit: scope.pidsLimit,
-      SecurityOpt: [`seccomp=${JSON.stringify(builderSeccomp())}`, ...(apparmor ? ["apparmor=unconfined"] : [])],
+      SecurityOpt: [`seccomp=${JSON.stringify(builderSeccomp())}`, ...(apparmor ? [`apparmor=${apparmor}`] : [])],
       Mounts: [{ Type: "volume", Source: builderName(scope.sandbox), Target: BUILDKIT_STATE }],
     },
   };

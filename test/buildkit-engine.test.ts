@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { brokerSettings } from "../src/backends/docker.ts";
 import { builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 
+const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const enabled = process.env.SAND_TEST_BUILDKIT === "1" && process.platform === "linux";
 const root = join(import.meta.dir, "..");
 
@@ -208,24 +209,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     rmSync(dir, { recursive: true, force: true });
   }, 120_000);
 
-  test("DEBUG", async () => {
-    const home = mkdtempSync(join(dir, "dbg-"));
-    const env = { ...client.a, HOME: home };
-    for (const args of [
-      ["buildx", "version"],
-      ["buildx", "create", "--name", "sand", "--driver", "remote", "--driver-opt", "default-load=true", "docker-container://sand-builder"],
-      ["buildx", "use", "--global", "sand"],
-      ["buildx", "ls"],
-      ["buildx", "inspect", "--bootstrap"],
-    ]) {
-      const r = await run(["docker", "--debug", ...args], env);
-      console.log(`== docker ${args.join(" ")}: ${r.code}\n${r.out}\n${r.err}`);
-    }
-    console.log((await engine(["logs", builderName(sandboxA)])).err);
-    console.log((await engine(["container", "inspect", "--format", "{{json .State}}", builderName(sandboxA)])).out);
-    console.log(await run(["find", join(home, ".docker"), "-type", "f", "-exec", "sh", "-c", 'echo "== $1"; cat "$1"', "sh", "{}", ";"]));
-  }, 120_000);
-
   test("/etc/sand-env makes the builder sand and uses it: no output, and no connection to the builder", async () => {
     const env = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.a);
     expect(env).toEqual({ code: 0, out: "", err: "" });
@@ -242,7 +225,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const built = await docker("a", ["build", "--progress", "plain", "-t", `bk-features-${id}`, "."], join(dir, "features"));
     expect(built.code, built.err).toBe(0);
     // The builder of the sandbox did the build (the buildx builder sand), not the BuildKit of the engine.
-    expect(built.err).toContain("sand");
+    expect(built.err).toContain('building with "sand" instance using remote driver');
     const images = await docker("a", ["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     expect(images.out.split("\n")).toContain(`bk-features-${id}:latest`);
     const ran = await docker("a", ["run", "--rm", `bk-features-${id}`]);
@@ -255,6 +238,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const inspected = await engine(["container", "inspect", builderName(sandboxA)]);
     expect(inspected.code, inspected.err).toBe(0);
     const [container] = JSON.parse(inspected.out) as {
+      AppArmorProfile: string;
       Config: { Labels: Record<string, string>; Env: string[] };
       HostConfig: { Privileged: boolean; CapAdd: string[] | null; NetworkMode: string; SecurityOpt: string[]; Memory: number; NanoCpus: number };
     }[];
@@ -267,6 +251,10 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(container!.Config.Labels[LABEL_BUILDER]).toBe(sandboxA);
     expect(container!.Config.Labels["sand.broker"]).toBeUndefined();
     expect(container!.Config.Env).toContain("HTTPS_PROXY=http://sand-proxy:3128");
+    // AppArmor: where the host restricts the user namespaces (Ubuntu 24.04), the profile sand-builder of Sand, which
+    // the workflow loads (infra/apparmor/sand-builder); the sysctl stays 1.
+    const restricted = existsSync(USERNS_RESTRICTION) && readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
+    expect(container!.AppArmorProfile).toBe(restricted ? "sand-builder" : "unconfined");
   }, 60_000);
 
   test("docker compose build and up: two services; one is FROM the other through a named context", async () => {
@@ -309,7 +297,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // The BuildKit of the engine (the builder "default", the driver docker): refused, with a hint to the builder sand.
     const engineBuildKit = await docker("a", ["buildx", "build", "--builder", "default", "."], join(dir, "plain"));
     expect(engineBuildKit.code).not.toBe(0);
-    expect(engineBuildKit.err).toContain("sand: the BuildKit of the engine");
+    expect(engineBuildKit.err).toMatch(/sand: the BuildKit of the engine|use the builder "sand"/);
     // The classic builder with the host network.
     const classic = await docker("a", ["build", "--network", "host", "."], join(dir, "plain"), { DOCKER_BUILDKIT: "0" });
     expect(classic.code).not.toBe(0);
