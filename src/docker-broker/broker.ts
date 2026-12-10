@@ -1455,7 +1455,7 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     throw new Refusal(502, `sand: the BuildKit builder of the sandbox needs the image ${settings.image}, and the engine cannot pull it: ${detail}`);
   }
   if (chosen !== settings.image) {
-    console.error(`sand-docker-broker: the BuildKit image ${settings.image} cannot be pulled; the builder uses ${chosen} (${errors.join("; ")})`);
+    if (errors.length > 0) console.error(`sand-docker-broker: the BuildKit image ${settings.image} cannot be pulled; the builder uses ${chosen} (${errors.join("; ")})`);
     body.Image = chosen;
   }
 

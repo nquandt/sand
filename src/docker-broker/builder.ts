@@ -76,16 +76,27 @@ function shortName(name: string): string {
   return /^library\/[^/]+$/.test(short.replace(/[@:].*$/, "")) ? short.slice("library/".length) : short;
 }
 
+/** The repository of a name: no tag, no digest. */
+function repositoryOf(name: string): string {
+  return name.replace(/@.*$/, "").replace(/:[^/:]*$/, "");
+}
+
 /**
- * True for an image of the engine that is only the builder image of Sand (its names, RepoTags and RepoDigests, are
- * all names of the builder image: the pinned image, its mirror, the preloaded name). The list of images of the sandbox
- * leaves it out: it is Sand's, not the agent's. An image with another name (the agent pulled `moby/buildkit` by a tag)
- * stays.
+ * True for an image of the engine that is only the builder image of Sand: each of its names (RepoTags and
+ * RepoDigests) is the preloaded repository (`sand-builder.invalid/...`, any tag or digest: no one else can write it), or
+ * a digest name of the repository of the builder image or of its mirror (the engine records the digest of a pull; an
+ * image of the agent always has a tag in the namespace of its sandbox). The list of images of the sandbox leaves it
+ * out: it is Sand's, not the agent's. An image with another name (the agent pulled `moby/buildkit` by a tag) stays.
  */
 export function isBuilderImage(settings: BuilderSettings, names: string[]): boolean {
-  const own = new Set([BUILDKIT_LOCAL_IMAGE, ...builderImages(settings.image)].map(shortName));
+  const local = repositoryOf(BUILDKIT_LOCAL_IMAGE);
+  const pulled = new Set(builderImages(settings.image).map((image) => repositoryOf(shortName(image))));
+  const own = (name: string) => {
+    const short = shortName(name);
+    return repositoryOf(short) === local || (short.includes("@") && pulled.has(repositoryOf(short)));
+  };
   const real = names.filter((name) => name !== "<none>:<none>" && name !== "<none>@<none>");
-  return real.length > 0 && real.every((name) => own.has(shortName(name)));
+  return real.length > 0 && real.every(own);
 }
 /** The cap of the build cache (MB): buildkitd collects the old records above it. */
 export const BUILDKIT_KEEP_MB = 10240;

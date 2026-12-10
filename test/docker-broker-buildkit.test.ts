@@ -339,21 +339,24 @@ describe("BuildKit: the routes of the builder", () => {
 });
 
 describe("BuildKit: the image of the builder is not in the image list of the sandbox", () => {
-  test("the pinned image, its mirror and the preloaded name are left out; an image with another name stays", () => {
+  test("the digests of the builder repository and its mirror, and the preloaded repository, are left out; an image with another name stays", () => {
     const list = [
       { Id: "pulled", RepoTags: [], RepoDigests: [`moby/buildkit@${BUILDKIT_DIGEST}`] },
       { Id: "pulled-containerd", RepoTags: null, RepoDigests: [`docker.io/moby/buildkit@${BUILDKIT_DIGEST}`] },
       { Id: "preloaded", RepoTags: [BUILDKIT_LOCAL_IMAGE], RepoDigests: [] },
       { Id: "agent-tag", RepoTags: ["moby/buildkit:latest"], RepoDigests: [`moby/buildkit@${BUILDKIT_DIGEST}`] },
-      { Id: "other-digest", RepoTags: [], RepoDigests: [`moby/buildkit@sha256:${"1".repeat(64)}`] },
+      { Id: "platform-digest", RepoTags: [], RepoDigests: [`moby/buildkit@sha256:${"1".repeat(64)}`] },
+      { Id: "loaded", RepoTags: [BUILDKIT_LOCAL_IMAGE], RepoDigests: [`sand-builder.invalid/moby/buildkit@sha256:${"2".repeat(64)}`] },
+      { Id: "agent-pull", RepoTags: ["sand.invalid/s1/moby/buildkit:latest"], RepoDigests: [`moby/buildkit@sha256:${"3".repeat(64)}`] },
+      { Id: "other-repository", RepoTags: [], RepoDigests: [`moby/buildkit-fork@${BUILDKIT_DIGEST}`] },
       { Id: "alpine", RepoTags: ["alpine:3.22"], RepoDigests: [] },
       { Id: "dangling", RepoTags: ["<none>:<none>"], RepoDigests: ["<none>@<none>"] },
     ];
     const ids = (answer: unknown) => (answer as { Id: string }[]).map((image) => image.Id);
-    expect(ids(rewriteAnswer(scope, "images", list))).toEqual(["agent-tag", "other-digest", "alpine", "dangling"]);
+    expect(ids(rewriteAnswer(scope, "images", list))).toEqual(["agent-tag", "agent-pull", "other-repository", "alpine", "dangling"]);
     const mirror = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
     const mirrored = { ...scope, builder: { ...DEFAULT_BUILDER, image: mirror } };
-    expect(ids(rewriteAnswer(mirrored, "images", [{ Id: "mirror", RepoTags: [], RepoDigests: [mirror] }, ...list]))).toEqual(["agent-tag", "other-digest", "alpine", "dangling"]);
+    expect(ids(rewriteAnswer(mirrored, "images", [{ Id: "mirror", RepoTags: [], RepoDigests: [mirror] }, ...list]))).toEqual(["agent-tag", "agent-pull", "other-repository", "alpine", "dangling"]);
     expect(isBuilderImage(DEFAULT_BUILDER, [])).toBe(false);
   });
 });

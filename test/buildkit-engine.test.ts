@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
-import { BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
+import { BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
@@ -303,7 +303,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const images = await docker("a", ["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     expect(images.out.split("\n")).toContain(`bk-features-${id}:latest`);
     // The image of the builder is Sand's: the engine has it, the image list of the sandbox does not.
-    expect((await engine(["images", "--digests", "--format", "{{.Repository}}"])).out.split("\n")).toContain(BUILDKIT_REPOSITORY);
+    expect((await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE])).code).toBe(0);
     expect(images.out).not.toContain(BUILDKIT_REPOSITORY);
     const ran = await docker("a", ["run", "--rm", `bk-features-${id}`]);
     expect(ran.out, ran.err).toBe("heredoc\ncopied-with-link\ncached");
@@ -448,6 +448,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // The builder runs the loaded name, not an image of a registry.
     expect((await engine(["container", "inspect", "--format", "{{.Config.Image}}", builderName(sandboxD)])).out).toBe(BUILDKIT_LOCAL_IMAGE);
     expect((await engine(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", BUILDKIT_LOCAL_IMAGE])).out).toBe("linux/amd64");
-    expect((await docker("d", ["images", "--format", "{{.Repository}}"])).out).not.toContain("buildkit");
+    // The names of the builder images in the engine, for the log.
+    const names = await engine(["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Tag}} {{.Digest}} {{.ID}}"]);
+    console.log(`the builder images of the engine:\n${names.out.split("\n").filter((line) => line.includes("buildkit")).join("\n")}`);
+    expect((await docker("d", ["images", "--all", "--format", "{{.Repository}}"])).out).not.toContain("buildkit");
   }, 600_000);
 });
