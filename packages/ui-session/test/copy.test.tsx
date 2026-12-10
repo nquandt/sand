@@ -172,6 +172,14 @@ describe("the copy button of an agent message", () => {
     expect(html).toContain('<span class="sr-only" role="status"></span>');
   });
 
+  test("the button is relative and holds the sr-only status, so the absolute span stays in it (no page scroll height)", () => {
+    const html = renderToStaticMarkup(createElement(CopyButton, { text: source, label: "Copy message" }));
+    const button = /^<button [^>]*class="([^"]*)"[^>]*>(.*)<\/button>$/s.exec(html);
+    expect(button).not.toBeNull();
+    expect(button![1]!.split(" ")).toContain("relative");
+    expect(button![2]).toContain('<span class="sr-only" role="status"></span>');
+  });
+
   test("copyWithFeedback: Copied, then back after COPIED_MS", async () => {
     const m = manualSchedule();
     const states: boolean[] = [];

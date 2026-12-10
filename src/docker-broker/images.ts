@@ -16,6 +16,8 @@
  * The file uses only the built-in modules, thus it compiles with broker.ts and no other file of sand.
  */
 
+import { Transform } from "node:stream";
+
 /** The registry domain of the namespaces. A name under it is the broker's: the agent cannot give one. */
 export const IMAGE_DOMAIN = "sand.invalid";
 
@@ -127,4 +129,192 @@ export function visibleImages(sandbox: string, names: unknown): string[] | unkno
     const visible = visibleImage(sandbox, name);
     return visible === null ? [] : [visible];
   });
+}
+
+/**
+ * True if the answer of a piped request (no JSON answer of the broker, no upgrade) can show engine names: the JSON
+ * messages of a build, a pull, an import, a push and a commit, the events, the history of an image and the disk use.
+ * Not an archive (`/images/get`): its sizes would change. `path`: the path with no API version.
+ */
+export function streamsImageNames(path: string): boolean {
+  if (path === "/build" || path === "/events" || path === "/commit" || path === "/system/df") return true;
+  return path.startsWith("/images/") && path !== "/images/get" && !path.endsWith("/get");
+}
+
+/** The largest body with a Content-Length that the stream reads whole to change it; a larger one goes on as it is. */
+const MAX_WHOLE_BODY = 16 * 1024 * 1024;
+
+/**
+ * Removes a fixed byte string from a stream, also when a chunk ends in its middle: the end of a chunk that can be the
+ * start of the string waits for the next chunk.
+ */
+export class Remover {
+  private carry: Buffer = Buffer.alloc(0);
+  constructor(private readonly pattern: Buffer) {}
+
+  /** The bytes that can go out now. */
+  push(data: Buffer): Buffer {
+    const all = this.carry.length > 0 ? Buffer.concat([this.carry, data]) : data;
+    const parts: Buffer[] = [];
+    let offset = 0;
+    for (let at = all.indexOf(this.pattern, offset); at >= 0; at = all.indexOf(this.pattern, offset)) {
+      parts.push(all.subarray(offset, at));
+      offset = at + this.pattern.length;
+    }
+    let hold = 0;
+    for (let length = Math.min(this.pattern.length - 1, all.length - offset); length > 0; length--) {
+      if (all.subarray(all.length - length).equals(this.pattern.subarray(0, length))) {
+        hold = length;
+        break;
+      }
+    }
+    parts.push(all.subarray(offset, all.length - hold));
+    this.carry = Buffer.from(all.subarray(all.length - hold));
+    return parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+  }
+
+  /** The bytes that waited (the stream ended). */
+  end(): Buffer {
+    const rest = this.carry;
+    this.carry = Buffer.alloc(0);
+    return rest;
+  }
+}
+
+/**
+ * The HTTP answer of the engine for a piped request, with the namespace of the sandbox (`sand.invalid/<sandbox>/`)
+ * removed from the body: `Successfully tagged sand.invalid/<sandbox>/app:1` is `Successfully tagged app:1`. A chunked
+ * body is decoded and coded again (a chunk can end anywhere, also in a chunk size); a body with a Content-Length is read
+ * whole and gets its new length; a body up to the close is changed as it comes. The names of other sandboxes are not
+ * changed (an answer of the engine that lists them is a JSON answer of the broker).
+ */
+export class NamespaceStream extends Transform {
+  private readonly remover: Remover;
+  private state: "head" | "chunk-size" | "chunk-data" | "chunk-end" | "length" | "close" | "rest" = "head";
+  private buffer: Buffer = Buffer.alloc(0);
+  /** The bytes of the current chunk not read yet, or of the body with a Content-Length. */
+  private left = 0;
+  private head = "";
+
+  constructor(sandbox: string) {
+    super();
+    this.remover = new Remover(Buffer.from(namespaceOf(sandbox)));
+  }
+
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    try {
+      this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, chunk]) : chunk;
+      this.run();
+      callback();
+    } catch (error) {
+      callback(error as Error);
+    }
+  }
+
+  override _flush(callback: (error?: Error | null) => void): void {
+    if (this.state === "close") {
+      const rest = this.remover.end();
+      if (rest.length > 0) this.push(rest);
+    } else {
+      // An answer that ended early: its bytes go on as they are.
+      if (this.state === "length") this.push(Buffer.from(this.head, "latin1"));
+      if (this.buffer.length > 0) this.push(this.buffer);
+    }
+    this.buffer = Buffer.alloc(0);
+    callback();
+  }
+
+  private chunkOut(data: Buffer): void {
+    if (data.length > 0) this.push(Buffer.concat([Buffer.from(`${data.length.toString(16)}\r\n`), data, Buffer.from("\r\n")]));
+  }
+
+  private run(): void {
+    for (;;) {
+      switch (this.state) {
+        case "head": {
+          const end = this.buffer.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          const head = this.buffer.subarray(0, end + 4).toString("latin1");
+          this.buffer = this.buffer.subarray(end + 4);
+          const status = Number(head.split(" ")[1]);
+          const lines = head.slice(0, -4).split("\r\n");
+          if (status >= 100 && status < 200) {
+            this.push(Buffer.from(head, "latin1"));
+            if (status === 101) this.state = "rest";
+            continue;
+          }
+          const length = lines.find((line) => /^content-length:/i.test(line));
+          if (lines.some((line) => /^transfer-encoding:\s*chunked/i.test(line))) {
+            this.push(Buffer.from(head, "latin1"));
+            this.state = "chunk-size";
+          } else if (length !== undefined) {
+            this.left = Number(length.slice(length.indexOf(":") + 1).trim());
+            if (!(this.left > 0 && this.left <= MAX_WHOLE_BODY)) {
+              this.push(Buffer.from(head, "latin1"));
+              this.state = "rest";
+              continue;
+            }
+            this.head = head;
+            this.state = "length";
+          } else {
+            this.push(Buffer.from(head, "latin1"));
+            this.state = /^HTTP\/1\.1 (204|304)/.test(head) ? "rest" : "close";
+          }
+          continue;
+        }
+        case "chunk-size": {
+          const end = this.buffer.indexOf("\r\n");
+          if (end < 0) return;
+          const size = Number.parseInt(this.buffer.subarray(0, end).toString("latin1"), 16);
+          if (Number.isNaN(size)) throw new Error("the engine sent a chunk with no size");
+          if (size === 0) {
+            this.chunkOut(this.remover.end());
+            // The last chunk, the trailers and the end go on as they are.
+            this.state = "rest";
+            continue;
+          }
+          this.buffer = this.buffer.subarray(end + 2);
+          this.left = size;
+          this.state = "chunk-data";
+          continue;
+        }
+        case "chunk-data": {
+          if (this.buffer.length === 0) return;
+          const data = this.buffer.subarray(0, this.left);
+          this.buffer = this.buffer.subarray(data.length);
+          this.left -= data.length;
+          this.chunkOut(this.remover.push(data));
+          if (this.left === 0) this.state = "chunk-end";
+          continue;
+        }
+        case "chunk-end": {
+          if (this.buffer.length < 2) return;
+          this.buffer = this.buffer.subarray(2);
+          this.state = "chunk-size";
+          continue;
+        }
+        case "length": {
+          if (this.buffer.length < this.left) return;
+          const body = Buffer.concat([this.remover.push(this.buffer.subarray(0, this.left)), this.remover.end()]);
+          const head = this.head.replace(/^(content-length:)[^\r]*/im, `$1 ${body.length}`);
+          this.push(Buffer.concat([Buffer.from(head, "latin1"), body]));
+          this.buffer = this.buffer.subarray(this.left);
+          this.state = "rest";
+          continue;
+        }
+        case "close": {
+          if (this.buffer.length === 0) return;
+          const out = this.remover.push(this.buffer);
+          this.buffer = Buffer.alloc(0);
+          if (out.length > 0) this.push(out);
+          return;
+        }
+        case "rest": {
+          if (this.buffer.length > 0) this.push(this.buffer);
+          this.buffer = Buffer.alloc(0);
+          return;
+        }
+      }
+    }
+  }
 }

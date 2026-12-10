@@ -291,7 +291,7 @@ credential:
 | Field | Meaning |
 |---|---|
 | `kind` | `nuget`, `npm`, `pypi`, `maven`, `oci`, or `http` (generic: give `form` and `contentHosts`). The kind gives the path match (the path of `url` up to the protocol part, for example `/<org>/<project>/_packaging/<feed>/`), the header form, the content hosts and the settings writer. For `oci`, the host gives the route class (4.2): `*.azurecr.io` a token route, other hosts a full route. |
-| `paths` | More path prefixes of the same feed. An Azure Artifacts NuGet service index names its resources by ID (`/<org>/<project ID>/_packaging/<feed ID>/`), not by name (validation 2026-12-09), so a feed has two prefixes. The deploy script reads the IDs (`GET https://feeds.dev.azure.com/<org>/<project>/_apis/packaging/feeds/<feed>`, with the token of the person who deploys) and adds the ID prefix. A rule matches one prefix, so a feed with two prefixes has two rules. |
+| `paths` | More path prefixes of the same feed. An Azure Artifacts NuGet service index names its resources by ID (`/<org>/<project ID>/_packaging/<feed ID>/`), not by name (validation 2026-12-09), so a feed has two prefixes. The deploy script reads the IDs (`GET https://feeds.dev.azure.com/<org>/<project>/_apis/packaging/feeds/<feed>?api-version=7.1`, with the token of the person who deploys; `project.id` and `id` of the answer) and adds the ID prefix `/<org>/<project ID>/_packaging/<feed ID>/<kind path>/` (an org-scoped feed: no project part). In GitHub Actions this read fails by design (the identity of the workflow is not in Azure DevOps, `docs/deploy-github-actions.md`): keep the ID prefix in `paths` of the profile, one step for each new feed. When the read fails, the deploy says per feed either that `paths` has the ID prefix (nothing is missing) or a warning with the exact path to add and the request that gives the IDs. Without it, NuGet downloads of the feed in the sandboxes fail with 401. A rule matches one prefix, so a feed with two prefixes has two rules. |
 | `url` | The real URL that clients use. |
 | `credential.person` | For the sandboxes of a person: `azure-devops` (the existing `sand login azure-devops` login), `entra` (an on-behalf-of token of the person for the feed's resource), or absent (no person access). |
 | `credential.agent` | For agent sandboxes (cloud only, ADR 0006): `{ "managedIdentity": "<client ID>" }`, `{ "githubApp": "<name in gitApps>" }` (only if GitHub accepts it, section 1), or `{ "secret": "<Key Vault secret name>", "username": "..." }`. |
@@ -560,8 +560,11 @@ Each slice is small and has tests with fakes before the real test.
   (`/<org>/<project ID>/_packaging/<feed ID>/nuget/v3/...`; checked against V1 on 2026-12-09). The deploy script reads
   `https://feeds.dev.azure.com/<org>/[<project>/]_apis/packaging/feeds/<feed>?api-version=7.1` with the Azure DevOps
   token of the person who deploys, and adds the ID form to `paths` of each Azure Artifacts feed with a credential
-  (org-scoped feeds: no project part). It changes nothing in Azure DevOps. If the read fails, the deploy goes on with
-  a warning: add the path by hand.
+  (org-scoped feeds: no project part). It changes nothing in Azure DevOps. If the read fails (in GitHub Actions it
+  fails by design: the workflow identity is not in Azure DevOps), the deploy goes on: a feed whose `paths` has an ID
+  prefix gets an info line; a feed with none gets a warning that names the feed, the path to add
+  (`/<org>/<project ID>/_packaging/<feed ID>/<kind path>/`) and the `GET` that gives the IDs. Keep the ID path in the
+  profile (one step for each new feed); without it, NuGet downloads of the feed fail with 401.
 - Tests: `test/feeds-forward.test.ts`, with a fake Azure Artifacts (service index, ID paths, `303` to a blob host,
   `401` with no header, `404` for a reader that is not allowed) behind the forward fetch of the service.
 

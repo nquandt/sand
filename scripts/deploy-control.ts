@@ -107,7 +107,7 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, diskImagePlan, gatewayKeySecrets, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, gatewayKeySecrets, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
 import { checkoutRelayImageTag, checkoutServiceImageTag, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
 // Read the profile before applying flags. Neither parsing nor validation changes Azure.
@@ -597,24 +597,33 @@ async function azureDevOpsAccess(tenant: string, principalId: string): Promise<v
 /**
  * The feed catalog with the ID form of each Azure Artifacts feed in `paths` (docs/package-feeds.md, section 5.1). The
  * script reads the IDs with the Azure DevOps token of the person who deploys; it changes nothing in Azure DevOps. A
- * read that fails leaves the catalog as it is, with a warning: a NuGet restore then fails on the ID paths.
+ * read that fails (in GitHub Actions it fails by design: the workflow identity is not in Azure DevOps) leaves the feed
+ * as it is: a feed with an ID path in the profile is fine; a feed with none gets a warning with the path to add (a NuGet
+ * restore fails on the ID paths without it). No token is printed.
  */
 async function feedsWithIds(text: string): Promise<string> {
   if (![...parseFeedCatalog(text).values()].some((entry) => !entry.public && entry.host === "pkgs.dev.azure.com")) return text;
   step("Package feeds: the IDs of the Azure Artifacts feeds");
+  let token: string | null = null;
+  let tokenError = "";
   try {
-    const token = await az(["account", "get-access-token", "--resource", AZURE_DEVOPS_RESOURCE, "--query", "accessToken", "-o", "tsv"]);
-    const { text: out, added } = await addFeedIdPaths(text, async (url) => {
-      const answer = await fetch(url, { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, redirect: "manual" });
-      if (!answer.ok) throw new Error(`${new URL(url).pathname} gave HTTP ${answer.status}`);
-      return (await answer.json()) as AzureFeedIds;
-    });
-    for (const line of added) console.log(`  ${line}`);
-    return out;
+    token = await az(["account", "get-access-token", "--resource", AZURE_DEVOPS_RESOURCE, "--query", "accessToken", "-o", "tsv"]);
   } catch (error) {
-    console.warn(`the IDs of the Azure Artifacts feeds were not read (${error instanceof Error ? error.message : String(error)}). Add the ID path to "paths" of each feed by hand (docs/package-feeds.md, section 5.1).`);
-    return text;
+    // The error of az is its stderr (no token): one line.
+    tokenError = `no Azure DevOps token: ${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim()}`;
   }
+  const { text: out, added, unread } = await addFeedIdPaths(text, async (url) => {
+    if (token === null) throw new Error(tokenError);
+    const answer = await fetch(url, { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, redirect: "manual" });
+    if (!answer.ok) throw new Error(`${new URL(url).pathname} gave HTTP ${answer.status}`);
+    return (await answer.json()) as AzureFeedIds;
+  });
+  for (const line of added) console.log(`  ${line}`);
+  for (const message of feedIdGapMessages(unread)) {
+    if (message.level === "warn") console.warn(message.text);
+    else console.log(`  ${message.text}`);
+  }
+  return out;
 }
 
 /**

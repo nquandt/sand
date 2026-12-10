@@ -64,7 +64,7 @@ import { lookup } from "node:dns/promises";
 import { chmodSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
-import { IMAGE_DOMAIN, isReserved, namespaceOf, parseImageName, sandboxImage, sandboxRepository, visibleImage, visibleImages } from "./images.ts";
+import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
 /** On each object that the broker makes. The broker sees only the objects with this label. */
@@ -1657,12 +1657,15 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
     client.pipe(upstream);
     client.resume();
   }
-  upstream.pipe(client);
+  // The JSON messages of a build, a pull, a push, the events: the names of the namespace go (images.ts).
+  const names = !upgrade && streamsImageNames(url.pathname.replace(/^\/v[\d.]+(?=\/)/, "")) ? new NamespaceStream(scope.sandbox) : null;
+  (names ? upstream.pipe(names) : upstream).pipe(client);
   const close = () => {
     client.destroy();
     upstream.destroy();
   };
   upstream.on("error", close);
+  names?.on("error", close);
   client.on("error", close);
   // The client is gone: nothing more to give it. (The engine ending its data ends the client through the pipe.)
   client.on("close", close);

@@ -118,3 +118,12 @@ sign-in of the workflow gets the role "Container Apps SandboxGroup Data Owner" o
   already trust the identity of the service: do one deploy with `--identities` from your computer first. A new blueprint
   also needs that deploy.
 - A run waits for the one before it. It does not stop a running deploy.
+- The IDs of the Azure Artifacts feeds (`docs/package-feeds.md`, section 5.1): the deploy reads them with the Azure
+  DevOps token of the sign-in, and the identity of the workflow is not in Azure DevOps (by design), so in the workflow
+  this read fails (HTTP 401). Keep the ID path of each Azure Artifacts feed in `paths` of the feed in
+  `SAND_POC_PROFILE`: one step for each new feed. Get it once from your computer (a deploy there adds it and prints
+  it, or `az rest --resource 499b84ac-1321-427f-aa17-267ca6975798 --url
+  "https://feeds.dev.azure.com/<org>/<project>/_apis/packaging/feeds/<feed>?api-version=7.1"`: `project.id` and `id`
+  give `/<org>/<project ID>/_packaging/<feed ID>/<kind path>/`). A feed with the path gets a line "nothing is
+  missing" in the log; a feed without it gets a warning with the path to add. The symptom of a missing path: NuGet
+  downloads of the feed in the sandboxes fail with 401 (the service index of the feed names its resources by ID).

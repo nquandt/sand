@@ -1,4 +1,5 @@
 import { parseFeedCatalog } from "../src/control/feeds.ts";
+import { AZURE_DEVOPS_RESOURCE } from "../src/control/azure-devops.ts";
 import { gatewayKeyVariable, type McpGateway, parseGateways } from "../src/contract/gateway.ts";
 import { parseMcpCatalog } from "../src/control/gateways.ts";
 import { parseTokenAudienceDeny } from "../src/control/agents.ts";
@@ -542,26 +543,59 @@ export interface AzureFeedIds {
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** An Azure Artifacts feed whose IDs the deploy could not read (docs/package-feeds.md, section 5.1). */
+export interface FeedIdGap {
+  /** The name of the feed in the catalog. */
+  name: string;
+  /** Why the read failed (a path and a status, never a token). */
+  reason: string;
+  /** The URL that gives the IDs: `project.id` and `id` of its answer. */
+  url: string;
+  /** The ID path to add to `paths`, with `<project ID>` and `<feed ID>` to fill in. */
+  template: string;
+  /** The ID path that `paths` of the feed already has, if any: then nothing is missing. */
+  idPath?: string;
+}
+
 /**
  * Add the ID form of each Azure Artifacts feed to its `paths` (docs/package-feeds.md, section 5.1). The NuGet service
  * index of Azure Artifacts names its resources by ID (`/<org>/<project ID>/_packaging/<feed ID>/nuget/`), not by name,
  * so the route needs that prefix too. `read` gets `https://feeds.dev.azure.com/<org>/<project>/_apis/packaging/feeds/<feed>`
- * with the token of the person who deploys. Returns the new catalog text and the paths that it added.
+ * with the token of the person who deploys. Returns the new catalog text, the paths that it added, and the feeds whose
+ * IDs it could not read (`unread`; the deploy goes on: in GitHub Actions the read fails by design, the identity of the
+ * workflow is not in Azure DevOps).
  */
-export async function addFeedIdPaths(text: string, read: (url: string) => Promise<AzureFeedIds>): Promise<{ text: string; added: string[] }> {
+export async function addFeedIdPaths(text: string, read: (url: string) => Promise<AzureFeedIds>): Promise<{ text: string; added: string[]; unread: FeedIdGap[] }> {
   const catalog = parseFeedCatalog(text);
   const raw = JSON.parse(text) as Record<string, Record<string, unknown>>;
   const added: string[] = [];
+  const unread: FeedIdGap[] = [];
   for (const entry of catalog.values()) {
     if (entry.public || entry.host !== "pkgs.dev.azure.com") continue;
     const match = /^\/([^/]+)\/(?:([^/]+)\/)?_packaging\/([^/]+)\/(nuget|npm|pypi|maven)\/$/i.exec(entry.prefixes[0]!);
     if (!match) continue;
     const [, org, project, feed, protocol] = match as unknown as [string, string, string | undefined, string, string];
-    const answer = await read(`https://feeds.dev.azure.com/${org}/${project ? `${project}/` : ""}_apis/packaging/feeds/${feed}?api-version=7.1`);
-    const feedId = typeof answer.id === "string" && ID.test(answer.id) ? answer.id : null;
-    const projectId = answer.project ? (typeof answer.project.id === "string" && ID.test(answer.project.id) ? answer.project.id : null) : undefined;
-    if (!feedId || projectId === null || (project && projectId === undefined)) throw new Error(`the Azure Artifacts feed of "${entry.name}" gave no feed or project ID`);
-    const path = `/${org}/${projectId ? `${projectId}/` : ""}_packaging/${feedId}/${protocol}/`;
+    const url = `https://feeds.dev.azure.com/${org}/${project ? `${project}/` : ""}_apis/packaging/feeds/${feed}?api-version=7.1`;
+    let path: string;
+    try {
+      const answer = await read(url);
+      const feedId = typeof answer.id === "string" && ID.test(answer.id) ? answer.id : null;
+      const projectId = answer.project ? (typeof answer.project.id === "string" && ID.test(answer.project.id) ? answer.project.id : null) : undefined;
+      if (!feedId || projectId === null || (project && projectId === undefined)) throw new Error(`${new URL(url).pathname} gave no feed or project ID`);
+      path = `/${org}/${projectId ? `${projectId}/` : ""}_packaging/${feedId}/${protocol}/`;
+    } catch (error) {
+      const guid = ID.source.slice(1, -1);
+      const idForm = new RegExp(`^/[^/]+/${project ? `${guid}/` : ""}_packaging/${guid}/${protocol}/$`, "i");
+      const idPath = entry.prefixes.find((prefix) => idForm.test(prefix) && prefix.split("/")[1]!.toLowerCase() === org.toLowerCase());
+      unread.push({
+        name: entry.name,
+        reason: error instanceof Error ? error.message : String(error),
+        url,
+        template: `/${org}/${project ? "<project ID>/" : ""}_packaging/<feed ID>/${protocol}/`,
+        ...(idPath ? { idPath } : {}),
+      });
+      continue;
+    }
     if (entry.prefixes.some((prefix) => prefix.toLowerCase() === path.toLowerCase())) continue;
     const paths = Array.isArray(raw[entry.name]!.paths) ? (raw[entry.name]!.paths as string[]) : [];
     raw[entry.name]!.paths = [...paths, path];
@@ -569,5 +603,29 @@ export async function addFeedIdPaths(text: string, read: (url: string) => Promis
   }
   const out = JSON.stringify(raw);
   parseFeedCatalog(out);
-  return { text: out, added };
+  return { text: out, added, unread };
+}
+
+/**
+ * The messages of the deploy for the feeds whose IDs it could not read. A feed with an ID path in `paths` is fine
+ * (info); a feed with none gets a warning with the path to add and the request that gives the IDs.
+ */
+export function feedIdGapMessages(gaps: FeedIdGap[]): { level: "info" | "warn"; text: string }[] {
+  return gaps.map((gap) => {
+    if (gap.idPath) {
+      return { level: "info", text: `feed "${gap.name}": its IDs were not read (${gap.reason}); "paths" has the ID path ${gap.idPath}, so nothing is missing.` };
+    }
+    const project = gap.template.includes("<project ID>");
+    return {
+      level: "warn",
+      text: [
+        `warning: feed "${gap.name}": its IDs were not read (${gap.reason}), and "paths" of the feed in the profile has no ID path.`,
+        `  Without it, NuGet downloads of the feed in the sandboxes fail with 401 (the service index names its resources by ID).`,
+        `  Add to "paths" of "${gap.name}": "${gap.template}"`,
+        `  The IDs: GET ${gap.url}`,
+        `  (${project ? "project.id is <project ID>, id is <feed ID>" : "id is <feed ID>"}; for example: az rest --resource ${AZURE_DEVOPS_RESOURCE} --url "${gap.url}")`,
+        `  In GitHub Actions this read fails by design (the workflow identity is not in Azure DevOps): keep the ID path in the profile (docs/package-feeds.md, section 5.1).`,
+      ].join("\n"),
+    };
+  });
 }
