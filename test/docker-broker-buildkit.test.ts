@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Readable } from "node:stream";
 import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, startBroker, streamError } from "../src/docker-broker/broker.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_IMAGE, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_REPOSITORY, BUILDKIT_TAG, builderImages, imageDigest, isPinnedImage, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
@@ -207,6 +207,30 @@ describe("BuildKit: the builder container", () => {
     expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).not.toBe(base);
     expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).toBe(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null)));
     expect(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null).Env).toEqual(builderContainer(scope, DEFAULT_BUILDER, null).Env);
+  });
+
+  test("the mirror of a deployment: the same digest at another name; the same settings; Docker Hub is the fallback", () => {
+    const mirror = `sandreg.azurecr.io/${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}`;
+    expect(BUILDKIT_IMAGE).toBe(`moby/buildkit@${BUILDKIT_DIGEST}`);
+    expect(BUILDKIT_TAG).toBe("v0.35.2-rootless");
+    expect(isPinnedImage(mirror)).toBe(true);
+    expect(isPinnedImage(BUILDKIT_IMAGE)).toBe(true);
+    expect(isPinnedImage("localhost:5000/a/b@sha256:" + "0".repeat(64))).toBe(true);
+    for (const bad of [`sandreg.azurecr.io/moby/buildkit:${BUILDKIT_TAG}`, "x@sha256:1", `Bad/Name@${BUILDKIT_DIGEST}`, `a b@${BUILDKIT_DIGEST}`, `${mirror}\n`]) {
+      expect(isPinnedImage(bad)).toBe(false);
+    }
+    expect(imageDigest(mirror)).toBe(BUILDKIT_DIGEST);
+    expect(imageDigest("moby/buildkit:latest")).toBeNull();
+    expect(builderImages(mirror)).toEqual([mirror, BUILDKIT_IMAGE]);
+    expect(builderImages(BUILDKIT_IMAGE)).toEqual([BUILDKIT_IMAGE]);
+    // Another image (another digest): no fallback.
+    const other = `sandreg.azurecr.io/moby/buildkit@sha256:${"1".repeat(64)}`;
+    expect(builderImages(other)).toEqual([other]);
+    // The same content: the same settings, so a builder of one is not made again for the other.
+    const config = (body: Record<string, unknown>) => (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: mirror }, null))).toBe(config(builderContainer(scope, DEFAULT_BUILDER, null)));
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: other }, null))).not.toBe(config(builderContainer(scope, DEFAULT_BUILDER, null)));
+    expect(builderContainer(scope, { ...DEFAULT_BUILDER, image: mirror }, null).Image).toBe(mirror);
   });
 
   test("the certificate authority of the sandbox: a tar archive with one file for /etc/ssl/certs", () => {
@@ -465,6 +489,7 @@ describe("BuildKit: the request handler with a fake engine", () => {
   let builder: { labels: Record<string, string>; running: boolean } | null = null;
   let hasImage = false;
   let pullError: string | null = null;
+  const MIRROR = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
   let engine: ReturnType<typeof Bun.serve>;
   let broker: { close: () => void };
   let port = 0;
@@ -493,6 +518,12 @@ describe("BuildKit: the request handler with a fake engine", () => {
         }
         if (request.method === "GET" && path === "/containers/c9/json") {
           return Response.json({ Id: "c9", Name: "/sand-s2-web", Config: { Labels: { [LABEL_BROKER]: "s2" } } });
+        }
+        // The mirror: the engine has no credential for it (as on the Azure Docker host).
+        if (request.method === "GET" && path === `/images/${MIRROR}/json`) return Response.json({ message: "No such image" }, { status: 404 });
+        if (path === "/images/create" && url.searchParams.get("fromImage") === MIRROR) {
+          record();
+          return new Response(`{"errorDetail":{"message":"unauthorized"},"error":"unauthorized"}\n`, { status: 200 });
         }
         if (request.method === "GET" && path === `/images/${BUILDKIT_IMAGE}/json`) {
           return hasImage ? Response.json({ Id: "sha256:bk" }) : Response.json({ message: "No such image" }, { status: 404 });
@@ -607,6 +638,44 @@ describe("BuildKit: the request handler with a fake engine", () => {
     expect(JSON.parse(answer.body).message).toBe(`sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`);
     expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
     pullError = null;
+  });
+
+  test("a mirror that the engine cannot pull: the builder uses the pinned Docker Hub image (the same content)", async () => {
+    take();
+    builder = null;
+    hasImage = false;
+    const mirrored = startBroker({ scope: { ...scope, builder: { ...DEFAULT_BUILDER, image: MIRROR } }, engine: { host: "127.0.0.1", port: engine.port } }, "127.0.0.1:0");
+    const own = port;
+    port = (await mirrored.ready).port!;
+    try {
+      expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+      const calls = seen.splice(0, seen.length);
+      expect(calls.map((entry) => `${entry.method} ${entry.path}${entry.search}`)).toEqual([
+        `POST /images/create?fromImage=${encodeURIComponent(MIRROR)}`,
+        `POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`,
+        "POST /volumes/create",
+        "POST /containers/create?name=sand-builder-s1",
+        "POST /containers/sand-builder-s1/start",
+      ]);
+      expect(JSON.parse(calls[3]!.body.toString()).Image).toBe(BUILDKIT_IMAGE);
+      // The builder on the fallback has the settings of the mirror: no new builder at the next request.
+      expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+      expect(take()).toEqual([]);
+      // Neither can be pulled: one message with both.
+      builder = null;
+      hasImage = false;
+      pullError = "connection refused";
+      const answer = await send("GET", "/containers/sand-builder/json", []);
+      expect(answer.status).toBe(502);
+      expect(JSON.parse(answer.body).message).toBe(
+        `sand: the BuildKit builder of the sandbox needs the image ${MIRROR}, and the engine cannot pull it: ${MIRROR}: unauthorized; ${BUILDKIT_IMAGE}: connection refused`,
+      );
+      take();
+    } finally {
+      pullError = null;
+      port = own;
+      mirrored.close();
+    }
   });
 
   test("docker load: the engine gets the archive with the names of the sandbox, chunked; the answer has the short names", async () => {

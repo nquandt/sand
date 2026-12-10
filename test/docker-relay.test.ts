@@ -127,6 +127,19 @@ describe("the settings and the protocol of the relay mode", () => {
     const start = serveStart(encoder.encode(JSON.stringify({ port: 6379, sandbox: "other", egress: "open", container: "abcdef012345" })), serve);
     expect(start).toMatchObject({ port: 6379, sandbox: "sbx_1", egress: "deny", container: "abcdef012345", passive: false });
     expect(serveStart(encoder.encode(JSON.stringify({ port: 2375, passive: true })), serve).passive).toBe(true);
+    // The mirror of the BuildKit image comes from the arguments too (a stream cannot name another image).
+    const mirror = "sandreg.azurecr.io/moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585";
+    const mirrored = parseServeArgs(["--sandbox", "sbx_1", "--egress", "deny", "--buildkit-image", mirror]);
+    expect(mirrored.buildkitImage).toBe(mirror);
+    expect(serveStart(encoder.encode(JSON.stringify({ port: 2375, buildkitImage: "evil/image@sha256:" + "0".repeat(64) })), mirrored).buildkitImage).toBe(mirror);
+    expect(serveStart(encoder.encode(JSON.stringify({ port: 2375 })), serve).buildkitImage).toBeUndefined();
+    expect(() => parseServeArgs(["--sandbox", "s", "--egress", "open", "--buildkit-image", "moby/buildkit:latest"])).toThrow("BuildKit image");
+    // The relay start gives the image to the server as one more option, only when it is set.
+    const argsLine = RELAY_LISTEN_START.split("\n").find((line) => line.startsWith("args="))!;
+    const expand = (image: string) =>
+      Bun.spawnSync(["bash", "-c", `sandbox=sbx_1; egress=deny; buildkit="$1"; ${argsLine}; printf '%s' "$args"`, "x", image]).stdout.toString();
+    expect(expand("")).toBe(`--sandbox sbx_1 --egress deny --listen 127.0.0.1:${RELAY_DIAL_PORT}`);
+    expect(expand(mirror)).toBe(`--sandbox sbx_1 --egress deny --listen 127.0.0.1:${RELAY_DIAL_PORT} --buildkit-image ${mirror}`);
     expect(() => serveStart(encoder.encode(JSON.stringify({ port: 70000 })), serve)).toThrow();
   });
 

@@ -198,6 +198,7 @@ export class AzureBackend implements Backend {
           cpus: target.cpus,
           memoryMb: target.memoryMb,
           ...(target.container ? { container: target.container } : {}),
+          ...(target.buildkitImage ? { buildkitImage: target.buildkitImage } : {}),
         },
         // An open item (docs/docker-design.md, "Slice 4: decisions"): the exec stream with no TTY is not tested on Azure.
         tty: process.env.SAND_DOCKER_DIAL_TTY === "1",

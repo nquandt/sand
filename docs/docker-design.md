@@ -1627,6 +1627,30 @@ with a credential) with its own authority; the egress proxy of the platform (Azu
   without the secret and works with it. .NET and npm are not run in CI.
 - A step to a host with no rule (a public feed) needs nothing: the proxy does not read it.
 
+### The mirror of the builder image
+
+The image of the builder comes from Docker Hub by default (`moby/buildkit@sha256:0d706fe3...`, `BUILDKIT_IMAGE` in
+`src/docker-broker/builder.ts`). A deployment can keep a copy in its own registry: the profile option
+`"buildkitMirror": true` (flag `--buildkit-mirror`). Then:
+
+- The job `image` of `deploy-poc.yml` copies the image with `docker buildx imagetools create` (manifests and layers,
+  no build, no ACR Task) to `<registry>.azurecr.io/moby/buildkit:v0.35.2-rootless`, once, and checks that the copy has
+  the same digest (the sha256 of the raw manifest). `--build local` does the same from the computer of the operator
+  (`copyBuildkitImage` in `scripts/images.ts`).
+- The deploy gives the service `SAND_DOCKER_BUILDKIT_IMAGE=<registry>.azurecr.io/moby/buildkit@<digest>` (bicep
+  `buildkitImage`). The control plane puts it in the start frame of each dial of a Docker host (exec tunnel) and in the
+  arguments of the relay server (relay tunnel); the bridge checks that it is an image by digest and gives it to the
+  broker (`SAND_BROKER_BUILDKIT_IMAGE`).
+- The broker pulls the mirror first. When the engine cannot pull it, and the mirror has the digest of the pinned
+  image, the broker pulls the pinned image of Docker Hub (`builderImages`). The builder is the same either way: the
+  settings hash of the builder counts the digest, not the registry, so a fallback does not make the builder again.
+  Another image (another digest) has no fallback.
+
+Not verified: the Docker host pulls with no registry credential, and a Docker host with the egress `deny` reaches only
+the hosts of its rules. So today the pull of the mirror can fail on Azure (an ACR with no anonymous pull, or no rule
+for `<registry>.azurecr.io`) and the builder comes from Docker Hub, as without the mirror. The mirror helps when the
+engine can read the registry (anonymous pull, or a Docker host with a pull identity: not built).
+
 ### Tested on a real engine (CI)
 
 The job `buildkit` of `.github/workflows/ci.yml` (`test/buildkit-engine.test.ts`, `SAND_TEST_BUILDKIT=1`) runs the

@@ -6,6 +6,7 @@ import { brokerEnvironment, BIND_REFUSAL, DIAL_MAGIC, frame, FrameReader, parseS
 import { BROKER_PORT, type Dialer, errorResponse, PortsPoller, readTokenFile, serveTunnel, tunnelDial, tunnelUrl, waitForTokenFile } from "../src/docker-host/tunnel.ts";
 import { Forwarder } from "../src/docker-broker/forwarder.ts";
 import { planContainer, scopeFromEnvironment } from "../src/docker-broker/broker.ts";
+import { BUILDKIT_DIGEST, BUILDKIT_IMAGE } from "../src/docker-broker/builder.ts";
 import { dockerHostSettings, DOCKER_CONTEXT_SCRIPT, DOCKER_TUNNEL_START } from "../src/control/docker-host.ts";
 import { listen } from "../src/control/listen.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -89,6 +90,12 @@ describe("the bridge program (dial.ts)", () => {
     // A route of the port forwarder: a container ID (hex), nothing else.
     expect(parseStart(encoder.encode(JSON.stringify({ port: 6379, sandbox: "s", egress: "open", container: "abcdef012345" }))).container).toBe("abcdef012345");
     expect(() => parseStart(encoder.encode(JSON.stringify({ port: 6379, sandbox: "s", egress: "open", container: "../x" })))).toThrow("container");
+    // The mirror of the BuildKit image: an image by digest only.
+    const mirror = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
+    expect(parseStart(encoder.encode(JSON.stringify({ port: 2375, sandbox: "s", egress: "open", buildkitImage: mirror }))).buildkitImage).toBe(mirror);
+    for (const bad of ["sandreg.azurecr.io/moby/buildkit:v0.35.2-rootless", `${mirror} --privileged`, 7]) {
+      expect(() => parseStart(encoder.encode(JSON.stringify({ port: 2375, sandbox: "s", egress: "open", buildkitImage: bad })))).toThrow("BuildKit image");
+    }
   });
 
   test("a published port goes only to a running container of the sandbox, on the sandbox network", () => {
@@ -143,6 +150,12 @@ describe("the bridge program (dial.ts)", () => {
     const withCa = brokerEnvironment(settingsFrom({}), { port: 2375, sandbox: "sbx_1", egress: "deny" }, undefined, ca);
     expect(withCa.SAND_BROKER_BUILDKIT_CA).toBe(ca);
     expect(scopeFromEnvironment(withCa).builder?.ca).toBe(ca);
+    // The mirror of the builder image goes to the broker; none: the pinned Docker Hub image.
+    const mirror = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
+    expect(env.SAND_BROKER_BUILDKIT_IMAGE).toBeUndefined();
+    expect(scopeFromEnvironment(env).builder?.image).toBe(BUILDKIT_IMAGE);
+    const withMirror = brokerEnvironment(settingsFrom({}), { port: 2375, sandbox: "sbx_1", egress: "deny", buildkitImage: mirror });
+    expect(scopeFromEnvironment(withMirror).builder?.image).toBe(mirror);
     const scope = scopeFromEnvironment(env);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Binds: ["/workspace/app:/app"] } })).toThrow(BIND_REFUSAL);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Mounts: [{ Type: "bind", Source: "/workspace", Target: "/w" }] } })).toThrow(BIND_REFUSAL);
@@ -853,6 +866,9 @@ describe("the Docker host of a cloud sandbox, end to end with fakes", () => {
 
   test("the settings have the defaults of the design", () => {
     expect(dockerHostSettings({})).toEqual({ enabled: true, cpus: 2, memoryMb: 4096, diskGb: 40, idleMs: 30 * 60_000, tunnel: "exec" });
+    const mirror = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
+    expect(dockerHostSettings({ SAND_DOCKER_BUILDKIT_IMAGE: mirror }).buildkitImage).toBe(mirror);
+    expect(() => dockerHostSettings({ SAND_DOCKER_BUILDKIT_IMAGE: "sandreg.azurecr.io/moby/buildkit:v0.35.2-rootless" })).toThrow("SAND_DOCKER_BUILDKIT_IMAGE");
     expect(dockerHostSettings({ SAND_DOCKER_HOSTS: "0", SAND_DOCKER_HOST_IMAGE: "sand-docker" })).toMatchObject({ enabled: false, image: "sand-docker" });
     expect(() => dockerHostSettings({ SAND_DOCKER_HOST_CPUS: "x" })).toThrow("SAND_DOCKER_HOST_CPUS");
   });

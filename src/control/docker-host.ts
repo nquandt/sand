@@ -1,4 +1,5 @@
 import { BROKER_SANDBOX_ENV } from "../backends/docker.ts";
+import { isPinnedImage } from "../docker-broker/builder.ts";
 import type { Backend, ByteStream, DockerHosts, RequestRule } from "../contract/backend.ts";
 import { SandError, type Placement } from "../contract/types.ts";
 import { KEEP_ALIVE_MS } from "./keep-alive.ts";
@@ -45,6 +46,12 @@ export interface DockerHostSettings {
    * adds it on the requests to the relay. Never in a log, an answer or a sandbox. Required with `tunnel: "relay"`.
    */
   relayToken?: string;
+  /**
+   * The image of the BuildKit builder in the Docker hosts, by digest (SAND_DOCKER_BUILDKIT_IMAGE): the mirror of the
+   * pinned moby/buildkit in the registry of the deployment. Not set: the broker pulls the pinned image of Docker Hub.
+   * The broker falls back to Docker Hub when the engine cannot pull the mirror.
+   */
+  buildkitImage?: string;
 }
 
 /** A host name or an IPv4 address (an address of the relay). */
@@ -92,6 +99,10 @@ export function dockerHostSettings(env: Record<string, string | undefined>): Doc
     const host = new URL(relayUrl!).hostname.toLowerCase();
     if (!addresses.includes(host)) throw new Error(`the host of SAND_DOCKER_RELAY_URL (${host}) must be one of SAND_DOCKER_RELAY_ADDRESSES`);
   }
+  const buildkitImage = env.SAND_DOCKER_BUILDKIT_IMAGE || undefined;
+  if (buildkitImage && !isPinnedImage(buildkitImage)) {
+    throw new Error(`SAND_DOCKER_BUILDKIT_IMAGE must be an image by digest, <registry>/<path>@sha256:<digest> (given: ${buildkitImage})`);
+  }
   return {
     enabled: env.SAND_DOCKER_HOSTS !== "0",
     cpus: number("SAND_DOCKER_HOST_CPUS", 2),
@@ -103,6 +114,7 @@ export function dockerHostSettings(env: Record<string, string | undefined>): Doc
     ...(relayUrl ? { relayUrl } : {}),
     ...(addresses.length > 0 ? { relayAddresses: addresses } : {}),
     ...(relayToken ? { relayToken } : {}),
+    ...(buildkitImage ? { buildkitImage } : {}),
   };
 }
 
@@ -284,7 +296,13 @@ export class DockerHostManager {
    */
   async dial(entry: SandboxEntry, port: number, options: { passive?: boolean; container?: string } = {}): Promise<ByteStream> {
     const egress = entry.cloud?.spec?.egress?.mode === "open" || !entry.cloud?.spec?.egress ? "open" : "deny";
-    const target = { port, sandboxId: entry.sandboxId, egress, ...(options.container ? { container: options.container } : {}) } as const;
+    const target = {
+      port,
+      sandboxId: entry.sandboxId,
+      egress,
+      ...(options.container ? { container: options.container } : {}),
+      ...(this.settings.buildkitImage ? { buildkitImage: this.settings.buildkitImage } : {}),
+    } as const;
     if (options.passive) return this.backend.dockerHosts.dial(await this.running(entry), target);
     const placement = await this.ensure(entry);
     try {
@@ -330,7 +348,7 @@ export class DockerHostManager {
     if (allow.length === 0 || !allow.every((id) => ENDPOINT_ID.test(id))) throw new SandError("invalid", "the endpoint ID is not valid");
     const egress = entry.cloud?.spec?.egress?.mode === "open" || !entry.cloud?.spec?.egress ? "open" : "deny";
     const result = await this.backend.exec(placement, {
-      argv: ["bash", "-c", RELAY_LISTEN_START, "sand-relay-listen", url, entry.sandboxId, egress],
+      argv: ["bash", "-c", RELAY_LISTEN_START, "sand-relay-listen", url, entry.sandboxId, egress, this.settings.buildkitImage ?? ""],
       env: { SAND_RELAY_ALLOW: allow.join("\n") },
       timeoutMs: 60_000,
     });
@@ -586,7 +604,7 @@ export const RELAY_DIAL_PORT = 2390;
 /**
  * Start the relay side of a Docker host (docs/docker-design.md, "The tunnel through a relay in the VNet (design)",
  * slice 1). It runs with one exec as the user of the Docker host: `bash -c <script> sand-relay-listen <relay URL>
- * <sandbox ID> <egress>`, with SAND_RELAY_ALLOW (the endpoint IDs that may connect, one a line).
+ * <sandbox ID> <egress> [<BuildKit image>]`, with SAND_RELAY_ALLOW (the endpoint IDs that may connect, one a line).
  *
  * 1. `sand-docker-dial serve` on 127.0.0.1:2390 (root, through its sudo wrapper; started again if the sandbox or the
  *    egress changed). It checks each target as the exec bridge does.
@@ -604,12 +622,12 @@ export const RELAY_DIAL_PORT = 2390;
  */
 export const RELAY_LISTEN_START = `i=/usr/local/bin/sand-iroh
 if [ ! -x "$i" ] || [ ! -x /usr/local/bin/sand-docker-dial ]; then echo no-relay; exit 0; fi
-url="$1"; sandbox="$2"; egress="$3"
+url="$1"; sandbox="$2"; egress="$3"; buildkit="\${4:-}"
 d="\${HOME:-/state/home}/.sand/iroh"
 mkdir -p "$d" && chmod 0700 "$d" || exit 1
 trap '' HUP
 dial="^/usr/local/bin/bun /usr/local/lib/sand/docker-dial.ts serve( |\\$)"
-args="--sandbox $sandbox --egress $egress --listen 127.0.0.1:${RELAY_DIAL_PORT}"
+args="--sandbox $sandbox --egress $egress --listen 127.0.0.1:${RELAY_DIAL_PORT}\${buildkit:+ --buildkit-image $buildkit}"
 if [ "$(cat "$d/dial.args" 2>/dev/null)" != "$args" ] || ! pgrep -f -- "$dial" >/dev/null; then
   sudo -n pkill -f -- "$dial" >/dev/null 2>&1 || true
   printf '%s\\n' "$args" >"$d/dial.args"

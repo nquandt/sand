@@ -62,6 +62,9 @@ const options = {
   // The relay of the Docker tunnel (docs/docker-design.md, "Slice 3 of the relay: built"). Off by default.
   "docker-relay": { type: "boolean", default: false },
   "relay-address-space": { type: "string", default: "10.61.0.0/16" },
+  // A copy of the pinned BuildKit image (moby/buildkit, by digest) in the registry of the deployment: the Docker hosts
+  // pull it from there first, Docker Hub after (docs/docker-design.md, "The mirror of the builder image"). Off by default.
+  "buildkit-mirror": { type: "boolean", default: false },
   // "local": build a missing image with the local docker buildx and push it (no CI). Not set: the image must be there.
   build: { type: "string" },
   // Obsolete since 0.12.3: the platform builds the disk image from the source, with no pull. Accepted and ignored.
@@ -81,7 +84,7 @@ const fields = {
   personClients: "person-clients", webOrigins: "web-origins", gateway: "gateway", gateways: "gateway",
   mcpServers: "mcp-servers", noRelease: "no-release", noWeb: "no-web", appsOnly: "apps-only",
   baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", diskIdentity: "disk-identity",
-  dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space",
+  dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space", buildkitMirror: "buildkit-mirror",
   gitRepositories: "git-repositories", tokenAudienceDeny: "token-audience-deny", feeds: "feeds",
 } as const;
 

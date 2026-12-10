@@ -50,6 +50,7 @@
  * - SAND_BROKER_EGRESS: "open" (default) or "closed" (the egress of the sandbox is not open). The policy no longer
  *   reads it: the BuildKit of the engine (whose steps run on the network of the engine) is refused in each sandbox.
  * - SAND_BROKER_BUILDKIT_IMAGE: optional, the image of the builder (default: moby/buildkit v0.35.2-rootless, by digest).
+ *   A mirror of the default (the same digest at another name) falls back to the default when the engine cannot pull it.
  * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
  * - SAND_BROKER_BUILDKIT_APPARMOR: optional, the AppArmor profile of the builder (default: `sand-builder` on a host
  *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
@@ -77,7 +78,7 @@ import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, builderImages, certificateArchive, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1422,14 +1423,32 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     if (removed.status >= 300 && removed.status !== 404) throw failed("the old container cannot be removed", removed);
   } else if (found.status !== 404) throw failed("the engine did not answer", found);
 
-  const image = await engineRequest(engine, "GET", `/images/${encodeURIComponent(settings.image)}/json`);
-  if (image.status === 404) {
-    const pulled = await engineRequest(engine, "POST", `/images/create?fromImage=${encodeURIComponent(settings.image)}`);
-    const error = pulled.status === 200 ? streamError(pulled.body) : engineMessage(pulled);
-    if (error !== null) {
-      throw new Refusal(502, `sand: the BuildKit builder of the sandbox needs the image ${settings.image}, and the engine cannot pull it: ${error}`);
+  // The image: the one of the settings, else (a mirror that the engine cannot pull) the pinned Docker Hub image.
+  const errors: string[] = [];
+  let chosen: string | null = null;
+  for (const candidate of builderImages(settings.image)) {
+    const image = await engineRequest(engine, "GET", `/images/${encodeURIComponent(candidate)}/json`);
+    if (image.status === 200) {
+      chosen = candidate;
+      break;
     }
-  } else if (image.status !== 200) throw failed("the engine did not answer", image);
+    if (image.status !== 404) throw failed("the engine did not answer", image);
+    const pulled = await engineRequest(engine, "POST", `/images/create?fromImage=${encodeURIComponent(candidate)}`);
+    const error = pulled.status === 200 ? streamError(pulled.body) : engineMessage(pulled);
+    if (error === null) {
+      chosen = candidate;
+      break;
+    }
+    errors.push(`${candidate}: ${error}`);
+  }
+  if (chosen === null) {
+    const detail = errors.length === 1 ? errors[0]!.slice(settings.image.length + 2) : errors.join("; ");
+    throw new Refusal(502, `sand: the BuildKit builder of the sandbox needs the image ${settings.image}, and the engine cannot pull it: ${detail}`);
+  }
+  if (chosen !== settings.image) {
+    console.error(`sand-docker-broker: the BuildKit image ${settings.image} cannot be pulled; the builder uses ${chosen} (${errors.join("; ")})`);
+    body.Image = chosen;
+  }
 
   const volume = await engineRequest(engine, "POST", "/volumes/create", { Name: name, Labels: { [LABEL_BUILDER]: scope.sandbox } });
   if (volume.status >= 300) throw failed("the volume cannot be made", volume);

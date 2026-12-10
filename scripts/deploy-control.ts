@@ -108,7 +108,8 @@ import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
 import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, gatewayKeySecrets, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
-import { checkoutRelayImageTag, checkoutServiceImageTag, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
+import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
+import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
 // Read the profile before applying flags. Neither parsing nor validation changes Azure.
 const configPath = parseArgs({ options: { config: { type: "string" } }, strict: false, allowPositionals: true }).values.config;
@@ -160,6 +161,7 @@ const group = required("resource-group");
 const registry = required("registry");
 const prefix = values.prefix!;
 const dockerRelay = Boolean(values["docker-relay"]);
+const buildkitMirrorOn = Boolean(values["buildkit-mirror"]);
 if (dockerRelay && !values["sandbox-group"]) {
   console.error("--docker-relay needs --sandbox-group: the relay is for the sandboxes of the group");
   process.exit(2);
@@ -785,6 +787,11 @@ async function ensureImage(repository: string, imageTag: string, build: () => Pr
 }
 
 step("Images");
+// The mirror of the BuildKit image (a copy, by digest): the service names it by digest; a Docker host that cannot pull
+// it uses the same digest from Docker Hub.
+const buildkitImage = buildkitMirrorOn
+  ? (await ensureImage(BUILDKIT_REPOSITORY, BUILDKIT_TAG, () => copyBuildkitImage(registry)), buildkitMirror(registry).pinned)
+  : "";
 const image = await ensureImage(CONTROL_REPOSITORY, imageTag, () =>
   localBuildPush({ image: `${registry}.azurecr.io/${CONTROL_REPOSITORY}:${imageTag}`, file: CONTROL_DOCKERFILE, context: "." }),
 );
@@ -1138,6 +1145,7 @@ const outputs = await deployment({
   platformDashboardIds: platformStatus.platformDashboardIds,
   dockerRelay,
   relayAddressSpace: relaySpace,
+  buildkitImage,
   ...(relay ? { ...relay, relayToken } : {}),
 });
 

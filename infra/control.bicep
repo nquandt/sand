@@ -104,6 +104,9 @@ param dockerRelay bool = false
 @description('The address space of the relay VNet. The sandboxes get its first /24, the relay the first /29 of its second /24. It must not overlap another network of the sandbox group.')
 param relayAddressSpace string = '10.61.0.0/16'
 
+@description('The mirror of the BuildKit image of the sandboxes, by digest (<registry>.azurecr.io/moby/buildkit@sha256:...): SAND_DOCKER_BUILDKIT_IMAGE. Empty: the pinned image of Docker Hub.')
+param buildkitImage string = ''
+
 @description('The relay image (<registry>/iroh-relay:<version>-<digest>). The deploy script builds it once for each content of images/relay.')
 param relayImage string = ''
 
@@ -494,6 +497,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
                   { name: 'SAND_AZURE_VNET_CONNECTION', value: relayNetwork!.outputs.name }
                 ]
               : [],
+            empty(buildkitImage) ? [] : [{ name: 'SAND_DOCKER_BUILDKIT_IMAGE', value: buildkitImage }],
             // The store: a SQLite file that Litestream keeps in Blob Storage (one writer, selected by a blob lease).
             [
               { name: 'SAND_DB', value: '${dataPath}/control.db' }

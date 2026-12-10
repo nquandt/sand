@@ -108,6 +108,23 @@ jobs:
           else
             echo "iroh-relay:$RELAY_TAG: build"; echo "relay=true" >> "$GITHUB_OUTPUT"
           fi
+      # The pinned BuildKit image of the sandboxes, copied by digest (no build) when the profile has buildkitMirror.
+      - name: Mirror the BuildKit image
+        if: steps.plan.outputs.buildkit_mirror == 'true'
+        env:
+          SOURCE: docker.io/${{ steps.plan.outputs.buildkit_repository }}@${{ steps.plan.outputs.buildkit_digest }}
+          MIRROR: ${{ steps.plan.outputs.registry }}.azurecr.io/${{ steps.plan.outputs.buildkit_repository }}
+          TAG: ${{ steps.plan.outputs.buildkit_tag }}
+          DIGEST: ${{ steps.plan.outputs.buildkit_digest }}
+        run: |
+          if docker buildx imagetools inspect "$MIRROR@$DIGEST" >/dev/null 2>&1; then
+            echo "$MIRROR@$DIGEST is in the registry"
+          else
+            docker buildx imagetools create --tag "$MIRROR:$TAG" "$SOURCE"
+          fi
+          digest="sha256:$(docker buildx imagetools inspect --raw "$MIRROR:$TAG" | sha256sum | cut -d' ' -f1)"
+          if [ "$digest" != "$DIGEST" ]; then echo "::error::$MIRROR:$TAG has the digest $digest, not $DIGEST"; exit 1; fi
+          echo "$MIRROR:$TAG = $DIGEST"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: steps.registry.outputs.control == 'true' || steps.registry.outputs.relay == 'true'
       # One image manifest for linux/amd64: no provenance or SBOM attestation, thus no image index
