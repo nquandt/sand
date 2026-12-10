@@ -291,7 +291,7 @@ async function socketFolder(settings: DialSettings, sandbox: string): Promise<st
  * The settings of the broker in the Docker host. `socketDir`: the folder of the volume of the scoped socket on the
  * Docker host (the broker runs on the Docker host, not in a container).
  */
-export function brokerEnvironment(settings: DialSettings, start: DialStart, socketDir?: string): Record<string, string> {
+export function brokerEnvironment(settings: DialSettings, start: DialStart, socketDir?: string, ca?: string): Record<string, string> {
   return {
     SAND_BROKER_SANDBOX: start.sandbox,
     SAND_BROKER_NETWORK: networkName(start.sandbox),
@@ -303,6 +303,8 @@ export function brokerEnvironment(settings: DialSettings, start: DialStart, sock
     SAND_BROKER_BIND_REFUSAL: BIND_REFUSAL,
     ...(start.cpus ? { SAND_BROKER_CPUS: String(start.cpus) } : {}),
     ...(start.memoryMb ? { SAND_BROKER_MEMORY_MB: String(start.memoryMb) } : {}),
+    // The BuildKit builder trusts the egress proxy of the platform (its pulls go through it).
+    ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
     ...(socketDir
       ? {
           SAND_BROKER_SOCKET_LISTEN: `${socketDir}/${SOCKET_FILE}`,
@@ -312,6 +314,18 @@ export function brokerEnvironment(settings: DialSettings, start: DialStart, sock
         }
       : {}),
   };
+}
+
+/** The certificate of the egress proxy of the platform, which the platform adds to the system list of the Docker host. */
+export const PLATFORM_CA = "/etc/ssl/certs/adc-egress-proxy-ca.crt";
+
+/** The certificate authority of the egress proxy of the platform (PEM), if the Docker host has it. */
+function platformAuthority(): string | undefined {
+  try {
+    return readFileSync(PLATFORM_CA, "utf8");
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -349,7 +363,7 @@ export async function ensureEngine(settings: DialSettings, start: DialStart): Pr
       await waitFor(ping, 90_000, "dockerd");
     }
     const socketDir = (await socketFolder(settings, start.sandbox)) ?? undefined;
-    startDetached(settings.broker, `${settings.state}/broker.log`, { PATH: process.env.PATH, ...brokerEnvironment(settings, start, socketDir) });
+    startDetached(settings.broker, `${settings.state}/broker.log`, { PATH: process.env.PATH, ...brokerEnvironment(settings, start, socketDir, platformAuthority()) });
     await waitFor(brokerUp, 30_000, "the Docker broker");
   } finally {
     rmdirSync(lock);

@@ -47,11 +47,21 @@ unset sand_dir sand_mise_data
 
 # BuildKit (docs/docker-design.md, "BuildKit in a sandbox"): the builds go to the builder of the sandbox, the buildx
 # builder "sand" (the remote driver; the broker runs the builder sand-builder). Made once, in the home folder (/state).
+# The files are those of `docker buildx create` and `docker buildx use --global`: the create would connect to the
+# builder (the broker would start it at each new sandbox), and would wait for it.
+sand_buildx="${BUILDX_CONFIG:-${DOCKER_CONFIG:-${HOME:-/state/home}/.docker}/buildx}"
 if [ -n "${DOCKER_HOST:-}" ] && [ -x /usr/local/lib/docker/cli-plugins/docker-buildx ] \
-  && [ ! -e "${DOCKER_CONFIG:-${HOME:-/state/home}/.docker}/buildx/instances/sand" ]; then
-  docker buildx create --name sand --driver remote --driver-opt default-load=true docker-container://sand-builder >/dev/null 2>&1 \
-    && docker buildx use --global sand >/dev/null 2>&1
+  && [ ! -e "$sand_buildx/instances/sand" ] && mkdir -p "$sand_buildx/instances" 2>/dev/null; then
+  printf '%s' '{"Name":"sand","Driver":"remote","Nodes":[{"Name":"sand0","Endpoint":"docker-container://sand-builder","Platforms":null,"DriverOpts":{"default-load":"true"},"Flags":null,"Files":null}],"Dynamic":false}' \
+    > "$sand_buildx/instances/sand" 2>/dev/null \
+    && printf '{"Key":"%s","Name":"sand","Global":true}' "$DOCKER_HOST" > "$sand_buildx/current" 2>/dev/null
 fi
+# `docker build` (the Docker CLI hands it to buildx) takes the builder of BUILDX_BUILDER, else the builder of the Docker
+# context ("default", the BuildKit of the engine, which the broker refuses), not the one of `docker buildx use`.
+if [ -z "${BUILDX_BUILDER:-}" ] && [ -n "${DOCKER_HOST:-}" ] && [ -e "$sand_buildx/instances/sand" ]; then
+  export BUILDX_BUILDER=sand
+fi
+unset sand_buildx
 
 # mise trusts the config files of the repositories in /workspace (the agent cloned them).
 # The image sets these too; a value that is already set stays.

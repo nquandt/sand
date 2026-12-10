@@ -51,6 +51,10 @@
  *   reads it: the BuildKit of the engine (whose steps run on the network of the engine) is refused in each sandbox.
  * - SAND_BROKER_BUILDKIT_IMAGE: optional, the image of the builder (default: moby/buildkit v0.35.2-rootless, by digest).
  * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
+ * - SAND_BROKER_BUILDKIT_APPARMOR: optional, the AppArmor profile of the builder (default: `sand-builder` on a host
+ *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
+ * - SAND_BROKER_BUILDKIT_CA: optional, the certificate authority (PEM) of the egress proxy of the sandbox: the builder
+ *   trusts it for its pulls.
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -69,11 +73,11 @@ import { connect, isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { connectHalfOpen, listenHalfOpen, type HalfOpenSocket } from "./half-open.ts";
 import { lookup } from "node:dns/promises";
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_NAME, type BuilderSettings, builderContainer, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1197,12 +1201,14 @@ export function dechunk(data: Buffer): Buffer {
 export function engineRequest(address: EngineAddress, method: string, target: string, body?: unknown, headers: string[] = []): Promise<Response> {
   return new Promise((resolve, reject) => {
     const socket = openEngine(address);
-    const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
+    // A Buffer is a tar archive (PUT /containers/{id}/archive); any other body is JSON.
+    const archive = Buffer.isBuffer(body);
+    const payload = body === undefined ? Buffer.alloc(0) : archive ? body : Buffer.from(JSON.stringify(body));
     const head = [
       `${method} ${target} HTTP/1.1`,
       "Host: docker",
       ...headers.filter((header) => !/^(host|connection|content-length|content-type|transfer-encoding|accept-encoding):/i.test(header)),
-      ...(body === undefined ? [] : ["Content-Type: application/json"]),
+      ...(body === undefined ? [] : [archive ? "Content-Type: application/x-tar" : "Content-Type: application/json"]),
       `Content-Length: ${payload.length}`,
       "Connection: close",
     ];
@@ -1395,7 +1401,8 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
   const settings = scope.builder ?? DEFAULT_BUILDER;
   const info = await engineRequest(engine, "GET", "/info");
   const securityOptions = info.status === 200 ? (((JSON.parse(info.body.toString()) as Json).SecurityOptions ?? []) as unknown[]) : [];
-  const apparmor = securityOptions.some((option) => typeof option === "string" && /^name=apparmor(,|$)/.test(option));
+  const engineHasAppArmor = securityOptions.some((option) => typeof option === "string" && /^name=apparmor(,|$)/.test(option));
+  const apparmor = builderAppArmor(settings, engineHasAppArmor, engineHasAppArmor && usernsRestricted(engine));
   const body = builderContainer(scope, settings, apparmor);
   const config = (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
   const failed = (what: string, answer: Response) => new Refusal(502, `sand: the BuildKit builder of the sandbox: ${what}: ${engineMessage(answer)}`);
@@ -1428,8 +1435,34 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
   if (volume.status >= 300) throw failed("the volume cannot be made", volume);
   const made = await engineRequest(engine, "POST", `/containers/create?name=${encodeURIComponent(name)}`, body);
   if (made.status >= 300) throw failed("the container cannot be made", made);
+  if (settings.ca) {
+    const target = `/containers/${encodeURIComponent(name)}/archive?path=${encodeURIComponent(BUILDER_CA_DIR)}`;
+    const copied = await engineRequest(engine, "PUT", target, certificateArchive(settings.ca));
+    if (copied.status >= 300) throw failed("the certificate authority of the sandbox cannot be put in it", copied);
+  }
   const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
-  if (started.status >= 300 && started.status !== 304) throw failed("the start failed", started);
+  if (started.status >= 300 && started.status !== 304) {
+    if (apparmor === BUILDER_APPARMOR_PROFILE && !settings.apparmor) {
+      throw new Refusal(502, `sand: the BuildKit builder of the sandbox cannot start: the host restricts the user namespaces (kernel.apparmor_restrict_unprivileged_userns=1), and rootless BuildKit needs the AppArmor profile ${BUILDER_APPARMOR_PROFILE} of Sand; the host administrator loads it (sudo apparmor_parser -r infra/apparmor/${BUILDER_APPARMOR_PROFILE}, docs/docker-design.md, "BuildKit in a sandbox"): ${engineMessage(started)}`);
+    }
+    throw failed("the start failed", started);
+  }
+}
+
+/** The switch of Ubuntu 23.10 and later: AppArmor refuses a user namespace to the unconfined programs. */
+const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/**
+ * True if the engine is on this host (a Unix socket) and the host restricts the user namespaces of unconfined
+ * programs. The sysctl is of the kernel, not of a namespace: a broker in a container reads the value of the host.
+ */
+function usernsRestricted(engine: EngineAddress): boolean {
+  if (!engine.path) return false;
+  try {
+    return readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
+  } catch {
+    return false;
+  }
 }
 
 /** The inspect answer of the builder: the name that the agent gave. */
@@ -1729,7 +1762,10 @@ function loadRoute(options: BrokerOptions, plan: RequestPlan, incoming: Incoming
   let answered = false;
   let failed = false;
   upstream.write(`${plan.method} ${plan.target} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
-  body.pipe(rewriter).pipe(encoder).pipe(upstream);
+  // No half-close of the engine connection at the end of the body: the HTTP server of dockerd (Go) reads EOF as a
+  // client that went away and cancels the load ("context canceled" in buildx; found by the CI job buildkit). The
+  // engine closes the connection after its answer (Connection: close).
+  body.pipe(rewriter).pipe(encoder).pipe(upstream, { end: false });
   upstream.pipe(names).pipe(client);
   names.once("data", () => (answered = true));
   const close = () => {
@@ -1951,6 +1987,8 @@ export function scopeFromEnvironment(env: Record<string, string | undefined>): B
     builder: {
       image: env.SAND_BROKER_BUILDKIT_IMAGE || DEFAULT_BUILDER.image,
       keepMb: env.SAND_BROKER_BUILDKIT_KEEP_MB ? Number(env.SAND_BROKER_BUILDKIT_KEEP_MB) : DEFAULT_BUILDER.keepMb,
+      ...(env.SAND_BROKER_BUILDKIT_APPARMOR ? { apparmor: env.SAND_BROKER_BUILDKIT_APPARMOR } : {}),
+      ...(env.SAND_BROKER_BUILDKIT_CA && isCertificate(env.SAND_BROKER_BUILDKIT_CA) ? { ca: env.SAND_BROKER_BUILDKIT_CA } : {}),
     },
     ...(env.SAND_BROKER_SOCKET_VOLUME
       ? {
@@ -1986,8 +2024,9 @@ if (import.meta.main) {
   }
   const listen = process.env.SAND_BROKER_LISTEN ?? "2375";
   const allowFrom = process.env.SAND_BROKER_ALLOW_FROM?.split(",").map((value) => value.trim()).filter(Boolean);
-  await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
+  const { port } = await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
   // A stop of the container (SIGTERM) ends the broker at once: it keeps no state.
   process.on("SIGTERM", () => process.exit(0));
-  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}`);
+  // The port that it got (a listen on port 0 gets a free one).
+  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}${port !== undefined ? ` (port ${port})` : ""}`);
 }

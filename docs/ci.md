@@ -6,7 +6,8 @@ runner on a public repository would run the code of each pull request.
 
 ## Limits
 
-- The tests with a real Docker engine do not run in CI (`SAND_TEST_DOCKER=0`). Run `bun test` on your computer for those.
+- The tests with a real Docker engine do not run in the job `test` (`SAND_TEST_DOCKER=0`). Run `bun test` on your
+  computer for those. The job `buildkit` is the exception: see below.
 - The runner tests only Linux.
 - The Rust work runs only when the relay code changes. An early step of the `test` job ("relay changes") sets
   `relay=true` when a pull request changes one of these paths (`git diff --name-only HEAD^1 HEAD`: on a pull request
@@ -28,3 +29,19 @@ runner on a public repository would run the code of each pull request.
   tests with a local relay in `test/docker-relay.test.ts` run, and a missing binary fails them. With `relay=false`
   those steps are skipped and the tests with a local relay skip with a warning (as they do locally with no binaries).
   The check is `test` in both cases.
+
+## The job `buildkit`
+
+BuildKit in a sandbox on a real engine (`docs/docker-design.md`, "Tested on a real engine (CI)"): the engine of the
+runner (`ubuntu-24.04`), the broker as a process in front of it, and `test/buildkit-engine.test.ts` with
+`SAND_TEST_BUILDKIT=1`. The steps:
+
+- The Docker client of the base image: docker, compose and buildx at the versions and sha256 of
+  `images/base/Dockerfile`, checked, in `/usr/local/bin` and `/usr/local/lib/docker/cli-plugins`.
+- "engine host": the kernel, the security options of the engine and the user namespace sysctls, in the log.
+- "AppArmor profile of the builder": `sudo apparmor_parser -r infra/apparmor/sand-builder`, the step of a host
+  administrator (the runner restricts user namespaces). The sysctl stays 1.
+
+The test waits on signals (the log lines of the proxy and the brokers, the exit of each command), with no sleep and no
+retry. It pulls pinned images (alpine, oven/bun, moby/buildkit, all by digest) from Docker Hub and the Alpine packages.
+It runs in about 2 minutes.

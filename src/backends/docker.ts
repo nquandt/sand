@@ -102,6 +102,20 @@ export const BUILD_PROXY_SCRIPT =
   "jq --argjson p \"$p\" 'if $p == null then (del(.proxies.default) | if .proxies == {} then del(.proxies) else . end) else .proxies.default = $p end' > \"$f.sand\" " +
   '&& mv "$f.sand" "$f" || rm -f "$f.sand"';
 
+/**
+ * The proxies of the builds (`proxies.default` of ~/.docker/config.json), from the proxy variables of the sandbox. The
+ * address of the proxy is its IP on the sandbox network when it is known: a step of BuildKit does not have the DNS of
+ * the engine (BuildKit drops a loopback name server, 127.0.0.11 of a Docker network, from the resolv.conf of a step
+ * and puts public ones, which an internal network does not reach), so `sand-proxy` does not resolve in a step. Found by
+ * the CI job `buildkit` (docs/docker-design.md, "BuildKit in a sandbox").
+ */
+export function buildProxies(env: Record<string, string>, proxyIp: string | null): { httpProxy: string; httpsProxy: string; noProxy: string } | null {
+  if (!env.HTTP_PROXY) return null;
+  const host = proxyIp === null ? null : proxyIp.includes(":") ? `[${proxyIp}]` : proxyIp;
+  const address = (value: string) => (host === null ? value : value.replace(/^(https?:\/\/)sand-proxy(?=[:/]|$)/, `$1${host}`));
+  return { httpProxy: address(env.HTTP_PROXY), httpsProxy: address(env.HTTPS_PROXY ?? env.HTTP_PROXY), noProxy: env.NO_PROXY ?? "" };
+}
+
 /** The variables of a sandbox with a proxy. The values are not secrets. */
 export const PROXY_ENV: Record<string, string> = {
   HTTP_PROXY: PROXY_ADDRESS,
@@ -179,8 +193,11 @@ export function brokerSettings(
   };
 }
 
-/** The `docker run` arguments of a broker container (no "docker" and no "run"). */
-export function brokerRunArgs(sandboxId: string, generation: number, settings: BrokerSettings, image: string, socket: string): string[] {
+/**
+ * The `docker run` arguments of a broker container (no "docker" and no "run"). `ca`: the certificate authority of the
+ * proxy of the sandbox, which the BuildKit builder trusts (SAND_BROKER_BUILDKIT_CA).
+ */
+export function brokerRunArgs(sandboxId: string, generation: number, settings: BrokerSettings, image: string, socket: string, ca?: string): string[] {
   const socketVolume = socketVolumeName(sandboxId, generation);
   return [
     "--detach",
@@ -244,6 +261,7 @@ export function brokerRunArgs(sandboxId: string, generation: number, settings: B
     `SAND_BROKER_WORKSPACE_DIR=${WORKSPACE_DIR}`,
     "--env",
     `SAND_BROKER_EGRESS=${settings.closed ? "closed" : "open"}`,
+    ...(ca ? ["--env", `SAND_BROKER_BUILDKIT_CA=${ca}`] : []),
     // The broker resolves the alias of the sandbox at each connection: no old address from a cache.
     "--env",
     "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0",
@@ -383,7 +401,7 @@ export class DockerBackend implements Backend {
       if (this.broker && (await this.imageRecipe(spec.image)) >= DOCKER_RECIPE) {
         broker = brokerSettings(key, generation, spec, egress, proxy !== null);
         if (!proxy) await this.ensureNetwork(sandboxId, key, generation, false);
-        await this.createBroker(sandboxId, generation, broker, spec.image);
+        await this.createBroker(sandboxId, generation, broker, spec.image, proxy ? await this.proxyAuthority(proxy.container) : undefined);
       }
     } catch (error) {
       await this.removeProxies(sandboxId, generation);
@@ -448,7 +466,7 @@ export class DockerBackend implements Backend {
       if (result.exitCode !== 0) throw dockerError("docker run", result);
       if (proxy) await this.installAuthority(ref, await this.proxyAuthority(proxy.container));
       if (broker) await this.installNames(ref);
-      if (broker) await this.installBuildProxy(ref, broker.env);
+      if (broker) await this.installBuildProxy(ref, broker, proxy?.container ?? null);
     } catch (error) {
       if (ref) await this.run(["rm", "--force", "--volumes", ref]);
       if (proxy) await this.removeProxies(sandboxId, generation);
@@ -539,13 +557,13 @@ export class DockerBackend implements Backend {
       // A repair: make the broker container again if it is gone.
       const sandboxId = container.Config.Labels?.[LABEL_SANDBOX] ?? "";
       if (!(await this.inspectContainer(broker.container))) {
-        await this.createBroker(sandboxId, placement.generation, broker, container.Config.Image ?? "");
+        await this.createBroker(sandboxId, placement.generation, broker, container.Config.Image ?? "", authority ?? undefined);
       } else await this.must(["start", broker.container]);
     }
     await this.must(["start", placement.ref]);
     if (authority !== null) await this.installAuthority(placement.ref, authority);
     if (container && broker) await this.installNames(placement.ref);
-    if (container && broker) await this.installBuildProxy(placement.ref, broker.env);
+    if (container && broker) await this.installBuildProxy(placement.ref, broker, proxy ?? null);
     if (container && broker) await this.restartAgentContainers(placement.ref, container.Config.Labels?.[LABEL_SANDBOX] ?? "");
   }
 
@@ -851,10 +869,10 @@ export class DockerBackend implements Backend {
    * Make the Docker broker container of a placement (src/docker-broker/broker.ts), on the network of the placement,
    * and wait until it answers. Only this container has the engine socket.
    */
-  private async createBroker(sandboxId: string, generation: number, settings: BrokerSettings, image: string): Promise<void> {
+  private async createBroker(sandboxId: string, generation: number, settings: BrokerSettings, image: string, ca?: string): Promise<void> {
     await this.run(["rm", "--force", settings.container]);
     await this.ensureSocketVolume(sandboxId, generation);
-    await this.must(["run", ...brokerRunArgs(sandboxId, generation, settings, image, this.engineSocket)], DOCKER_CREATE_TIMEOUT_MS);
+    await this.must(["run", ...brokerRunArgs(sandboxId, generation, settings, image, this.engineSocket, ca)], DOCKER_CREATE_TIMEOUT_MS);
     for (let attempt = 0; attempt < 40; attempt++) {
       const logs = await this.run(["logs", settings.container]);
       const text = `${decoder.decode(logs.stdout)}${decoder.decode(logs.stderr)}`;
@@ -1008,15 +1026,29 @@ export class DockerBackend implements Backend {
   /**
    * The proxy of the builds (docs/docker-design.md, "BuildKit in a sandbox"): buildx gives `proxies.default` of
    * ~/.docker/config.json to each build as the build arguments HTTP_PROXY and others, thus the steps of a build use the
-   * proxy of the sandbox. Without a proxy (no variables), the key goes. An image with no jq, or a config.json that is
-   * not JSON: nothing changes (a build then has no proxy arguments, as with no config).
+   * proxy of the sandbox (by its IP: buildProxies). Without a proxy (no variables), the key goes. An image with no jq,
+   * or a config.json that is not JSON: nothing changes (a build then has no proxy arguments, as with no config). It runs
+   * at each create and start, after the start of the proxy, so the IP is the current one.
    */
-  private async installBuildProxy(ref: string, env: Record<string, string>): Promise<void> {
-    const proxies = env.HTTP_PROXY ? { httpProxy: env.HTTP_PROXY, httpsProxy: env.HTTPS_PROXY ?? env.HTTP_PROXY, noProxy: env.NO_PROXY ?? "" } : null;
+  private async installBuildProxy(ref: string, broker: BrokerSettings, proxy: string | null): Promise<void> {
+    const proxies = buildProxies(broker.env, proxy ? await this.networkAddress(proxy, broker.network) : null);
     await this.run(["exec", "--interactive", ref, "sh", "-c", BUILD_PROXY_SCRIPT], {
       stdin: new TextEncoder().encode(JSON.stringify(proxies)),
       timeoutMs: 30_000,
     });
+  }
+
+  /** The IPv4 address (else IPv6) of a container on a network, or null. */
+  private async networkAddress(container: string, network: string): Promise<string | null> {
+    const result = await this.run(["inspect", "--type", "container", "--format", "{{json .NetworkSettings.Networks}}", container]);
+    if (result.exitCode !== 0) return null;
+    try {
+      const networks = JSON.parse(decoder.decode(result.stdout)) as Record<string, { IPAddress?: string; GlobalIPv6Address?: string }> | null;
+      const entry = networks?.[network];
+      return entry?.IPAddress || entry?.GlobalIPv6Address || null;
+    } catch {
+      return null;
+    }
   }
 
   /** Put the certificate of an authority (default: the proxy authority) in the system list of the sandbox. */

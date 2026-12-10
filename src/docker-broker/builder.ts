@@ -47,9 +47,73 @@ export function builderName(sandbox: string): string {
 export interface BuilderSettings {
   image: string;
   keepMb: number;
+  /**
+   * The AppArmor profile of the builder on an engine with AppArmor (SAND_BROKER_BUILDKIT_APPARMOR). Not set: the broker
+   * picks it (builderAppArmor).
+   */
+  apparmor?: string;
+  /**
+   * The certificate authority of the egress proxy of the sandbox (PEM; SAND_BROKER_BUILDKIT_CA): the proxy reads the
+   * HTTPS requests of the hosts with rules, and a platform egress proxy can read all. buildkitd trusts it for its pulls
+   * (the file BUILDER_CA_DIR/BUILDER_CA_FILE: Go reads each file of /etc/ssl/certs).
+   */
+  ca?: string;
+}
+
+/** The folder and the file of the certificate authority of the sandbox in the builder (certificateArchive). */
+export const BUILDER_CA_DIR = "/etc/ssl/certs";
+export const BUILDER_CA_FILE = "sand-ca.crt";
+
+/** True if the text has a PEM certificate. */
+export function isCertificate(text: string): boolean {
+  return /-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(text);
+}
+
+/**
+ * A tar archive (ustar) with one file, BUILDER_CA_FILE: the certificate authority, mode 0644, owned by root. The
+ * broker puts it in BUILDER_CA_DIR of the builder container before its start (PUT /containers/{id}/archive).
+ */
+export function certificateArchive(pem: string): Buffer {
+  const content = Buffer.from(pem.endsWith("\n") ? pem : `${pem}\n`);
+  const header = Buffer.alloc(512);
+  const field = (offset: number, length: number, value: string) => header.write(value, offset, length, "ascii");
+  const octal = (offset: number, length: number, value: number) => field(offset, length, `${value.toString(8).padStart(length - 1, "0")}\0`);
+  field(0, 100, BUILDER_CA_FILE);
+  octal(100, 8, 0o644);
+  octal(108, 8, 0);
+  octal(116, 8, 0);
+  octal(124, 12, content.length);
+  octal(136, 12, 0);
+  header.fill(" ", 148, 156);
+  field(156, 1, "0");
+  field(257, 6, "ustar\0");
+  field(263, 2, "00");
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  field(148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
+  const padding = Buffer.alloc((512 - (content.length % 512)) % 512);
+  return Buffer.concat([header, content, padding, Buffer.alloc(1024)]);
 }
 
 export const DEFAULT_BUILDER: BuilderSettings = { image: BUILDKIT_IMAGE, keepMb: BUILDKIT_KEEP_MB };
+
+/**
+ * The AppArmor profile that lets rootless BuildKit make its user namespace on a host that restricts them
+ * (kernel.apparmor_restrict_unprivileged_userns=1, the default of Ubuntu 23.10 and later): `unconfined` plus the
+ * `userns` permission, for the builder only. The host loads it (infra/apparmor/sand-builder); the sysctl stays 1.
+ */
+export const BUILDER_APPARMOR_PROFILE = "sand-builder";
+
+/**
+ * The AppArmor profile of the builder: the one of the settings, else `sand-builder` if the host restricts the user
+ * namespaces of unconfined programs (`restricted`), else `unconfined` (the default profile of the engine refuses the
+ * mounts of rootless BuildKit). null: the engine has no AppArmor.
+ */
+export function builderAppArmor(settings: BuilderSettings, engineHasAppArmor: boolean, restricted: boolean): string | null {
+  if (!engineHasAppArmor) return null;
+  if (settings.apparmor) return settings.apparmor;
+  return restricted ? BUILDER_APPARMOR_PROFILE : "unconfined";
+}
 
 /** CLONE_NEWNET: a new network namespace. */
 const CLONE_NEWNET = 0x40000000;
@@ -96,10 +160,10 @@ export interface BuilderScope {
 }
 
 /**
- * The create body of the builder container. `apparmor`: the engine has AppArmor (its default profile refuses the
- * mounts of rootless BuildKit). The labels have the hash of the rest of the body.
+ * The create body of the builder container. `apparmor`: its AppArmor profile (builderAppArmor), null on an engine
+ * with no AppArmor. The labels have the hash of the rest of the body.
  */
-export function builderContainer(scope: BuilderScope, settings: BuilderSettings, apparmor: boolean): Record<string, unknown> {
+export function builderContainer(scope: BuilderScope, settings: BuilderSettings, apparmor: string | null): Record<string, unknown> {
   const reserved = Math.floor(settings.keepMb / 2);
   const body: Record<string, unknown> = {
     Image: settings.image,
@@ -111,11 +175,12 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
       Memory: scope.memoryBytes,
       MemorySwap: scope.memoryBytes,
       PidsLimit: scope.pidsLimit,
-      SecurityOpt: [`seccomp=${JSON.stringify(builderSeccomp())}`, ...(apparmor ? ["apparmor=unconfined"] : [])],
+      SecurityOpt: [`seccomp=${JSON.stringify(builderSeccomp())}`, ...(apparmor ? [`apparmor=${apparmor}`] : [])],
       Mounts: [{ Type: "volume", Source: builderName(scope.sandbox), Target: BUILDKIT_STATE }],
     },
   };
-  const config = createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32);
+  // The certificate authority goes in a file of the container (ensureBuilder), not in the body: its hash is here.
+  const config = createHash("sha256").update(JSON.stringify(body)).update(settings.ca ?? "").digest("hex").slice(0, 32);
   body.Labels = { [LABEL_BUILDER]: scope.sandbox, [LABEL_BUILDER_CONFIG]: config };
   return body;
 }

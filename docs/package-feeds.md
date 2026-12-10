@@ -84,7 +84,8 @@ No credential: only egress. npm: `registry.npmjs.org` (tarballs on the same host
 `api.nuget.org`, `globalcdn.nuget.org` ([NuGet announcement](https://github.com/NuGet/NuGetGallery/discussions/10313)).
 PyPI: `pypi.org`, `files.pythonhosted.org` ([PyPI API](https://docs.pypi.org/api/)). Docker Hub:
 `registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`
-([allow list](https://docs.docker.com/desktop/setup/allow-list/)).
+([allow list](https://docs.docker.com/desktop/setup/allow-list/)), and `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`
+(the blobs redirect there: seen 2026-12-10 by the BuildKit job of CI).
 
 ### The Docker engine
 

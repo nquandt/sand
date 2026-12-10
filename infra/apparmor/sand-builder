@@ -1,0 +1,20 @@
+# The AppArmor profile of the Sand BuildKit builder (docs/docker-design.md, "BuildKit in a sandbox").
+#
+# Ubuntu 23.10 and later set kernel.apparmor_restrict_unprivileged_userns=1: an unconfined program cannot make a
+# user namespace, and rootless BuildKit (rootlesskit) cannot start. This profile is what the builder had before
+# (unconfined: the default profile of the engine refuses the mounts of rootless BuildKit) plus the one permission
+# `userns`, for the builder container only. The sysctl stays 1 for every other program of the host.
+# The builder keeps the rest of its confinement: the seccomp profile of Sand (no network namespace), no privilege, no
+# added capability, the sandbox network and limits.
+#
+# Load it on the engine host (once per boot, or put it in /etc/apparmor.d/ for the boot to load it):
+#   sudo apparmor_parser -r infra/apparmor/sand-builder
+# The broker uses it when the host restricts user namespaces (SAND_BROKER_BUILDKIT_APPARMOR names another profile).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sand-builder flags=(unconfined) {
+  userns,
+
+  include if exists <local/sand-builder>
+}

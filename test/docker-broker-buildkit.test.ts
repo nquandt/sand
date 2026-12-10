@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Readable } from "node:stream";
 import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, startBroker, streamError } from "../src/docker-broker/broker.ts";
-import { BUILDER_NAME, BUILDKIT_IMAGE, builderContainer, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_IMAGE, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
 import { ChunkedBody, ChunkEncoder, entryPath, LengthBody, LoadRefusal, LoadRewriter, rewriteIndex, rewriteManifest } from "../src/docker-broker/load.ts";
 
@@ -160,7 +162,7 @@ const INDEX = JSON.stringify({
 
 describe("BuildKit: the builder container", () => {
   test("the builder: the sandbox network, the limits, the proxy variables, a volume, no privilege, its labels", () => {
-    const body = builderContainer(scope, DEFAULT_BUILDER, false);
+    const body = builderContainer(scope, DEFAULT_BUILDER, null);
     const host = body.HostConfig as Record<string, unknown>;
     expect(body.Image).toBe(BUILDKIT_IMAGE);
     expect(BUILDKIT_IMAGE).toMatch(/^moby\/buildkit@sha256:[0-9a-f]{64}$/);
@@ -176,16 +178,60 @@ describe("BuildKit: the builder container", () => {
     expect(body.Labels).toEqual({ [LABEL_BUILDER]: "s1", [LABEL_BUILDER_CONFIG]: expect.stringMatching(/^[0-9a-f]{32}$/) });
     expect((body.Labels as Record<string, string>)[LABEL_BROKER]).toBeUndefined();
     // AppArmor: only an engine with AppArmor gets the option (its default profile refuses the mounts).
-    expect((builderContainer(scope, DEFAULT_BUILDER, true).HostConfig as Record<string, unknown>).SecurityOpt).toContain("apparmor=unconfined");
+    expect((builderContainer(scope, DEFAULT_BUILDER, "unconfined").HostConfig as Record<string, unknown>).SecurityOpt).toContain("apparmor=unconfined");
+    expect((builderContainer(scope, DEFAULT_BUILDER, "sand-builder").HostConfig as Record<string, unknown>).SecurityOpt).toContain("apparmor=sand-builder");
+  });
+
+  test("the AppArmor profile: none with no AppArmor, sand-builder where the host restricts user namespaces, else unconfined", () => {
+    expect(builderAppArmor(DEFAULT_BUILDER, false, true)).toBeNull();
+    expect(builderAppArmor(DEFAULT_BUILDER, true, false)).toBe("unconfined");
+    expect(builderAppArmor(DEFAULT_BUILDER, true, true)).toBe(BUILDER_APPARMOR_PROFILE);
+    expect(BUILDER_APPARMOR_PROFILE).toBe("sand-builder");
+    expect(builderAppArmor({ ...DEFAULT_BUILDER, apparmor: "site-builder" }, true, true)).toBe("site-builder");
+    expect(builderAppArmor({ ...DEFAULT_BUILDER, apparmor: "site-builder" }, false, true)).toBeNull();
+    // The profile that the host loads: unconfined plus user namespaces, named as the broker names it.
+    const profile = readFileSync(join(import.meta.dir, "..", "infra", "apparmor", "sand-builder"), "utf8");
+    expect(profile).toMatch(/^profile sand-builder flags=\(unconfined\) \{$/m);
+    expect(profile).toMatch(/^\s*userns,$/m);
   });
 
   test("the hash of the settings changes with the network, the limits and the image", () => {
     const config = (body: Record<string, unknown>) => (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
-    const base = config(builderContainer(scope, DEFAULT_BUILDER, false));
-    expect(config(builderContainer(scope, DEFAULT_BUILDER, false))).toBe(base);
-    expect(config(builderContainer({ ...scope, network: "sand-box-g2" }, DEFAULT_BUILDER, false))).not.toBe(base);
-    expect(config(builderContainer({ ...scope, memoryBytes: 1 }, DEFAULT_BUILDER, false))).not.toBe(base);
-    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: "x@sha256:1" }, false))).not.toBe(base);
+    const base = config(builderContainer(scope, DEFAULT_BUILDER, null));
+    expect(config(builderContainer(scope, DEFAULT_BUILDER, null))).toBe(base);
+    expect(config(builderContainer({ ...scope, network: "sand-box-g2" }, DEFAULT_BUILDER, null))).not.toBe(base);
+    expect(config(builderContainer({ ...scope, memoryBytes: 1 }, DEFAULT_BUILDER, null))).not.toBe(base);
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: "x@sha256:1" }, null))).not.toBe(base);
+    // The certificate authority is a file of the container (not in the body): a new one makes the builder again.
+    const ca = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----\n";
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).not.toBe(base);
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).toBe(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null)));
+    expect(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null).Env).toEqual(builderContainer(scope, DEFAULT_BUILDER, null).Env);
+  });
+
+  test("the certificate authority of the sandbox: a tar archive with one file for /etc/ssl/certs", () => {
+    const pem = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----";
+    expect(isCertificate(pem)).toBe(true);
+    expect(isCertificate("not a certificate")).toBe(false);
+    expect(BUILDER_CA_DIR).toBe("/etc/ssl/certs");
+    const archive = certificateArchive(pem);
+    expect(archive.length % 512).toBe(0);
+    const text = (offset: number, length: number) => archive.subarray(offset, offset + length).toString("ascii").replace(/\0.*$/s, "");
+    expect(text(0, 100)).toBe(BUILDER_CA_FILE);
+    expect(Number.parseInt(text(100, 8), 8)).toBe(0o644);
+    expect(Number.parseInt(text(108, 8), 8)).toBe(0);
+    const size = Number.parseInt(text(124, 12), 8);
+    expect(size).toBe(pem.length + 1);
+    expect(text(156, 1)).toBe("0");
+    expect(text(257, 6)).toBe("ustar");
+    // The checksum: the sum of the header bytes, with its own field as spaces.
+    const header = Buffer.from(archive.subarray(0, 512));
+    const stored = Number.parseInt(text(148, 8).trim(), 8);
+    header.fill(" ", 148, 156);
+    expect(stored).toBe(header.reduce((sum, byte) => sum + byte, 0));
+    expect(archive.subarray(512, 512 + size).toString()).toBe(`${pem}\n`);
+    // Then the end: two blocks of zeros.
+    expect(archive.subarray(archive.length - 1024).every((byte) => byte === 0)).toBe(true);
   });
 
   test("the seccomp profile: the default of the engine, mounts, and namespaces but no network namespace", () => {
