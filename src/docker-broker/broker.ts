@@ -1762,7 +1762,10 @@ function loadRoute(options: BrokerOptions, plan: RequestPlan, incoming: Incoming
   let answered = false;
   let failed = false;
   upstream.write(`${plan.method} ${plan.target} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
-  body.pipe(rewriter).pipe(encoder).pipe(upstream);
+  // No half-close of the engine connection at the end of the body: the HTTP server of dockerd (Go) reads EOF as a
+  // client that went away and cancels the load ("context canceled" in buildx; found by the CI job buildkit). The
+  // engine closes the connection after its answer (Connection: close).
+  body.pipe(rewriter).pipe(encoder).pipe(upstream, { end: false });
   upstream.pipe(names).pipe(client);
   names.once("data", () => (answered = true));
   const close = () => {

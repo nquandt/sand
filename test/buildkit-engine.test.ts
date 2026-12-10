@@ -205,7 +205,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       "egress-direct/Dockerfile": `FROM ${ALPINE}\nRUN env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY wget -q -T 20 -O- http://93.184.215.14/\n`,
       "insecure/Dockerfile": `FROM ${ALPINE}\nRUN --security=insecure true\n`,
       "plain/Dockerfile": `FROM ${ALPINE}\nRUN echo plain > /plain\n`,
-      "diag/Dockerfile": `FROM ${ALPINE}\nRUN cat /etc/resolv.conf /etc/hosts; env | sort; wget -q -T 5 -O- http://example.com/ 2>&1 | head -2 || true\n`,
       // A step to a host that the proxy reads (MITM_HOST): it trusts the authority of the sandbox only with the secret
       // sand-ca (the CA bundle of the sandbox), the line of docs/docker-design.md ("The certificate authority in a step").
       "ca-step/Dockerfile": [
@@ -264,17 +263,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
 
   test("docker build: a cache mount, a heredoc, COPY --link and stages; docker images shows the short name; docker run", async () => {
     const built = await docker("a", ["build", "--progress", "plain", "-t", `bk-features-${id}`, "."], join(dir, "features"));
-    if (built.code !== 0) {
-      // TEMPORARY diagnostics.
-      const tar = join(dir, "features.tar");
-      const exported = await docker("a", ["buildx", "build", "--progress", "plain", "-t", `bk-features-${id}`, "-o", `type=docker,dest=${tar}`, "."], join(dir, "features"));
-      console.log("DIAG export", exported.code, exported.err.slice(-1500));
-      console.log("DIAG tar", (await run(["tar", "-tvf", tar])).out);
-      const loaded = await run(["sh", "-c", `docker load -i ${tar}`], client.a);
-      console.log("DIAG load", loaded.code, loaded.out, loaded.err);
-      const diag = await docker("a", ["build", "--progress", "plain", "--no-cache", "."], join(dir, "diag"));
-      console.log("DIAG step", diag.code, diag.err.slice(-4000));
-    }
     expect(built.code, built.err).toBe(0);
     // The builder of the sandbox did the build (the buildx builder sand), not the BuildKit of the engine.
     expect(built.err).toContain('building with "sand" instance using remote driver');

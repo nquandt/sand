@@ -1525,6 +1525,12 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
   read it as a sandbox). On the sandbox network (internal when the egress is not open), with the proxy variables of the
   sandbox in its environment, so the pulls of buildkitd (`FROM`, frontends) and the steps go through the egress of the
   sandbox. The CPU, memory and process limits of the sandbox. No privilege, no added capabilities.
+- **The DNS of a step.** buildkitd itself resolves names with the DNS of the engine (127.0.0.11 of the sandbox
+  network). A step does not: BuildKit drops a loopback name server from the resolv.conf of a step and puts 8.8.8.8
+  and 8.8.4.4, which an internal network does not reach (found by the CI job). So the Docker backend writes the proxy
+  of the builds (`proxies.default`) with the IP of the proxy on the sandbox network, not `sand-proxy`; it writes it at
+  each create and start of the sandbox. A step then reaches only the proxy (the hosts go to the proxy by name). With
+  an open egress and no proxy, a step uses the public name servers.
 - **The confinement.** A seccomp profile of Sand: the default profile of moby (docker-v29.10.1) and the calls that
   rootless BuildKit needs for its user and mount namespaces (`mount`, `umount2`, `pivot_root`, `setns`,
   `sethostname`, the new mount API). `unshare` and `clone` are allowed only without `CLONE_NEWNET`: a step cannot make
@@ -1549,7 +1555,9 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
 - **Images.** `default-load` sends the image to `POST /images/load`. The broker now allows a load: it reads the tar
   stream, rewrites the names of `manifest.json` and `index.json` into the namespace of the sandbox (`sand.invalid/<id>/`,
   "Image names"), refuses a reserved name, links or odd entries at those names, `..` paths and a compressed archive,
-  and passes the layers on as they are. `docker load` works with the same rewrite.
+  and passes the layers on as they are. `docker load` works with the same rewrite. The broker does not half-close
+  the engine connection at the end of the archive: the HTTP server of dockerd reads that as a client that went away
+  and cancels the load (buildx then says "context canceled"; found by the CI job).
 - **Cache.** The cache is in the volume `sand-builder-<id>`, of one sandbox. `docker buildx prune` prunes it.
   `POST /build/prune` on the engine stays refused, with a hint to `docker buildx prune`.
 - **Disk.** buildkitd garbage collects at a cap (`--oci-worker-gc-keepstorage`, 10 GB by default,
