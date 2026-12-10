@@ -1,0 +1,57 @@
+Chromium 159.0.8154.6
+react desktop 0 {"tail":523,"full":228,"heap":18,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react desktop 1 {"tail":302,"full":219,"heap":18,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react desktop 2 {"tail":296,"full":211,"heap":18,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react desktop 3 {"tail":285,"full":235,"heap":18,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react desktop 4 {"tail":285,"full":190,"heap":18,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react 4x 0 {"tail":1290,"full":901,"heap":19,"drafts":0,"ok":true,"scrollP95":90,"top":true,"err":0}
+react 4x 1 {"tail":1106,"full":780,"heap":18,"drafts":0,"ok":true,"scrollP95":90,"top":true,"err":0}
+react 4x 2 {"tail":1120,"full":873,"heap":18,"drafts":0,"ok":true,"scrollP95":89,"top":true,"err":0}
+react 4x 3 {"tail":1224,"full":932,"heap":19,"drafts":0,"ok":true,"scrollP95":90,"top":true,"err":0}
+react 4x 4 {"tail":1103,"full":808,"heap":18,"drafts":0,"ok":true,"scrollP95":80,"top":true,"err":0}
+react 6x 0 {"tail":1932,"full":1417,"heap":19,"drafts":65,"ok":true,"scrollP95":140,"top":true,"err":0}
+react 6x 1 {"tail":1868,"full":1355,"heap":19,"drafts":84,"ok":true,"scrollP95":140,"top":true,"err":0}
+react 6x 2 {"tail":1847,"full":1322,"heap":19,"drafts":72,"ok":true,"scrollP95":140,"top":true,"err":0}
+react 6x 3 {"tail":1825,"full":1320,"heap":19,"drafts":69,"ok":true,"scrollP95":140,"top":true,"err":0}
+react 6x 4 {"tail":1908,"full":1351,"heap":19,"drafts":69,"ok":true,"scrollP95":140,"top":true,"err":0}
+react-lite desktop 0 {"tail":192,"full":133,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react-lite desktop 1 {"tail":166,"full":136,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react-lite desktop 2 {"tail":163,"full":144,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react-lite desktop 3 {"tail":159,"full":133,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react-lite desktop 4 {"tail":154,"full":143,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+react-lite 4x 0 {"tail":737,"full":526,"heap":16,"drafts":0,"ok":true,"scrollP95":40,"top":true,"err":0}
+react-lite 4x 1 {"tail":744,"full":502,"heap":16,"drafts":0,"ok":true,"scrollP95":40,"top":true,"err":0}
+react-lite 4x 2 {"tail":759,"full":516,"heap":16,"drafts":0,"ok":true,"scrollP95":40,"top":true,"err":0}
+react-lite 4x 3 {"tail":898,"full":512,"heap":16,"drafts":0,"ok":true,"scrollP95":40,"top":true,"err":0}
+react-lite 4x 4 {"tail":711,"full":508,"heap":16,"drafts":0,"ok":true,"scrollP95":40,"top":true,"err":0}
+react-lite 6x 0 {"tail":1202,"full":884,"heap":16,"drafts":0,"ok":true,"scrollP95":80,"top":true,"err":0}
+react-lite 6x 1 {"tail":1176,"full":897,"heap":16,"drafts":0,"ok":true,"scrollP95":79,"top":true,"err":0}
+react-lite 6x 2 {"tail":1219,"full":906,"heap":16,"drafts":0,"ok":true,"scrollP95":80,"top":true,"err":0}
+react-lite 6x 3 {"tail":1237,"full":823,"heap":16,"drafts":0,"ok":true,"scrollP95":79,"top":true,"err":0}
+react-lite 6x 4 {"tail":1218,"full":900,"heap":16,"drafts":57,"ok":true,"scrollP95":79,"top":true,"err":0}
+solid desktop 0 {"tail":173,"full":132,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+solid desktop 1 {"tail":148,"full":124,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+solid desktop 2 {"tail":145,"full":140,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+solid desktop 3 {"tail":168,"full":146,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+solid desktop 4 {"tail":155,"full":134,"heap":16,"drafts":0,"ok":true,"scrollP95":10,"top":true,"err":0}
+solid 4x 0 {"tail":674,"full":484,"heap":16,"drafts":0,"ok":true,"scrollP95":30,"top":true,"err":0}
+solid 4x 1 {"tail":650,"full":530,"heap":16,"drafts":0,"ok":true,"scrollP95":30,"top":true,"err":0}
+solid 4x 2 {"tail":691,"full":538,"heap":16,"drafts":0,"ok":true,"scrollP95":30,"top":true,"err":0}
+solid 4x 3 {"tail":676,"full":526,"heap":16,"drafts":0,"ok":true,"scrollP95":30,"top":true,"err":0}
+solid 4x 4 {"tail":613,"full":543,"heap":16,"drafts":0,"ok":true,"scrollP95":30,"top":true,"err":0}
+solid 6x 0 {"tail":1085,"full":808,"heap":16,"drafts":0,"ok":true,"scrollP95":60,"top":true,"err":0}
+solid 6x 1 {"tail":1188,"full":804,"heap":16,"drafts":0,"ok":true,"scrollP95":60,"top":true,"err":0}
+solid 6x 2 {"tail":1070,"full":843,"heap":16,"drafts":0,"ok":true,"scrollP95":60,"top":true,"err":0}
+solid 6x 3 {"tail":1099,"full":826,"heap":16,"drafts":0,"ok":true,"scrollP95":60,"top":true,"err":0}
+solid 6x 4 {"tail":1205,"full":916,"heap":16,"drafts":0,"ok":true,"scrollP95":60,"top":true,"err":0}
+| view/profile | first bottom render, cold (ms) | first bottom render, warm (ms) | load 5,000 + render (ms) | of it: fetch + reduce (ms) | heap (MB) | draft long tasks (count) | draft worst long task (ms) | draft worst frame (ms) | tool-phase worst long task (ms) | tool-phase worst frame (ms) | scroll p50 | scroll p95 | scroll p99 | scroll frames > 50 ms | live text correct + at bottom | reached top |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| react/desktop | 296 | 126 | 220 | 101 | 19 | 0.0 | 0.0 | 11 | 0.0 | 30 | 10 | 10 | 20 | 0.0 | yes | yes |
+| react/4x | 1121 | 449 | 874 | 316 | 19 | 0.0 | 0.0 | 50 | 0.0 | 40 | 20 | 90 | 110 | 382 | yes | yes |
+| react/6x | 1869 | 704 | 1352 | 481 | 19 | 1.0 | 69 | 90 | 60 | 60 | 30 | 140 | 180 | 653 | yes | yes |
+| react-lite/desktop | 163 | 88 | 137 | 90 | 17 | 0.0 | 0.0 | 14 | 0.0 | 10 | 10 | 10 | 10 | 0.0 | yes | yes |
+| react-lite/4x | 744 | 211 | 513 | 298 | 17 | 0.0 | 0.0 | 30 | 0.0 | 40 | 10 | 40 | 50 | 48 | yes | yes |
+| react-lite/6x | 1218 | 344 | 897 | 489 | 17 | 0.0 | 0.0 | 50 | 0.0 | 60 | 20 | 80 | 100 | 411 | yes | yes |
+| solid/desktop | 156 | 77 | 134 | 87 | 16 | 0.0 | 0.0 | 10 | 0.0 | 10 | 10 | 10 | 10 | 0.0 | yes | yes |
+| solid/4x | 675 | 228 | 530 | 315 | 16 | 0.0 | 0.0 | 20 | 0.0 | 20 | 10 | 30 | 40 | 9.0 | yes | yes |
+| solid/6x | 1100 | 387 | 827 | 502 | 16 | 0.0 | 0.0 | 50 | 0.0 | 34 | 10 | 60 | 80 | 193 | yes | yes |

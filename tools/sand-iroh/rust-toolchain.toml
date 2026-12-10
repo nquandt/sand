@@ -1,0 +1,5 @@
+# The pinned Rust of sand-iroh for local builds and CI (.github/workflows/ci.yml). The image builds it in
+# rust:1-bookworm (images/base/Dockerfile). iroh 1.6.0 needs Rust 1.91 or newer.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"

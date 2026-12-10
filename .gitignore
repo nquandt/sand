@@ -1,0 +1,19 @@
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.sand/
+
+# Local secrets and deployment files: never commit them.
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+poc.json
+*profile*.json
+identities.json

@@ -1,0 +1,4562 @@
+{
+ "chromium": "159.0.8154.6",
+ "when": "2026-11-25T05:01:54.587Z",
+ "runs": 5,
+ "step": 800,
+ "results": {
+  "react/desktop": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 24.80000001192093,
+     "applyMs": 0.30000001192092896,
+     "renderMs": 186.39999997615814,
+     "loadToRenderMs": 211.5,
+     "navToRenderMs": 523,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 5.5,
+     "applyMs": 0.10000002384185791,
+     "renderMs": 70.69999998807907,
+     "loadToRenderMs": 76.30000001192093,
+     "navToRenderMs": 132.9000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 103.5,
+     "applyMs": 4,
+     "renderMs": 121.39999997615814,
+     "loadToRenderMs": 228.89999997615814,
+     "navToRenderMs": 286,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.8756103515625,
+    "open": {
+     "ok": true,
+     "ms": 5.899999976158142
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 492,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 40.09999999999991,
+       "over50": 0
+      },
+      "lateMs": 1.399999976158142
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1482,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.300000000001091,
+       "max": 140,
+       "over50": 2
+      },
+      "lateMs": 2.400000035762787
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1832,
+     "p50": 10,
+     "p95": 10.200000000000728,
+     "p99": 20,
+     "max": 289.7999999999993,
+     "over50": 1,
+     "steps": 1832,
+     "reachedTop": true,
+     "durationMs": 19247.599999964237,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 25.19999998807907,
+     "applyMs": 0.40000003576278687,
+     "renderMs": 131.79999995231628,
+     "loadToRenderMs": 157.39999997615814,
+     "navToRenderMs": 302.69999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 6.600000023841858,
+     "applyMs": 0.09999996423721313,
+     "renderMs": 55.80000001192093,
+     "loadToRenderMs": 62.5,
+     "navToRenderMs": 125.80000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 97.09999996423721,
+     "applyMs": 4.200000047683716,
+     "renderMs": 118.59999996423721,
+     "loadToRenderMs": 219.89999997615814,
+     "navToRenderMs": 281.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.871097564697266,
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 56,
+      "over100": 0,
+      "total": 56,
+      "frames": {
+       "frames": 431,
+       "p50": 10,
+       "p95": 10.199999999999818,
+       "p99": 50.19999999999982,
+       "max": 61.900000000000546,
+       "over50": 5
+      },
+      "lateMs": 52.30000001192093
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999999818,
+       "max": 11.299999999999272,
+       "over50": 0
+      },
+      "lateMs": 2.299999952316284
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1852,
+     "p50": 10,
+     "p95": 10.30000000000291,
+     "p99": 20.099999999998545,
+     "max": 20.60000000000582,
+     "over50": 0,
+     "steps": 1852,
+     "reachedTop": true,
+     "durationMs": 19306.5,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 25.600000023841858,
+     "applyMs": 0.3999999761581421,
+     "renderMs": 145.5,
+     "loadToRenderMs": 171.5,
+     "navToRenderMs": 296.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 4.600000023841858,
+     "applyMs": 0.10000002384185791,
+     "renderMs": 55.59999996423721,
+     "loadToRenderMs": 60.30000001192093,
+     "navToRenderMs": 113.09999996423721,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 94.70000004768372,
+     "applyMs": 3.699999988079071,
+     "renderMs": 112.80000001192093,
+     "loadToRenderMs": 211.20000004768372,
+     "navToRenderMs": 275,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.87010955810547,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 493,
+       "p50": 10,
+       "p95": 10.100000000000023,
+       "p99": 10.299999999999955,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 1.699999988079071
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999999818,
+       "max": 10.30000000000291,
+       "over50": 0
+      },
+      "lateMs": 4.800000011920929
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1852,
+     "p50": 10,
+     "p95": 10.19999999999709,
+     "p99": 20,
+     "max": 29.89999999999418,
+     "over50": 0,
+     "steps": 1852,
+     "reachedTop": true,
+     "durationMs": 19097.69999998808,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 24.400000035762787,
+     "applyMs": 0.3999999761581421,
+     "renderMs": 134.9000000357628,
+     "loadToRenderMs": 159.70000004768372,
+     "navToRenderMs": 285.7000000476837,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 5.199999988079071,
+     "applyMs": 0.09999996423721313,
+     "renderMs": 64.70000004768372,
+     "loadToRenderMs": 70,
+     "navToRenderMs": 126.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 104.10000002384186,
+     "applyMs": 4,
+     "renderMs": 127.09999996423721,
+     "loadToRenderMs": 235.19999998807907,
+     "navToRenderMs": 294.69999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.87120819091797,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 496,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.299999999999955,
+       "max": 10.5,
+       "over50": 0
+      },
+      "lateMs": 1.800000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.200000000000728,
+       "max": 11.700000000000728,
+       "over50": 0
+      },
+      "lateMs": 2
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1852,
+     "p50": 10,
+     "p95": 10.30000000000291,
+     "p99": 20,
+     "max": 30.099999999998545,
+     "over50": 0,
+     "steps": 1852,
+     "reachedTop": true,
+     "durationMs": 19237.19999998808,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 22.69999998807907,
+     "applyMs": 0.40000003576278687,
+     "renderMs": 146.69999998807907,
+     "loadToRenderMs": 169.80000001192093,
+     "navToRenderMs": 285.69999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 5.700000047683716,
+     "applyMs": 0.19999998807907104,
+     "renderMs": 60.59999996423721,
+     "loadToRenderMs": 66.5,
+     "navToRenderMs": 126.29999995231628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 85.5,
+     "applyMs": 3.5,
+     "renderMs": 101,
+     "loadToRenderMs": 190,
+     "navToRenderMs": 253.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.871196746826172,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999999932,
+       "max": 12.899999999999636,
+       "over50": 0
+      },
+      "lateMs": 1.399999976158142
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1504,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.200000000000728,
+       "max": 10.300000000001091,
+       "over50": 0
+      },
+      "lateMs": 2.300000011920929
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1852,
+     "p50": 10,
+     "p95": 10.299999999995634,
+     "p99": 20.099999999998545,
+     "max": 30.5,
+     "over50": 0,
+     "steps": 1852,
+     "reachedTop": true,
+     "durationMs": 19137.19999998808,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "react/4x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 140.69999998807907,
+     "applyMs": 1.9000000357627869,
+     "renderMs": 687.5999999642372,
+     "loadToRenderMs": 830.1999999880791,
+     "navToRenderMs": 1290,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 32.09999996423721,
+     "applyMs": 0.6000000238418579,
+     "renderMs": 272.89999997615814,
+     "loadToRenderMs": 305.5999999642372,
+     "navToRenderMs": 434.39999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 310.80000001192093,
+     "applyMs": 19.099999964237213,
+     "renderMs": 571.4000000357628,
+     "loadToRenderMs": 901.3000000119209,
+     "navToRenderMs": 1022.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.1978759765625,
+    "open": {
+     "ok": true,
+     "ms": 9.599999964237213
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 401,
+       "p50": 10,
+       "p95": 30,
+       "p99": 30.200000000000273,
+       "max": 40,
+       "over50": 0
+      },
+      "lateMs": 15
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1486,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 19.899999999997817,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 36.5
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2212,
+     "p50": 20,
+     "p95": 90,
+     "p99": 110.10000000000582,
+     "max": 150,
+     "over50": 377,
+     "steps": 2212,
+     "reachedTop": true,
+     "durationMs": 63535,
+     "longTasks": {
+      "count": 399,
+      "max": 152,
+      "over100": 53,
+      "total": 31032
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 113,
+     "applyMs": 2,
+     "renderMs": 622.8000000119209,
+     "loadToRenderMs": 737.8000000119209,
+     "navToRenderMs": 1106.300000011921,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 37.89999997615814,
+     "applyMs": 0.800000011920929,
+     "renderMs": 288.0999999642372,
+     "loadToRenderMs": 326.7999999523163,
+     "navToRenderMs": 449.7999999523163,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 276.39999997615814,
+     "applyMs": 22.5,
+     "renderMs": 481.5,
+     "loadToRenderMs": 780.3999999761581,
+     "navToRenderMs": 896.1999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.88623046875,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 400,
+       "p50": 10,
+       "p95": 30,
+       "p99": 30.09999999999991,
+       "max": 40,
+       "over50": 0
+      },
+      "lateMs": 31
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1488,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 11.5,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 30.19999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 20,
+     "p95": 90,
+     "p99": 110.09999999999854,
+     "max": 170,
+     "over50": 394,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 64374.39999997616,
+     "longTasks": {
+      "count": 412,
+      "max": 169,
+      "over100": 70,
+      "total": 32491
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 114.10000002384186,
+     "applyMs": 1.699999988079071,
+     "renderMs": 608.1999999880791,
+     "loadToRenderMs": 724,
+     "navToRenderMs": 1120.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 35.5,
+     "applyMs": 0.699999988079071,
+     "renderMs": 287.4000000357628,
+     "loadToRenderMs": 323.60000002384186,
+     "navToRenderMs": 448.7000000476837,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 283.4000000357628,
+     "applyMs": 22,
+     "renderMs": 568.0999999642372,
+     "loadToRenderMs": 873.5,
+     "navToRenderMs": 985.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.88531494140625,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 438,
+       "p50": 10,
+       "p95": 20.09999999999991,
+       "p99": 30,
+       "max": 30.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 41.59999996423721
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1488,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.299999999999272,
+       "max": 60.099999999998545,
+       "over50": 1
+      },
+      "lateMs": 33.200000047683716
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 20,
+     "p95": 89.90000000000146,
+     "p99": 119.90000000000146,
+     "max": 179.90000000000146,
+     "over50": 391,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 62958.89999997616,
+     "longTasks": {
+      "count": 414,
+      "max": 173,
+      "over100": 59,
+      "total": 31897
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 129,
+     "applyMs": 2,
+     "renderMs": 678.6000000238419,
+     "loadToRenderMs": 809.6000000238419,
+     "navToRenderMs": 1224.300000011921,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 31,
+     "applyMs": 0.6000000238418579,
+     "renderMs": 281.10000002384186,
+     "loadToRenderMs": 312.7000000476837,
+     "navToRenderMs": 440.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 309.10000002384186,
+     "applyMs": 25.19999998807907,
+     "renderMs": 597.8000000119209,
+     "loadToRenderMs": 932.1000000238419,
+     "navToRenderMs": 1063.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.194263458251953,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 416,
+       "p50": 10,
+       "p95": 29.90000000000009,
+       "p99": 30.09999999999991,
+       "max": 39.902000000000044,
+       "over50": 0
+      },
+      "lateMs": 13.300000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1470,
+       "p50": 10,
+       "p95": 10.199999999998909,
+       "p99": 20,
+       "max": 30.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 25.5
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 20,
+     "p95": 90,
+     "p99": 110.10000000000582,
+     "max": 169.90000000000146,
+     "over50": 382,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 63912.59999996424,
+     "longTasks": {
+      "count": 412,
+      "max": 171,
+      "over100": 66,
+      "total": 32334
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 101.80000001192093,
+     "applyMs": 1.4000000357627869,
+     "renderMs": 610,
+     "loadToRenderMs": 713.2000000476837,
+     "navToRenderMs": 1103.2000000476837,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 35.09999996423721,
+     "applyMs": 1.4000000357627869,
+     "renderMs": 361.5999999642372,
+     "loadToRenderMs": 398.0999999642372,
+     "navToRenderMs": 552.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 297.10000002384186,
+     "applyMs": 18.69999998807907,
+     "renderMs": 492.60000002384186,
+     "loadToRenderMs": 808.4000000357628,
+     "navToRenderMs": 969.9000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 18.886096954345703,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 433,
+       "p50": 10,
+       "p95": 20.09999999999991,
+       "p99": 30.09999999999991,
+       "max": 39.899999999999864,
+       "over50": 0
+      },
+      "lateMs": 22.900000035762787
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1487,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 19.899999999999636,
+       "max": 39.900000000001455,
+       "over50": 0
+      },
+      "lateMs": 25.600000023841858
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 19.900000000001455,
+     "p95": 80.09999999999854,
+     "p99": 110,
+     "max": 150,
+     "over50": 357,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 60011,
+     "longTasks": {
+      "count": 378,
+      "max": 149,
+      "over100": 38,
+      "total": 28516
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "react/6x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 187.10000002384186,
+     "applyMs": 3.199999988079071,
+     "renderMs": 1096.699999988079,
+     "loadToRenderMs": 1287,
+     "navToRenderMs": 1932.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 44.19999998807907,
+     "applyMs": 0.6000000238418579,
+     "renderMs": 519.8999999761581,
+     "loadToRenderMs": 564.6999999880791,
+     "navToRenderMs": 716.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 487.0999999642372,
+     "applyMs": 34.60000002384186,
+     "renderMs": 896.1999999880791,
+     "loadToRenderMs": 1417.8999999761581,
+     "navToRenderMs": 1619.800000011921,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.181427001953125,
+    "open": {
+     "ok": true,
+     "ms": 29.19999998807907
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 201,
+       "p50": 20,
+       "p95": 50,
+       "p99": 60,
+       "max": 60.100000000000364,
+       "over50": 8
+      },
+      "lateMs": 68.90000003576279
+     },
+     "drafts": {
+      "count": 1,
+      "max": 65,
+      "over100": 0,
+      "total": 65,
+      "frames": {
+       "frames": 1239,
+       "p50": 10,
+       "p95": 20.100000000002183,
+       "p99": 40,
+       "max": 79.89999999999782,
+       "over50": 2
+      },
+      "lateMs": 55.69999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2212,
+     "p50": 30,
+     "p95": 140.09999999999854,
+     "p99": 180,
+     "max": 259.79999999999563,
+     "over50": 667,
+     "steps": 2212,
+     "reachedTop": true,
+     "durationMs": 98772.29999995232,
+     "longTasks": {
+      "count": 674,
+      "max": 265,
+      "over100": 282,
+      "total": 66734
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 182.10000002384186,
+     "applyMs": 2.300000011920929,
+     "renderMs": 1046,
+     "loadToRenderMs": 1230.4000000357628,
+     "navToRenderMs": 1868.9000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 56.5,
+     "applyMs": 1.899999976158142,
+     "renderMs": 499.5,
+     "loadToRenderMs": 557.8999999761581,
+     "navToRenderMs": 752.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 442.89999997615814,
+     "applyMs": 32.80000001192093,
+     "renderMs": 879.8000000119209,
+     "loadToRenderMs": 1355.5,
+     "navToRenderMs": 1532.300000011921,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.17458724975586,
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 60,
+      "over100": 0,
+      "total": 60,
+      "frames": {
+       "frames": 176,
+       "p50": 29.899999999999636,
+       "p95": 50.100000000000364,
+       "p99": 59.899999999999636,
+       "max": 60.100000000000364,
+       "over50": 12
+      },
+      "lateMs": 66.59999996423721
+     },
+     "drafts": {
+      "count": 1,
+      "max": 84,
+      "over100": 0,
+      "total": 84,
+      "frames": {
+       "frames": 1117,
+       "p50": 10,
+       "p95": 30.099999999998545,
+       "p99": 50.099999999998545,
+       "max": 100,
+       "over50": 12
+      },
+      "lateMs": 65.5
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 29.900000000001455,
+     "p95": 140,
+     "p99": 180.09999999999854,
+     "max": 259.90000000000146,
+     "over50": 663,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 97555,
+     "longTasks": {
+      "count": 661,
+      "max": 257,
+      "over100": 290,
+      "total": 65707
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 188.89999997615814,
+     "applyMs": 3,
+     "renderMs": 1059.6000000238419,
+     "loadToRenderMs": 1251.5,
+     "navToRenderMs": 1847.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 54.19999998807907,
+     "applyMs": 0.7000000476837158,
+     "renderMs": 448.19999998807907,
+     "loadToRenderMs": 503.10000002384186,
+     "navToRenderMs": 695.8000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 449.69999998807907,
+     "applyMs": 31.69999998807907,
+     "renderMs": 841.1000000238419,
+     "loadToRenderMs": 1322.5,
+     "navToRenderMs": 1508.199999988079,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.17498016357422,
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 63,
+      "over100": 0,
+      "total": 63,
+      "frames": {
+       "frames": 190,
+       "p50": 20.100000000000364,
+       "p95": 50,
+       "p99": 59.90000000000009,
+       "max": 60,
+       "over50": 7
+      },
+      "lateMs": 60.60000002384186
+     },
+     "drafts": {
+      "count": 1,
+      "max": 72,
+      "over100": 0,
+      "total": 72,
+      "frames": {
+       "frames": 1235,
+       "p50": 10,
+       "p95": 29.899999999997817,
+       "p99": 40.100000000000364,
+       "max": 90,
+       "over50": 7
+      },
+      "lateMs": 59.10000002384186
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 29.90000000000873,
+     "p95": 140,
+     "p99": 180,
+     "max": 270,
+     "over50": 653,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 97123.80000001192,
+     "longTasks": {
+      "count": 651,
+      "max": 267,
+      "over100": 280,
+      "total": 64937
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 176.89999997615814,
+     "applyMs": 3,
+     "renderMs": 1044.3999999761581,
+     "loadToRenderMs": 1224.2999999523163,
+     "navToRenderMs": 1825.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 52.80000001192093,
+     "applyMs": 1,
+     "renderMs": 468.69999998807907,
+     "loadToRenderMs": 522.5,
+     "navToRenderMs": 704,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 449.0999999642372,
+     "applyMs": 30.400000035762787,
+     "renderMs": 840.5999999642372,
+     "loadToRenderMs": 1320.0999999642372,
+     "navToRenderMs": 1488.2999999523163,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.18090057373047,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 194,
+       "p50": 20,
+       "p95": 50,
+       "p99": 50.09999999999991,
+       "max": 59.90000000000009,
+       "over50": 9
+      },
+      "lateMs": 63.5
+     },
+     "drafts": {
+      "count": 1,
+      "max": 69,
+      "over100": 0,
+      "total": 69,
+      "frames": {
+       "frames": 1224,
+       "p50": 10,
+       "p95": 29.900000000001455,
+       "p99": 40,
+       "max": 89.89999999999782,
+       "over50": 2
+      },
+      "lateMs": 52.60000002384186
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 29.90000000000873,
+     "p95": 140,
+     "p99": 189.90000000000146,
+     "max": 239.90000000000146,
+     "over50": 635,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 96480.30000001192,
+     "longTasks": {
+      "count": 647,
+      "max": 244,
+      "over100": 276,
+      "total": 64296
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 187.60000002384186,
+     "applyMs": 3.5,
+     "renderMs": 1099,
+     "loadToRenderMs": 1290.1000000238419,
+     "navToRenderMs": 1908,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 56.5,
+     "applyMs": 1.399999976158142,
+     "renderMs": 448,
+     "loadToRenderMs": 505.89999997615814,
+     "navToRenderMs": 702.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 475.60000002384186,
+     "applyMs": 30.599999964237213,
+     "renderMs": 845.6000000238419,
+     "loadToRenderMs": 1351.800000011921,
+     "navToRenderMs": 1523.9000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 19.18008041381836,
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 68,
+      "over100": 0,
+      "total": 68,
+      "frames": {
+       "frames": 189,
+       "p50": 20.100000000000364,
+       "p95": 50,
+       "p99": 60,
+       "max": 60,
+       "over50": 6
+      },
+      "lateMs": 62
+     },
+     "drafts": {
+      "count": 1,
+      "max": 69,
+      "over100": 0,
+      "total": 69,
+      "frames": {
+       "frames": 1251,
+       "p50": 10,
+       "p95": 20.100000000000364,
+       "p99": 40,
+       "max": 80.10000000000036,
+       "over50": 4
+      },
+      "lateMs": 55.10000002384186
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2197,
+     "p50": 30,
+     "p95": 140,
+     "p99": 180,
+     "max": 260,
+     "over50": 652,
+     "steps": 2197,
+     "reachedTop": true,
+     "durationMs": 97161,
+     "longTasks": {
+      "count": 662,
+      "max": 251,
+      "over100": 279,
+      "total": 65358
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "react-lite/desktop": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 24.100000023841858,
+     "applyMs": 1.199999988079071,
+     "renderMs": 95.80000001192093,
+     "loadToRenderMs": 121.10000002384186,
+     "navToRenderMs": 192.70000004768372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 6.5,
+     "applyMs": 0.19999998807907104,
+     "renderMs": 47.80000001192093,
+     "loadToRenderMs": 54.5,
+     "navToRenderMs": 87.60000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 80.10000002384186,
+     "applyMs": 3.800000011920929,
+     "renderMs": 49.80000001192093,
+     "loadToRenderMs": 133.70000004768372,
+     "navToRenderMs": 167.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.544788360595703,
+    "open": {
+     "ok": true,
+     "ms": 7.5
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.200000000000273,
+       "p99": 10.300000000000182,
+       "max": 10.300000000000182,
+       "over50": 0
+      },
+      "lateMs": 1.5999999642372131
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1504,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.199999999999818,
+       "max": 10.5,
+       "over50": 0
+      },
+      "lateMs": 1.4000000357627869
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1904,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.200000000000728,
+     "max": 14.599999999998545,
+     "over50": 0,
+     "steps": 1904,
+     "reachedTop": true,
+     "durationMs": 19048.19999998808,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 27.30000001192093,
+     "applyMs": 1,
+     "renderMs": 66.69999998807907,
+     "loadToRenderMs": 95,
+     "navToRenderMs": 166.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 5,
+     "applyMs": 0.09999996423721313,
+     "renderMs": 44,
+     "loadToRenderMs": 49.09999996423721,
+     "navToRenderMs": 77.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 86.40000003576279,
+     "applyMs": 3.199999988079071,
+     "renderMs": 47.09999996423721,
+     "loadToRenderMs": 136.69999998807907,
+     "navToRenderMs": 165.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.5433349609375,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.200000000000045,
+       "over50": 0
+      },
+      "lateMs": 1
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999998909,
+       "max": 14.800000000000182,
+       "over50": 0
+      },
+      "lateMs": 1.100000023841858
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.10000000000582,
+     "p99": 10.10000000000582,
+     "max": 14.799999999999272,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977.69999998808,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 21.69999998807907,
+     "applyMs": 1,
+     "renderMs": 79.40000003576279,
+     "loadToRenderMs": 102.10000002384186,
+     "navToRenderMs": 163,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 4.600000023841858,
+     "applyMs": 0,
+     "renderMs": 42,
+     "loadToRenderMs": 46.60000002384186,
+     "navToRenderMs": 77.39999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 90.20000004768372,
+     "applyMs": 3.5,
+     "renderMs": 50.89999997615814,
+     "loadToRenderMs": 144.60000002384186,
+     "navToRenderMs": 179.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.543365478515625,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.199999999999932,
+       "p99": 10.300000000000182,
+       "max": 10.300000000000182,
+       "over50": 0
+      },
+      "lateMs": 2
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000002183,
+       "max": 12.399999999999636,
+       "over50": 0
+      },
+      "lateMs": 1.899999976158142
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.200000000000728,
+     "max": 12.100000000002183,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977.599999964237,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 20.5,
+     "applyMs": 1.199999988079071,
+     "renderMs": 76.30000001192093,
+     "loadToRenderMs": 98,
+     "navToRenderMs": 159.10000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 7.5,
+     "applyMs": 0.10000002384185791,
+     "renderMs": 48.10000002384186,
+     "loadToRenderMs": 55.700000047683716,
+     "navToRenderMs": 96.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 83.40000003576279,
+     "applyMs": 3.199999988079071,
+     "renderMs": 46.69999998807907,
+     "loadToRenderMs": 133.30000001192093,
+     "navToRenderMs": 167.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.543014526367188,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 2
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.19999999999709,
+       "max": 13.799999999999272,
+       "over50": 0
+      },
+      "lateMs": 2.200000047683716
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.200000000004366,
+     "max": 11.799999999995634,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977.600000023842,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 20.69999998807907,
+     "applyMs": 1.199999988079071,
+     "renderMs": 72.10000002384186,
+     "loadToRenderMs": 94,
+     "navToRenderMs": 154.60000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 6.100000023841858,
+     "applyMs": 0.10000002384185791,
+     "renderMs": 47.19999998807907,
+     "loadToRenderMs": 53.40000003576279,
+     "navToRenderMs": 96.40000003576279,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 94.39999997615814,
+     "applyMs": 3.100000023841858,
+     "renderMs": 45.69999998807907,
+     "loadToRenderMs": 143.19999998807907,
+     "navToRenderMs": 173.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.543331146240234,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.199999999999818,
+       "over50": 0
+      },
+      "lateMs": 1.899999976158142
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999998909,
+       "max": 15.300000000001091,
+       "over50": 0
+      },
+      "lateMs": 1.899999976158142
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.200000000000728,
+     "max": 20.200000000000728,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18987,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "react-lite/4x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 120.59999996423721,
+     "applyMs": 1.699999988079071,
+     "renderMs": 378.60000002384186,
+     "loadToRenderMs": 500.89999997615814,
+     "navToRenderMs": 737.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 27.30000001192093,
+     "applyMs": 0.6000000238418579,
+     "renderMs": 114.89999997615814,
+     "loadToRenderMs": 142.80000001192093,
+     "navToRenderMs": 207.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 275.89999997615814,
+     "applyMs": 20.400000035762787,
+     "renderMs": 229.69999998807907,
+     "loadToRenderMs": 526,
+     "navToRenderMs": 604.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.597354888916016,
+    "open": {
+     "ok": true,
+     "ms": 8.5
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 437,
+       "p50": 10,
+       "p95": 20.099999999999454,
+       "p99": 30,
+       "max": 30.09999999999991,
+       "over50": 0
+      },
+      "lateMs": 15.699999988079071
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1496,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.299999999999272,
+       "max": 30.199999999999818,
+       "over50": 0
+      },
+      "lateMs": 11
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2285,
+     "p50": 10.099999999998545,
+     "p95": 40.10000000000218,
+     "p99": 50.20000000000073,
+     "max": 79.89999999999782,
+     "over50": 49,
+     "steps": 2285,
+     "reachedTop": true,
+     "durationMs": 40862.90000003576,
+     "longTasks": {
+      "count": 76,
+      "max": 83,
+      "over100": 0,
+      "total": 4207
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 147.80000001192093,
+     "applyMs": 1.699999988079071,
+     "renderMs": 362.2000000476837,
+     "loadToRenderMs": 511.7000000476837,
+     "navToRenderMs": 744.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 26.5,
+     "applyMs": 0.7000000476837158,
+     "renderMs": 128.69999998807907,
+     "loadToRenderMs": 155.9000000357628,
+     "navToRenderMs": 219.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 275.2000000476837,
+     "applyMs": 22.299999952316284,
+     "renderMs": 205.30000001192093,
+     "loadToRenderMs": 502.80000001192093,
+     "navToRenderMs": 570.6999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.597904205322266,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 426,
+       "p50": 10,
+       "p95": 20.100000000000364,
+       "p99": 30.100000000000364,
+       "max": 40.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 15.900000035762787
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1498,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.299999999999272,
+       "max": 39.80000000000018,
+       "over50": 0
+      },
+      "lateMs": 31.30000001192093
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 10.099999999998545,
+     "p95": 40.10000000000218,
+     "p99": 59.900000000001455,
+     "max": 100.00000000000364,
+     "over50": 46,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 41364.80000001192,
+     "longTasks": {
+      "count": 71,
+      "max": 96,
+      "over100": 0,
+      "total": 4041
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 114.60000002384186,
+     "applyMs": 0.5,
+     "renderMs": 409,
+     "loadToRenderMs": 524.1000000238419,
+     "navToRenderMs": 759.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 25.399999976158142,
+     "applyMs": 0.5,
+     "renderMs": 127.30000001192093,
+     "loadToRenderMs": 153.19999998807907,
+     "navToRenderMs": 211.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 278.4000000357628,
+     "applyMs": 23.80000001192093,
+     "renderMs": 214.39999997615814,
+     "loadToRenderMs": 516.6000000238419,
+     "navToRenderMs": 581.6999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.59737777709961,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 424,
+       "p50": 10,
+       "p95": 20.300000000000182,
+       "p99": 30.199999999999818,
+       "max": 40.100000000000136,
+       "over50": 0
+      },
+      "lateMs": 24.900000035762787
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1499,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999999818,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 10.699999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 10.099999999998545,
+     "p95": 40.099999999998545,
+     "p99": 50.200000000004366,
+     "max": 80.09999999999854,
+     "over50": 48,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 40887.30000001192,
+     "longTasks": {
+      "count": 72,
+      "max": 78,
+      "over100": 0,
+      "total": 4042
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 153.19999998807907,
+     "applyMs": 3.099999964237213,
+     "renderMs": 450.60000002384186,
+     "loadToRenderMs": 606.8999999761581,
+     "navToRenderMs": 898.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 28.30000001192093,
+     "applyMs": 0.699999988079071,
+     "renderMs": 120.19999998807907,
+     "loadToRenderMs": 149.19999998807907,
+     "navToRenderMs": 210,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 289,
+     "applyMs": 21.600000023841858,
+     "renderMs": 202,
+     "loadToRenderMs": 512.6000000238419,
+     "navToRenderMs": 580.1000000238419,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.59735870361328,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 442,
+       "p50": 10,
+       "p95": 20,
+       "p99": 29.899999999999977,
+       "max": 30.09999999999991,
+       "over50": 0
+      },
+      "lateMs": 20.30000001192093
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1499,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.299999999999272,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 12.699999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 10.099999999998545,
+     "p95": 40.099999999998545,
+     "p99": 50.10000000000218,
+     "max": 79.90000000000146,
+     "over50": 40,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 41374.60000002384,
+     "longTasks": {
+      "count": 82,
+      "max": 78,
+      "over100": 0,
+      "total": 4521
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 116.29999995231628,
+     "applyMs": 1.600000023841858,
+     "renderMs": 368.10000002384186,
+     "loadToRenderMs": 486,
+     "navToRenderMs": 711.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 31.5,
+     "applyMs": 0.7999999523162842,
+     "renderMs": 137.60000002384186,
+     "loadToRenderMs": 169.89999997615814,
+     "navToRenderMs": 244.69999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 260.60000002384186,
+     "applyMs": 20.69999998807907,
+     "renderMs": 227.4000000357628,
+     "loadToRenderMs": 508.7000000476837,
+     "navToRenderMs": 571.1000000238419,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.597354888916016,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 436,
+       "p50": 10,
+       "p95": 20.100000000000364,
+       "p99": 30.099999999999454,
+       "max": 39.90000000000009,
+       "over50": 0
+      },
+      "lateMs": 7.600000023841858
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1501,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000002183,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 10.199999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 10.099999999998545,
+     "p95": 40.10000000000582,
+     "p99": 60,
+     "max": 80,
+     "over50": 55,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 41423.40000003576,
+     "longTasks": {
+      "count": 79,
+      "max": 78,
+      "over100": 0,
+      "total": 4470
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "react-lite/6x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 203.19999998807907,
+     "applyMs": 2.800000011920929,
+     "renderMs": 610.3999999761581,
+     "loadToRenderMs": 816.3999999761581,
+     "navToRenderMs": 1202.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 6,
+     "applyMs": 0.5,
+     "renderMs": 177.69999998807907,
+     "loadToRenderMs": 184.19999998807907,
+     "navToRenderMs": 235.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 453.69999998807907,
+     "applyMs": 35.39999997615814,
+     "renderMs": 395.69999998807907,
+     "loadToRenderMs": 884.7999999523163,
+     "navToRenderMs": 985.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.60831069946289,
+    "open": {
+     "ok": true,
+     "ms": 11.300000011920929
+    },
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 69,
+      "over100": 0,
+      "total": 69,
+      "frames": {
+       "frames": 187,
+       "p50": 20.100000000000364,
+       "p95": 50,
+       "p99": 60,
+       "max": 60.299999999999955,
+       "over50": 9
+      },
+      "lateMs": 80.19999998807907
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1382,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 89.89999999999964,
+       "over50": 2
+      },
+      "lateMs": 39.69999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2285,
+     "p50": 20,
+     "p95": 80,
+     "p99": 100,
+     "max": 120,
+     "over50": 411,
+     "steps": 2285,
+     "reachedTop": true,
+     "durationMs": 64666.69999998808,
+     "longTasks": {
+      "count": 454,
+      "max": 119,
+      "over100": 19,
+      "total": 31612
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 208.4000000357628,
+     "applyMs": 3.5,
+     "renderMs": 574.3000000119209,
+     "loadToRenderMs": 786.2000000476837,
+     "navToRenderMs": 1176.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 46.30000001192093,
+     "applyMs": 1.100000023841858,
+     "renderMs": 178.29999995231628,
+     "loadToRenderMs": 225.69999998807907,
+     "navToRenderMs": 339.39999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 494.0999999642372,
+     "applyMs": 29.100000023841858,
+     "renderMs": 374,
+     "loadToRenderMs": 897.1999999880791,
+     "navToRenderMs": 1003.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.92084503173828,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 200,
+       "p50": 20,
+       "p95": 50,
+       "p99": 60,
+       "max": 60,
+       "over50": 3
+      },
+      "lateMs": 59.59999996423721
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1369,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 45.19999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 20,
+     "p95": 79.90000000000146,
+     "p99": 100,
+     "max": 130.09999999999854,
+     "over50": 412,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 65326.10000002384,
+     "longTasks": {
+      "count": 466,
+      "max": 132,
+      "over100": 17,
+      "total": 32042
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 180.5,
+     "applyMs": 3,
+     "renderMs": 649.2999999523163,
+     "loadToRenderMs": 832.7999999523163,
+     "navToRenderMs": 1219.2999999523163,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 47.80000001192093,
+     "applyMs": 0.7999999523162842,
+     "renderMs": 192.9000000357628,
+     "loadToRenderMs": 241.5,
+     "navToRenderMs": 350,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 501.80000001192093,
+     "applyMs": 29.30000001192093,
+     "renderMs": 375.80000001192093,
+     "loadToRenderMs": 906.9000000357628,
+     "navToRenderMs": 1013,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.91986083984375,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 191,
+       "p50": 20.199999999999818,
+       "p95": 50,
+       "p99": 60,
+       "max": 60,
+       "over50": 9
+      },
+      "lateMs": 77.29999995231628
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1360,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 49.899999999999636,
+       "over50": 0
+      },
+      "lateMs": 42.10000002384186
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 20,
+     "p95": 80,
+     "p99": 99.89999999999418,
+     "max": 140,
+     "over50": 413,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 65665.19999998808,
+     "longTasks": {
+      "count": 476,
+      "max": 138,
+      "over100": 14,
+      "total": 33075
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 233.60000002384186,
+     "applyMs": 2.699999988079071,
+     "renderMs": 611.3000000119209,
+     "loadToRenderMs": 847.6000000238419,
+     "navToRenderMs": 1237.6000000238419,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 42.80000001192093,
+     "applyMs": 1,
+     "renderMs": 201.80000001192093,
+     "loadToRenderMs": 245.60000002384186,
+     "navToRenderMs": 344.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 431.7000000476837,
+     "applyMs": 35.19999998807907,
+     "renderMs": 356.89999997615814,
+     "loadToRenderMs": 823.8000000119209,
+     "navToRenderMs": 916.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.597858428955078,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 182,
+       "p50": 29.90000000000009,
+       "p95": 50,
+       "p99": 60.09999999999991,
+       "max": 70,
+       "over50": 9
+      },
+      "lateMs": 66.80000001192093
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1398,
+       "p50": 10,
+       "p95": 20,
+       "p99": 20.100000000000364,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 44.80000001192093
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 20,
+     "p95": 79.80000000000291,
+     "p99": 99.90000000000146,
+     "max": 129.90000000000146,
+     "over50": 400,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 63985.19999998808,
+     "longTasks": {
+      "count": 451,
+      "max": 126,
+      "over100": 19,
+      "total": 31019
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 215.4000000357628,
+     "applyMs": 3.300000011920929,
+     "renderMs": 613.5,
+     "loadToRenderMs": 832.2000000476837,
+     "navToRenderMs": 1218.2000000476837,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 49.80000001192093,
+     "applyMs": 0.699999988079071,
+     "renderMs": 210.5,
+     "loadToRenderMs": 261,
+     "navToRenderMs": 351.89999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 432,
+     "applyMs": 27.80000001192093,
+     "renderMs": 440.19999998807907,
+     "loadToRenderMs": 900,
+     "navToRenderMs": 997.1999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.909297943115234,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 190,
+       "p50": 20.100000000000364,
+       "p95": 50,
+       "p99": 59.90000000000009,
+       "max": 60,
+       "over50": 8
+      },
+      "lateMs": 54.19999998807907
+     },
+     "drafts": {
+      "count": 1,
+      "max": 57,
+      "over100": 0,
+      "total": 57,
+      "frames": {
+       "frames": 1366,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 70,
+       "over50": 2
+      },
+      "lateMs": 52.19999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2292,
+     "p50": 20,
+     "p95": 79.90000000000146,
+     "p99": 99.90000000000146,
+     "max": 140,
+     "over50": 398,
+     "steps": 2292,
+     "reachedTop": true,
+     "durationMs": 64672.69999998808,
+     "longTasks": {
+      "count": 468,
+      "max": 134,
+      "over100": 20,
+      "total": 32133
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "solid/desktop": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 12.400000035762787,
+     "applyMs": 1.399999976158142,
+     "renderMs": 93.5,
+     "loadToRenderMs": 107.30000001192093,
+     "navToRenderMs": 173.39999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 6,
+     "applyMs": 0.699999988079071,
+     "renderMs": 38,
+     "loadToRenderMs": 44.69999998807907,
+     "navToRenderMs": 76.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 79.69999998807907,
+     "applyMs": 7,
+     "renderMs": 45.69999998807907,
+     "loadToRenderMs": 132.39999997615814,
+     "navToRenderMs": 158.80000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.260746002197266,
+    "open": {
+     "ok": true,
+     "ms": 8.5
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000023,
+       "p99": 10.200000000000017,
+       "max": 10.200000000000273,
+       "over50": 0
+      },
+      "lateMs": 2.099999964237213
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.199999999998909,
+       "over50": 0
+      },
+      "lateMs": 1.9000000357627869
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1904,
+     "p50": 10,
+     "p95": 10.099999999998545,
+     "p99": 10.200000000004366,
+     "max": 11.200000000004366,
+     "over50": 0,
+     "steps": 1904,
+     "reachedTop": true,
+     "durationMs": 19047.80000001192,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 10.899999976158142,
+     "applyMs": 1.100000023841858,
+     "renderMs": 82.59999996423721,
+     "loadToRenderMs": 94.59999996423721,
+     "navToRenderMs": 148.39999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 4.300000011920929,
+     "applyMs": 0.5,
+     "renderMs": 46,
+     "loadToRenderMs": 50.80000001192093,
+     "navToRenderMs": 74.80000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 76.39999997615814,
+     "applyMs": 5.899999976158142,
+     "renderMs": 41.700000047683716,
+     "loadToRenderMs": 124,
+     "navToRenderMs": 150.80000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.259212493896484,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000023,
+       "p99": 10.100000000000364,
+       "max": 10.5,
+       "over50": 0
+      },
+      "lateMs": 1.800000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.200000000000728,
+       "max": 10.5,
+       "over50": 0
+      },
+      "lateMs": 1.9000000357627869
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.100000000002183,
+     "max": 10.400000000001455,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977.200000047684,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 12.199999988079071,
+     "applyMs": 1.300000011920929,
+     "renderMs": 85.69999998807907,
+     "loadToRenderMs": 99.19999998807907,
+     "navToRenderMs": 145.60000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 3.899999976158142,
+     "applyMs": 0.3999999761581421,
+     "renderMs": 47.700000047683716,
+     "loadToRenderMs": 52,
+     "navToRenderMs": 77.60000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 83.59999996423721,
+     "applyMs": 7.199999988079071,
+     "renderMs": 50.10000002384186,
+     "loadToRenderMs": 140.89999997615814,
+     "navToRenderMs": 168.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.261764526367188,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 496,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 1.5999999642372131
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.300000000001091,
+       "over50": 0
+      },
+      "lateMs": 6.199999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.099999999998545,
+     "p99": 10.100000000002183,
+     "max": 13.900000000001455,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 12.5,
+     "applyMs": 1.5,
+     "renderMs": 100,
+     "loadToRenderMs": 114,
+     "navToRenderMs": 168.10000002384186,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 3.699999988079071,
+     "applyMs": 0.6000000238418579,
+     "renderMs": 47.39999997615814,
+     "loadToRenderMs": 51.69999998807907,
+     "navToRenderMs": 77,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 90.5,
+     "applyMs": 8.100000023841858,
+     "renderMs": 48.299999952316284,
+     "loadToRenderMs": 146.89999997615814,
+     "navToRenderMs": 177.19999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.261886596679688,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000136,
+       "p99": 10.199999999999818,
+       "max": 10.5,
+       "over50": 0
+      },
+      "lateMs": 2.300000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.299999999999272,
+       "over50": 0
+      },
+      "lateMs": 1.899999976158142
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.200000000000728,
+     "max": 13.099999999998545,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18977.899999976158,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 10.199999988079071,
+     "applyMs": 1.5,
+     "renderMs": 86.40000003576279,
+     "loadToRenderMs": 98.10000002384186,
+     "navToRenderMs": 155.9000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 3.299999952316284,
+     "applyMs": 0.40000003576278687,
+     "renderMs": 40.80000001192093,
+     "loadToRenderMs": 44.5,
+     "navToRenderMs": 68.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 80.69999998807907,
+     "applyMs": 6.699999988079071,
+     "renderMs": 47,
+     "loadToRenderMs": 134.39999997615814,
+     "navToRenderMs": 159.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.261829376220703,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 496,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.100000000000364,
+       "over50": 0
+      },
+      "lateMs": 1.800000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000002183,
+       "max": 10.299999999999272,
+       "over50": 0
+      },
+      "lateMs": 2.400000035762787
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 1897,
+     "p50": 10,
+     "p95": 10.100000000002183,
+     "p99": 10.10000000000582,
+     "max": 11.599999999998545,
+     "over50": 0,
+     "steps": 1897,
+     "reachedTop": true,
+     "durationMs": 18975.600000023842,
+     "longTasks": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "solid/4x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 71.19999998807907,
+     "applyMs": 7.199999988079071,
+     "renderMs": 419.5,
+     "loadToRenderMs": 497.89999997615814,
+     "navToRenderMs": 674.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 18.30000001192093,
+     "applyMs": 2.100000023841858,
+     "renderMs": 140.89999997615814,
+     "loadToRenderMs": 161.30000001192093,
+     "navToRenderMs": 221.69999998807907,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 269.30000001192093,
+     "applyMs": 35.90000003576279,
+     "renderMs": 179,
+     "loadToRenderMs": 484.2000000476837,
+     "navToRenderMs": 549.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359779357910156,
+    "open": {
+     "ok": true,
+     "ms": 6.300000011920929
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 494,
+       "p50": 10,
+       "p95": 10.299999999999955,
+       "p99": 10.300000000000182,
+       "max": 23.43399999999997,
+       "over50": 0
+      },
+      "lateMs": 10.199999988079071
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.199999999998909,
+       "max": 20,
+       "over50": 0
+      },
+      "lateMs": 12.199999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2283,
+     "p50": 10,
+     "p95": 30.099999999998545,
+     "p99": 40.10000000000582,
+     "max": 70.09999999999854,
+     "over50": 9,
+     "steps": 2283,
+     "reachedTop": true,
+     "durationMs": 31900.100000023842,
+     "longTasks": {
+      "count": 19,
+      "max": 74,
+      "over100": 0,
+      "total": 1079
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 74.39999997615814,
+     "applyMs": 7.400000035762787,
+     "renderMs": 382.2999999523163,
+     "loadToRenderMs": 464.0999999642372,
+     "navToRenderMs": 650,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 18.099999964237213,
+     "applyMs": 1.800000011920929,
+     "renderMs": 111.90000003576279,
+     "loadToRenderMs": 131.80000001192093,
+     "navToRenderMs": 197.4000000357628,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 278.5999999642372,
+     "applyMs": 36.10000002384186,
+     "renderMs": 215.5,
+     "loadToRenderMs": 530.1999999880791,
+     "navToRenderMs": 595.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359317779541016,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 494,
+       "p50": 10,
+       "p95": 10.100000000000136,
+       "p99": 10.199999999999818,
+       "max": 20,
+       "over50": 0
+      },
+      "lateMs": 8.800000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1502,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000002183,
+       "max": 20,
+       "over50": 0
+      },
+      "lateMs": 9.699999988079071
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10,
+     "p95": 30.100000000002183,
+     "p99": 40.200000000004366,
+     "max": 60,
+     "over50": 8,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 31834.399999976158,
+     "longTasks": {
+      "count": 21,
+      "max": 65,
+      "over100": 0,
+      "total": 1160
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 75.69999998807907,
+     "applyMs": 7.800000011920929,
+     "renderMs": 414.39999997615814,
+     "loadToRenderMs": 497.89999997615814,
+     "navToRenderMs": 691.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 23.30000001192093,
+     "applyMs": 3.699999988079071,
+     "renderMs": 140.30000001192093,
+     "loadToRenderMs": 167.30000001192093,
+     "navToRenderMs": 239.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 286.10000002384186,
+     "applyMs": 39,
+     "renderMs": 212.89999997615814,
+     "loadToRenderMs": 538,
+     "navToRenderMs": 602.6999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.35916519165039,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.099999999999909,
+       "p99": 10.100000000000364,
+       "max": 10.79600001192091,
+       "over50": 0
+      },
+      "lateMs": 2.600000023841858
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1503,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.200000000000728,
+       "max": 19.900000000000546,
+       "over50": 0
+      },
+      "lateMs": 9.300000011920929
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10,
+     "p95": 30.099999999998545,
+     "p99": 40.30000000000291,
+     "max": 69.70000000000073,
+     "over50": 11,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 32202.19999998808,
+     "longTasks": {
+      "count": 20,
+      "max": 71,
+      "over100": 0,
+      "total": 1098
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 64.30000001192093,
+     "applyMs": 7.399999976158142,
+     "renderMs": 415,
+     "loadToRenderMs": 486.69999998807907,
+     "navToRenderMs": 676.1000000238419,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 21.69999998807907,
+     "applyMs": 2.399999976158142,
+     "renderMs": 156.70000004768372,
+     "loadToRenderMs": 180.80000001192093,
+     "navToRenderMs": 250.20000004768372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 282.39999997615814,
+     "applyMs": 29.200000047683716,
+     "renderMs": 214.69999998807907,
+     "loadToRenderMs": 526.3000000119209,
+     "navToRenderMs": 596.3000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.35924530029297,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 495,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.100000000000364,
+       "max": 10.596000011920978,
+       "over50": 0
+      },
+      "lateMs": 6.800000011920929
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1502,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.200000000000728,
+       "max": 20,
+       "over50": 0
+      },
+      "lateMs": 9.800000011920929
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10,
+     "p95": 30.099999999998545,
+     "p99": 40.10000000000582,
+     "max": 69.89999999999418,
+     "over50": 12,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 31933.099999964237,
+     "longTasks": {
+      "count": 18,
+      "max": 72,
+      "over100": 0,
+      "total": 1006
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 72.09999996423721,
+     "applyMs": 7.900000035762787,
+     "renderMs": 361.5999999642372,
+     "loadToRenderMs": 441.5999999642372,
+     "navToRenderMs": 613.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 24.69999998807907,
+     "applyMs": 2.699999988079071,
+     "renderMs": 136.20000004768372,
+     "loadToRenderMs": 163.60000002384186,
+     "navToRenderMs": 228.20000004768372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 292.60000002384186,
+     "applyMs": 34.59999996423721,
+     "renderMs": 215.80000001192093,
+     "loadToRenderMs": 543,
+     "navToRenderMs": 610.6999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359222412109375,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 494,
+       "p50": 10,
+       "p95": 10.100000000000136,
+       "p99": 10.199999999999818,
+       "max": 20.100000000000136,
+       "over50": 0
+      },
+      "lateMs": 5.700000047683716
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1501,
+       "p50": 10,
+       "p95": 10.100000000000364,
+       "p99": 10.299999999999272,
+       "max": 20,
+       "over50": 0
+      },
+      "lateMs": 10
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10,
+     "p95": 30.099999999998545,
+     "p99": 40.200000000004366,
+     "max": 60.099999999998545,
+     "over50": 8,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 32187.19999998808,
+     "longTasks": {
+      "count": 21,
+      "max": 64,
+      "over100": 0,
+      "total": 1147
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ],
+  "solid/6x": [
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 133.39999997615814,
+     "applyMs": 12.800000011920929,
+     "renderMs": 636.5999999642372,
+     "loadToRenderMs": 782.7999999523163,
+     "navToRenderMs": 1085.0999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 40,
+     "applyMs": 4.399999976158142,
+     "renderMs": 245.30000001192093,
+     "loadToRenderMs": 289.69999998807907,
+     "navToRenderMs": 387.30000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 435,
+     "applyMs": 57.69999998807907,
+     "renderMs": 315.80000001192093,
+     "loadToRenderMs": 808.5,
+     "navToRenderMs": 910.8000000119209,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359207153320312,
+    "open": {
+     "ok": true,
+     "ms": 12.5
+    },
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 444,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 39.90000000000009,
+       "over50": 0
+      },
+      "lateMs": 13.600000023841858
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1494,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.299999999999272,
+       "max": 40,
+       "over50": 0
+      },
+      "lateMs": 10.600000023841858
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2283,
+     "p50": 10.099999999998545,
+     "p95": 60,
+     "p99": 80,
+     "max": 120,
+     "over50": 202,
+     "steps": 2283,
+     "reachedTop": true,
+     "durationMs": 48262,
+     "longTasks": {
+      "count": 254,
+      "max": 121,
+      "over100": 3,
+      "total": 16599
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 124.19999998807907,
+     "applyMs": 15.199999988079071,
+     "renderMs": 743.8000000119209,
+     "loadToRenderMs": 883.1999999880791,
+     "navToRenderMs": 1188.300000011921,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 34.30000001192093,
+     "applyMs": 3.400000035762787,
+     "renderMs": 216.79999995231628,
+     "loadToRenderMs": 254.5,
+     "navToRenderMs": 360,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 443,
+     "applyMs": 62.19999998807907,
+     "renderMs": 299.5,
+     "loadToRenderMs": 804.6999999880791,
+     "navToRenderMs": 919.3999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359142303466797,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 464,
+       "p50": 10,
+       "p95": 20,
+       "p99": 29.799999999999955,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 6.5
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1493,
+       "p50": 10,
+       "p95": 10.200000000000728,
+       "p99": 10.300000000001091,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 16.19999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10.099999999998545,
+     "p95": 60,
+     "p99": 80,
+     "max": 120.09999999999854,
+     "over50": 179,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 47689.69999998808,
+     "longTasks": {
+      "count": 234,
+      "max": 123,
+      "over100": 3,
+      "total": 15162
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 119.80000001192093,
+     "applyMs": 12.799999952316284,
+     "renderMs": 625.5,
+     "loadToRenderMs": 758.0999999642372,
+     "navToRenderMs": 1070.5999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 32.19999998807907,
+     "applyMs": 4.100000023841858,
+     "renderMs": 220.79999995231628,
+     "loadToRenderMs": 257.0999999642372,
+     "navToRenderMs": 368.89999997615814,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 444.10000002384186,
+     "applyMs": 55.39999997615814,
+     "renderMs": 344.30000001192093,
+     "loadToRenderMs": 843.8000000119209,
+     "navToRenderMs": 960.1999999880791,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359954833984375,
+    "live": {
+     "tools": {
+      "count": 1,
+      "max": 50,
+      "over100": 0,
+      "total": 50,
+      "frames": {
+       "frames": 458,
+       "p50": 10,
+       "p95": 20,
+       "p99": 29.899999999999864,
+       "max": 30,
+       "over50": 0
+      },
+      "lateMs": 18.099999964237213
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1486,
+       "p50": 10,
+       "p95": 10.19999999999709,
+       "p99": 12,
+       "max": 50,
+       "over50": 0
+      },
+      "lateMs": 25
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10.099999999998545,
+     "p95": 60,
+     "p99": 80,
+     "max": 110.20000000000073,
+     "over50": 183,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 47578.5,
+     "longTasks": {
+      "count": 232,
+      "max": 112,
+      "over100": 2,
+      "total": 15187
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 111.09999996423721,
+     "applyMs": 12.100000023841858,
+     "renderMs": 674.5999999642372,
+     "loadToRenderMs": 797.7999999523163,
+     "navToRenderMs": 1099.8999999761581,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 40.89999997615814,
+     "applyMs": 3.900000035762787,
+     "renderMs": 223.69999998807907,
+     "loadToRenderMs": 268.5,
+     "navToRenderMs": 395.80000001192093,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 453,
+     "applyMs": 49.10000002384186,
+     "renderMs": 324.5999999642372,
+     "loadToRenderMs": 826.6999999880791,
+     "navToRenderMs": 934.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.359272003173828,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 452,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 33.95999998807906,
+       "over50": 0
+      },
+      "lateMs": 6.899999976158142
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1495,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.200000000000728,
+       "max": 50.100000000000364,
+       "over50": 1
+      },
+      "lateMs": 20.19999998807907
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10.099999999998545,
+     "p95": 60.099999999998545,
+     "p99": 80,
+     "max": 120.09999999999854,
+     "over50": 216,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 48394.69999998808,
+     "longTasks": {
+      "count": 257,
+      "max": 125,
+      "over100": 6,
+      "total": 16860
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   },
+   {
+    "tail": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 130.29999995231628,
+     "applyMs": 12.100000023841858,
+     "renderMs": 725.1999999880791,
+     "loadToRenderMs": 867.5999999642372,
+     "navToRenderMs": 1205.0999999642372,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "tailWarm": {
+     "mode": "tail",
+     "visible": true,
+     "items": 50,
+     "topLevel": 50,
+     "fetchMs": 35.69999998807907,
+     "applyMs": 3.100000023841858,
+     "renderMs": 252.5999999642372,
+     "loadToRenderMs": 291.39999997615814,
+     "navToRenderMs": 411.5,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "full": {
+     "mode": "full",
+     "visible": true,
+     "items": 5000,
+     "topLevel": 4310,
+     "fetchMs": 480.60000002384186,
+     "applyMs": 60.5,
+     "renderMs": 374.89999997615814,
+     "loadToRenderMs": 916,
+     "navToRenderMs": 1017.7999999523163,
+     "atBottom": true,
+     "domRows": 16
+    },
+    "heapUsedMB": 16.67715072631836,
+    "live": {
+     "tools": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 444,
+       "p50": 10,
+       "p95": 20,
+       "p99": 30,
+       "max": 40.09999999999991,
+       "over50": 0
+      },
+      "lateMs": 10.199999988079071
+     },
+     "drafts": {
+      "count": 0,
+      "max": 0,
+      "over100": 0,
+      "total": 0,
+      "frames": {
+       "frames": 1490,
+       "p50": 10,
+       "p95": 10.100000000002183,
+       "p99": 10.200000000000728,
+       "max": 40,
+       "over50": 0
+      },
+      "lateMs": 13.099999964237213
+     },
+     "textCorrect": true,
+     "domHasEnd": true,
+     "domCodeBlocks": 3,
+     "codeBlocks": 3,
+     "atBottomEnd": true,
+     "lastVisible": true,
+     "framesNotFollowing": 0
+    },
+    "scroll": {
+     "frames": 2291,
+     "p50": 10.099999999998545,
+     "p95": 60,
+     "p99": 80,
+     "max": 110,
+     "over50": 193,
+     "steps": 2291,
+     "reachedTop": true,
+     "durationMs": 47878.5,
+     "longTasks": {
+      "count": 238,
+      "max": 112,
+      "over100": 2,
+      "total": 15448
+     },
+     "firstVisible": true
+    },
+    "errors": []
+   }
+  ]
+ }
+}

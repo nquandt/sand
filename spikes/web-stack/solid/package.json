@@ -1,0 +1,23 @@
+{
+  "name": "web-stack-solid",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "preview": "vite preview --port 4302"
+  },
+  "dependencies": {
+    "@pierre/diffs": "1.7.1",
+    "@solidjs/web": "2.0.4",
+    "@tanstack/virtual-core": "3.19.13",
+    "dompurify": "3.5.0",
+    "marked": "18.3.0",
+    "remend": "1.5.1",
+    "solid-js": "2.0.4"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "typescript": "^5.9.0",
+    "vite": "8.3.8"
+  }
+}

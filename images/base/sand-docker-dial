@@ -1,0 +1,11 @@
+#!/bin/sh
+# The byte bridge of a Docker host sandbox (src/docker-host/dial.ts, docs/docker-design.md, section 4). The control
+# plane runs it through the exec stream of the Docker host, one time for each tunnel connection. It starts dockerd
+# and the broker if they do not run, thus it needs root. `sand-docker-dial serve ...`: the same bridge as a TCP server
+# on 127.0.0.1 behind `sand-iroh listen` (the relay tunnel, docs/docker-design.md, relay slice 1).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+if [ "$(id -u)" != 0 ]; then
+  exec sudo -n /usr/local/bin/bun /usr/local/lib/sand/docker-dial.ts "$@"
+fi
+exec /usr/local/bin/bun /usr/local/lib/sand/docker-dial.ts "$@"

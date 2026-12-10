@@ -1,0 +1,63 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+/* The shared theme of the web apps. */
+@import "@sand/ui-session/tokens.css";
+
+/* Tailwind finds the classes of this app by itself. The components of @sand/ui-session are outside it. */
+@source "../../../packages/ui-session/src";
+
+/* Markdown output of the transcript (marked HTML). Dense, like a developer tool. */
+.md > div > :first-child { margin-top: 0; }
+.md > div > :last-child { margin-bottom: 0; }
+.md > div + div { margin-top: 0.6em; }
+.md p { margin: 0; overflow-wrap: anywhere; }
+.md h1, .md h2, .md h3, .md h4 { font-weight: 600; margin: 0.2em 0; }
+.md h1 { font-size: 1.2em; } .md h2 { font-size: 1.1em; } .md h3, .md h4 { font-size: 1em; }
+.md ul, .md ol { margin: 0; padding-left: 1.4em; }
+.md ul { list-style: disc; } .md ol { list-style: decimal; }
+.md li + li { margin-top: 0.15em; }
+.md a { color: var(--color-info); text-decoration: underline; text-underline-offset: 2px; }
+.md code { font-family: var(--font-mono); font-size: 0.86em; background: var(--color-muted); border-radius: 4px; padding: 0.05em 0.3em; }
+.md pre { background: var(--color-code); border: 1px solid var(--color-border); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 0; }
+.md pre code { background: none; padding: 0; font-size: 12px; line-height: 1.45; }
+.md table { border-collapse: collapse; font-size: 13px; display: block; overflow-x: auto; max-width: 100%; }
+.md th, .md td { border: 1px solid var(--color-border); padding: 3px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--color-muted); font-weight: 600; }
+.md blockquote { border-left: 3px solid var(--color-border); padding-left: 10px; color: var(--color-muted-foreground); margin: 0; }
+.md hr { border: 0; border-top: 1px solid var(--color-border); margin: 0.8em 0; }
+
+/* The docs pages (routes/docs.tsx): the .md rules, with more space for long text. */
+.doc { font-size: 14px; line-height: 1.6; }
+.doc p, .doc ul, .doc ol, .doc pre, .doc table, .doc blockquote { margin: 0.75em 0; }
+.doc h1 { font-size: 1.7em; margin: 0 0 0.6em; }
+.doc h2 { font-size: 1.3em; margin: 1.6em 0 0.5em; padding-bottom: 0.2em; border-bottom: 1px solid var(--color-border); }
+.doc h3 { font-size: 1.1em; margin: 1.3em 0 0.4em; }
+.doc h4 { margin: 1.1em 0 0.3em; }
+.doc h1, .doc h2, .doc h3, .doc h4 { position: relative; scroll-margin-top: 12px; }
+.doc .doc-anchor { position: absolute; left: -1em; width: 1em; color: var(--color-muted-foreground); text-decoration: none; opacity: 0; }
+.doc h1:hover .doc-anchor, .doc h2:hover .doc-anchor, .doc h3:hover .doc-anchor, .doc h4:hover .doc-anchor { opacity: 1; }
+.doc pre code { font-size: 12.5px; }
+.doc table { font-size: 13px; }
+.doc .doc-path { font-family: var(--font-mono); font-size: 0.86em; background: var(--color-muted); border-radius: 4px; padding: 0.05em 0.3em; }
+
+/* A blinking caret at the end of a draft. */
+.draft-caret::after { content: ""; display: inline-block; width: 7px; height: 14px; margin-left: 2px; vertical-align: -2px; background: currentColor; opacity: 0.6; animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+/* The item that a search link points to. */
+@keyframes flash { from { background: var(--color-warn-bg); } to { background: transparent; } }
+.flash { animation: flash 2.4s ease-out; border-radius: 8px; }
+
+.scrollbar-thin { scrollbar-width: thin; }
+
+/*
+ * iOS Safari zooms in on a form control with text smaller than 16px, and does not zoom out after the blur.
+ * On a touch screen, the form controls get 16px. Pinch zoom stays available (no maximum-scale in the viewport tag).
+ */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}

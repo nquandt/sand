@@ -1,0 +1,9 @@
+{
+  "name": "@sand/contract",
+  "version": "0.23.2",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

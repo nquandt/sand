@@ -1,0 +1,22 @@
+/* The same styles for both views. No Tailwind: Tailwind 4 is optional for the spike. */
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { font: 14px/1.5 system-ui, sans-serif; color: #1d1d1f; background: #fff; }
+.app { display: flex; flex-direction: column; height: 100%; max-width: 900px; margin: 0 auto; }
+.scroller { flex: 1; overflow-y: auto; overflow-anchor: none; contain: strict; }
+.row { padding: 6px 12px; }
+.user { background: #eef3ff; border-radius: 8px; padding: 8px 12px; }
+.assistant pre, .tool-body pre { background: #f6f6f7; padding: 8px; overflow-x: auto; font: 12px/1.4 ui-monospace, monospace; border-radius: 6px; }
+.assistant table { border-collapse: collapse; } .assistant td, .assistant th { border: 1px solid #ddd; padding: 2px 6px; }
+.reasoning { color: #666; font-style: italic; }
+.tool { border: 1px solid #e3e3e6; border-radius: 6px; }
+.tool > button, .sub > button { all: unset; display: flex; gap: 8px; width: 100%; padding: 4px 8px; cursor: pointer; font: 12px ui-monospace, monospace; }
+.tool .status-running { color: #b26b00; } .tool .status-failed { color: #c00; } .tool .status-completed { color: #2a7; }
+.tool-body { padding: 0 8px 8px; }
+.tool-body pre.out { max-height: 400px; overflow: auto; }
+.todo li.completed { text-decoration: line-through; color: #888; } .todo li.in_progress { font-weight: 600; }
+.sub { border-left: 3px solid #b7c4ff; padding-left: 8px; }
+.compaction { color: #888; text-align: center; font-size: 12px; }
+.composer { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid #ddd; }
+.composer textarea { flex: 1; border: 1px solid #ccc; border-radius: 6px; padding: 4px 8px; resize: none; height: 44px; font: inherit; }
+.follow { position: absolute; right: 16px; bottom: 72px; }

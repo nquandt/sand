@@ -1,0 +1,15 @@
+| view | part | files | raw (KB) | gzip (KB) | brotli (KB) |
+| --- | --- | --- | --- | --- | --- |
+| react | initial JS | 4 | 799.8 | 241.7 | 204.6 |
+| react | initial CSS | 1 | 23.8 | 5.5 | 4.8 |
+| react | lazy JS (all chunks) | 405 | 10890.8 | 2177.8 | 1841.1 |
+| react | other (wasm, ...) | 0 | 0.0 | 0.0 | 0.0 |
+| react-lite | initial JS | 2 | 367.4 | 116.4 | 101.3 |
+| react-lite | initial CSS | 1 | 1.4 | 0.7 | 0.5 |
+| react-lite | lazy JS (all chunks) | 403 | 10908.2 | 2183.1 | 1846.0 |
+| react-lite | other (wasm, ...) | 0 | 0.0 | 0.0 | 0.0 |
+| solid | initial JS | 1 | 189.4 | 64.7 | 58.0 |
+| solid | initial CSS | 1 | 1.4 | 0.7 | 0.5 |
+| solid | lazy JS (all chunks) | 408 | 10869.7 | 2174.3 | 1839.3 |
+| solid | other (wasm, ...) | 0 | 0.0 | 0.0 | 0.0 |
+{"react":{"initial JS":{"files":4,"raw":818991,"gz":247467,"br":209521},"initial CSS":{"files":1,"raw":24348,"gz":5603,"br":4941},"lazy JS (all chunks)":{"files":405,"raw":11152180,"gz":2230062,"br":1885291},"other (wasm, ...)":{"files":0,"raw":0,"gz":0,"br":0}},"react-lite":{"initial JS":{"files":2,"raw":376199,"gz":119189,"br":103748},"initial CSS":{"files":1,"raw":1453,"gz":675,"br":535},"lazy JS (all chunks)":{"files":403,"raw":11169966,"gz":2235545,"br":1890297},"other (wasm, ...)":{"files":0,"raw":0,"gz":0,"br":0}},"solid":{"initial JS":{"files":1,"raw":193940,"gz":66225,"br":59358},"initial CSS":{"files":1,"raw":1453,"gz":675,"br":535},"lazy JS (all chunks)":{"files":408,"raw":11130599,"gz":2226495,"br":1883486},"other (wasm, ...)":{"files":0,"raw":0,"gz":0,"br":0}}}

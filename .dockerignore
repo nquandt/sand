@@ -1,0 +1,12 @@
+node_modules
+.git
+test
+docs/research
+link/target
+tools/*/target
+apps/*/node_modules
+packages/*/node_modules
+services/*/node_modules
+apps/sand-web/dist
+dist
+spikes

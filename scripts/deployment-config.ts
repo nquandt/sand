@@ -1,0 +1,573 @@
+import { parseFeedCatalog } from "../src/control/feeds.ts";
+import { gatewayKeyVariable, type McpGateway, parseGateways } from "../src/contract/gateway.ts";
+import { parseMcpCatalog } from "../src/control/gateways.ts";
+import { parseTokenAudienceDeny } from "../src/control/agents.ts";
+import { parseArgs } from "node:util";
+import { parseServices, parseWebOrigins } from "../src/control/identity.ts";
+import { parseGitRepositories, parseGitRepositoriesText } from "@sand/repo-key/pattern";
+
+
+const options = {
+  config: { type: "string" },
+  subscription: { type: "string" },
+  "resource-group": { type: "string" },
+  registry: { type: "string" },
+  location: { type: "string" },
+  prefix: { type: "string", default: "sand" },
+  "app-name": { type: "string", default: "sand-control-plane" },
+  "entra-api-client-id": { type: "string" },
+  "entra-cli-client-id": { type: "string" },
+  "entra-scope": { type: "string" },
+  "allowed-users": { type: "string" },
+  "admin-users": { type: "string" },
+  "budget-amount": { type: "string" },
+  "budget-email": { type: "string" },
+  "budget-start-date": { type: "string" },
+  "budget-end-date": { type: "string" },
+  store: { type: "string", default: "sqlite" },
+  "sync-interval": { type: "string", default: "1s" },
+  "min-replicas": { type: "string", default: "0" },
+  "github-client-id": { type: "string", default: "" },
+  "github-app-id": { type: "string", default: "" },
+  "github-app-key": { type: "string", default: "" },
+  "azure-devops-orgs": { type: "string", default: "" },
+  "azure-devops-git-identity": { type: "boolean", default: false },
+  // The repository list of the deployment (docs/repository-approvals.md): JSON { read, write, outside }.
+  "git-repositories": { type: "string" },
+  // The feed catalog of the deployment (docs/package-feeds.md): JSON name to entry, no secret. SAND_FEEDS.
+  feeds: { type: "string" },
+  // Make the managed identity "<prefix>-feeds-id": the credential of feeds for agent work.
+  "feeds-identity": { type: "boolean", default: false },
+  "sandbox-group": { type: "string", default: "" },
+  "sandbox-resource-group": { type: "string" },
+  "sandbox-region": { type: "string" },
+  "sandbox-image": { type: "string", default: "sand-base" },
+  identities: { type: "string" },
+  "release-dir": { type: "string" },
+  services: { type: "string" },
+  "person-clients": { type: "string" },
+  "web-origins": { type: "string" },
+  // The audiences that no sandbox gets a token for (SAND_TOKEN_AUDIENCE_DENY, docs/agent-identity.md).
+  "token-audience-deny": { type: "string" },
+  gateway: { type: "string" },
+  "mcp-servers": { type: "string" },
+  "no-release": { type: "boolean", default: false },
+  "no-web": { type: "boolean", default: false },
+  "apps-only": { type: "boolean", default: false },
+  "skip-entra": { type: "boolean", default: false },
+  "base-image": { type: "boolean", default: false },
+  // Make the disk image only when the newest one is missing or has an older recipe (the deploy-poc workflow).
+  "base-image-if-needed": { type: "boolean", default: false },
+  // The relay of the Docker tunnel (docs/docker-design.md, "Slice 3 of the relay: built"). Off by default.
+  "docker-relay": { type: "boolean", default: false },
+  "relay-address-space": { type: "string", default: "10.61.0.0/16" },
+  // "local": build a missing image with the local docker buildx and push it (no CI). Not set: the image must be there.
+  build: { type: "string" },
+  // Obsolete since 0.12.3: the platform builds the disk image from the source, with no pull. Accepted and ignored.
+  "disk-identity": { type: "string" },
+} as const;
+
+// Profiles contain deployment identifiers and paths, never credentials. Unknown fields are rejected.
+const fields = {
+  subscription: "subscription", resourceGroup: "resource-group", registry: "registry", location: "location",
+  prefix: "prefix", appName: "app-name", entraApiClientId: "entra-api-client-id", entraCliClientId: "entra-cli-client-id",
+  entraScope: "entra-scope", allowedUsers: "allowed-users", budgetAmount: "budget-amount", budgetEmail: "budget-email",
+  adminUsers: "admin-users", budgetStartDate: "budget-start-date", budgetEndDate: "budget-end-date",
+  store: "store", syncInterval: "sync-interval", minReplicas: "min-replicas", githubClientId: "github-client-id",
+  githubAppId: "github-app-id", githubAppKey: "github-app-key", azureDevOpsOrgs: "azure-devops-orgs", azureDevOpsGitIdentity: "azure-devops-git-identity", feedsIdentity: "feeds-identity", sandboxGroup: "sandbox-group",
+  sandboxResourceGroup: "sandbox-resource-group", sandboxRegion: "sandbox-region", sandboxImage: "sandbox-image",
+  identities: "identities", releaseDir: "release-dir", services: "services",
+  personClients: "person-clients", webOrigins: "web-origins", gateway: "gateway", gateways: "gateway",
+  mcpServers: "mcp-servers", noRelease: "no-release", noWeb: "no-web", appsOnly: "apps-only",
+  baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", diskIdentity: "disk-identity",
+  dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space",
+  gitRepositories: "git-repositories", tokenAudienceDeny: "token-audience-deny", feeds: "feeds",
+} as const;
+
+/**
+ * Options that sand no longer has. A profile field or a flag of this list stops the deploy with this text, not with
+ * the generic "unknown" error, so the operator finds the upgrade note.
+ */
+const REMOVED: Record<string, { flag: string; field: string; reason: string }> = {
+  githubBot: {
+    flag: "--github-bot",
+    field: "githubBot",
+    reason:
+      "the GitHub bot operations (sand-github, SAND_GITHUB_BOT) were removed in 0.17.0. GitHub work from a sandbox goes " +
+      "through the GitHub tools of the MCP gateway (docs/git.md, docs/mcp.md). Remove the option, and read " +
+      "docs/upgrades/0.17.0.md",
+  },
+  switchboard: {
+    flag: "--switchboard",
+    field: "switchboard",
+    reason:
+      "Sand no longer deploys Switchboard (removed in 0.19.0). Switchboard is a product of its own: deploy it from its " +
+      "repository (nquandt/switchboard), and set the profile field gateway to { url, auth } of that Switchboard. Remove the " +
+      "option, and read docs/upgrades/0.19.0.md",
+  },
+};
+
+/** The text of a profile store or a flag `--store postgres`: the PostgreSQL store is removed. */
+export const POSTGRES_REMOVED =
+  "PostgreSQL is no longer supported; Sand uses SQLite with Litestream. Remove the store option (or set it to sqlite). " +
+  "There is no migration tool for the data of a PostgreSQL deployment: read the upgrade note of the release that " +
+  "removed it (docs/upgrades, \"PostgreSQL store removed\") before a deploy";
+
+/** The text of a profile or a flag with `gateway: "bundled"`, removed in 0.19.0. */
+export const BUNDLED_REMOVED =
+  'gateway "bundled" is removed: Sand no longer deploys Switchboard (0.19.0). Deploy Switchboard from its repository ' +
+  "(nquandt/switchboard), and set gateway to the gateway object of that Switchboard, { url, auth } (docs/mcp.md). " +
+  "Read docs/upgrades/0.19.0.md";
+
+/** Throws the removal text when the profile has a removed field or the arguments have a removed flag. */
+function refuseRemoved(args: string[], raw: Record<string, unknown> | undefined): void {
+  for (const item of Object.values(REMOVED)) {
+    if (raw && Object.hasOwn(raw, item.field)) throw new Error(`the deployment config field ${item.field} is removed: ${item.reason}`);
+    if (args.some((arg) => arg === item.flag || arg.startsWith(`${item.flag}=`))) throw new Error(`the flag ${item.flag} is removed: ${item.reason}`);
+  }
+}
+
+/**
+ * The warning of a deploy with Git hosts and no repository list (Q5 and section 9 of docs/repository-approvals.md):
+ * no list is no limit, as before. Null: a list, or no Git host.
+ */
+export function gitRepositoriesWarning(values: { "git-repositories"?: string; "github-client-id"?: string; "azure-devops-orgs"?: string }): string | null {
+  if (values["git-repositories"] !== undefined || !(values["github-client-id"] || values["azure-devops-orgs"])) return null;
+  return "All repositories that a login can read are open to sandboxes. Set gitRepositories to limit them (docs/repository-approvals.md)";
+}
+
+/** The names of the services with an MCP relay, from the services value. Not an agent host: its relay is only for a session that names it. */
+function relayNames(services: string | undefined): string[] {
+  if (!services) return [];
+  return (JSON.parse(services) as { name?: string; relay?: { mcp?: boolean }; agentHost?: unknown }[]).filter((item) => item.relay?.mcp === true && item.name && !item.agentHost).map((item) => item.name!);
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+
+type ProfileRelay = { url: string; audience: string; mcp?: boolean };
+
+type ProfileService = { appId: string; name: string; modes: ("app" | "delegated" | "agent-host")[]; relay?: ProfileRelay; agentHost?: { identities: string[] } };
+
+function profileServices(value: unknown): ProfileService[] {
+  if (!Array.isArray(value)) throw new Error('services must be a JSON array of { appId, mode, name?, relay?, agentHost? }');
+  const seen = new Set<string>();
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error('services entries must be { appId, mode, name? }');
+    const item = entry as Record<string, unknown>;
+    if (Object.keys(item).some((key) => !["appId", "mode", "name", "relay", "agentHost"].includes(key))) {
+      throw new Error("services entries allow only appId, mode, name, relay, and agentHost");
+    }
+    if (typeof item.appId !== "string" || !uuid.test(item.appId)) throw new Error("services appId must be an Entra app client-ID GUID");
+    if (item.mode !== "app" && item.mode !== "delegated" && item.mode !== "agent-host") throw new Error('services mode must be "app", "delegated" or "agent-host"');
+    if (item.name !== undefined && (typeof item.name !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(item.name))) {
+      throw new Error("services name must match [a-z][a-z0-9-]{0,39}");
+    }
+    const appId = item.appId.toLowerCase();
+    if (seen.has(appId)) throw new Error(`services has the app ${appId} more than once`);
+    seen.add(appId);
+    const name = typeof item.name === "string" ? item.name : `service-${appId.slice(0, 8)}`;
+    // An agent host (docs/agent-host.md): the same check as at the start of the control plane (SAND_SERVICES).
+    if (item.mode === "agent-host" || item.agentHost !== undefined) {
+      try {
+        const [checked] = parseServices(JSON.stringify([{ appId, name, modes: [item.mode], agentHost: item.agentHost, ...(item.relay !== undefined ? { relay: item.relay } : {}) }]));
+        return { appId, name, modes: ["agent-host"], agentHost: checked!.agentHost!, ...(checked!.relay ? { relay: checked!.relay } : {}) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message.replace(/^SAND_SERVICES: /, "") : String(error);
+        throw new Error(`services agentHost of ${name}: ${message.startsWith("SAND_SERVICES must") ? "agentHost must be { identities: [...] }" : message}`);
+      }
+    }
+    const mode = item.mode as "app" | "delegated";
+    if (item.relay === undefined) return { appId, name, modes: [mode] };
+    const relay = item.relay as ProfileRelay;
+    // The same check as at the start of the control plane (SAND_SERVICES): https, no userinfo, query or fragment.
+    try {
+      const [checked] = parseServices(JSON.stringify([{ appId, name, modes: [mode], relay }]));
+      return { appId, name, modes: [mode], relay: checked!.relay! };
+    } catch (error) {
+      const message = error instanceof Error ? error.message.replace(/^SAND_SERVICES: /, "") : String(error);
+      throw new Error(`services relay of ${name}: ${message.startsWith("SAND_SERVICES must") ? "relay must be { url, audience, mcp? }" : message}`);
+    }
+  });
+}
+
+function profileClientIds(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((id) => typeof id === "string" && uuid.test(id))) {
+    throw new Error("personClients must be a JSON array of Entra app client-ID GUIDs");
+  }
+  return [...new Set((value as string[]).map((id) => id.toLowerCase()))];
+}
+
+function allowedUsers(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some((id) => typeof id !== "string" || !uuid.test(id))) {
+    throw new Error("allowedUsers / --allowed-users must be a nonempty JSON array of Entra user object-ID UUIDs");
+  }
+  return [...new Set((value as string[]).map((id) => id.toLowerCase()))];
+}
+
+function adminUsers(value: unknown): string[] {
+  if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !uuid.test(id))) {
+    throw new Error("adminUsers / --admin-users must be a JSON array of Entra user object-ID UUIDs");
+  }
+  return [...new Set((value as string[]).map((id) => id.toLowerCase()))];
+}
+
+/**
+ * The MCP gateways of a deploy profile (docs/mcp-design.md, section 3.1): `gateway` is "none" or one existing gateway,
+ * such as a Switchboard that is deployed from its own repository (registered as "default" unless it has a name);
+ * `gateways` is the long form, an array. The result is the value of SAND_GATEWAYS, checked as the control plane checks
+ * it. Sand deploys no gateway: "bundled" was removed in 0.19.0.
+ */
+export function profileGateways(input: { one?: unknown; list?: unknown }): McpGateway[] {
+  let list: unknown[];
+  if (input.list !== undefined) {
+    if (!Array.isArray(input.list)) throw new Error("gateways must be a JSON array of gateways (docs/mcp.md)");
+    list = input.list;
+  } else if (input.one === "none") {
+    list = [];
+  } else if (input.one === "bundled") {
+    throw new Error(BUNDLED_REMOVED);
+  } else if (input.one && typeof input.one === "object" && !Array.isArray(input.one)) {
+    list = [{ name: "default", default: true, ...(input.one as Record<string, unknown>) }];
+  } else {
+    throw new Error('gateway must be a gateway object { url, auth, ... } or "none" (docs/mcp.md)');
+  }
+  return parseGateways(JSON.stringify(list));
+}
+
+/** The gateways of a deploy value (`values.gateway`, JSON of SAND_GATEWAYS). No value: no gateway. */
+export function plannedGateways(value: string | undefined): McpGateway[] {
+  if (value === undefined || value === "") return [];
+  return JSON.parse(value) as McpGateway[];
+}
+
+/** The Key Vault secrets of the sharedKey gateways: secret `gateway-key-<name>` into SAND_GATEWAY_KEY_<NAME>. */
+export function gatewayKeySecrets(gateways: McpGateway[]): { name: string; env: string }[] {
+  return gateways.filter((gateway) => gateway.auth.kind === "sharedKey").map((gateway) => ({ name: `gateway-key-${gateway.name}`, env: gatewayKeyVariable(gateway.name) }));
+}
+
+/** The labels of a disk image of the sandbox group (`aca sandboxgroup disk list`). */
+export type DiskImageLabels = { labels?: Record<string, string> };
+
+/**
+ * What the deploy does with the disk image (docs/deploy-new-tenant.md, section 4). `disk` is the newest ready disk
+ * image of the name, or undefined when there is none. With `always` (`--base-image`) the deploy makes a new one; with
+ * `ifNeeded` (`--base-image-if-needed`) only when there is none or its label `sand.recipe` is older than `recipe` (no
+ * label counts as older). Else the deploy only gives a warning.
+ */
+export function diskImagePlan(
+  disk: DiskImageLabels | undefined,
+  recipe: number,
+  mode: { always: boolean; ifNeeded: boolean },
+): { build: boolean; message: string; warning: boolean } {
+  const found = Number.parseInt(disk?.labels?.["sand.recipe"] ?? "", 10);
+  const current = disk !== undefined && found >= recipe;
+  const state = disk === undefined ? "no ready disk image" : `the recipe ${Number.isInteger(found) ? found : "(no label)"}`;
+  if (mode.always) return { build: true, message: `newest disk image: ${state}; --base-image makes a new one (recipe ${recipe})`, warning: false };
+  if (current) return { build: false, message: `the recipe ${found}; not made again`, warning: false };
+  if (mode.ifNeeded) return { build: true, message: `${state}; this checkout has the recipe ${recipe}: making a new disk image`, warning: false };
+  return {
+    build: false,
+    message: `${state}; this checkout has the recipe ${recipe}. To make a new disk image, run again with --base-image (or --base-image-if-needed)`,
+    warning: true,
+  };
+}
+
+/**
+ * The managed identities of the sandbox group from `az resource show --ids <group> --query identity -o json`: the
+ * Azure CLI prints nothing (or `null`) when the group has none. "system-assigned" and the names of user-assigned ones.
+ */
+export function sandboxGroupIdentityKinds(shown: string): string[] {
+  const identity = ((shown.trim() ? JSON.parse(shown) : null) ?? {}) as { type?: string; userAssignedIdentities?: Record<string, unknown> | null };
+  return [
+    ...(/system/i.test(identity.type ?? "") ? ["system-assigned"] : []),
+    ...Object.keys(identity.userAssignedIdentities ?? {}).map((id) => id.split("/").pop()!),
+  ];
+}
+
+/** Merge defaults, a JSON profile, then only explicitly supplied command-line flags. No Azure calls. */
+export function parseDeploymentArgs(args: string[], profileText?: string, now = new Date()) {
+  const profile: Partial<Record<keyof typeof options, string | boolean>> = {};
+  if (profileText !== undefined) {
+    const raw: unknown = JSON.parse(profileText);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("deployment config must be a JSON object");
+    refuseRemoved(args, raw as Record<string, unknown>);
+    for (const [field, value] of Object.entries(raw)) {
+      if (!Object.hasOwn(fields, field)) throw new Error(`unknown deployment config field: ${field}`);
+      const key = fields[field as keyof typeof fields];
+      if (key === "allowed-users") {
+        profile[key] = JSON.stringify(allowedUsers(value));
+      } else if (key === "admin-users") {
+        profile[key] = JSON.stringify(adminUsers(value));
+      } else if (key === "services") {
+        profile[key] = JSON.stringify(profileServices(value));
+      } else if (key === "gateway") {
+        profile[key] = JSON.stringify(profileGateways(field === "gateways" ? { list: value } : { one: value }));
+      } else if (key === "git-repositories") {
+        const list = parseGitRepositories(value);
+        if (list) profile[key] = JSON.stringify(list);
+      } else if (key === "feeds") {
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("feeds must be a JSON object, feed name to entry (docs/package-feeds.md)");
+        parseFeedCatalog(JSON.stringify(value));
+        profile[key] = JSON.stringify(value);
+      } else if (key === "mcp-servers") {
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("mcpServers must be a JSON object of MCP entries (docs/mcp.md)");
+        profile[key] = JSON.stringify(value);
+      } else if (key === "person-clients") {
+        profile[key] = JSON.stringify(profileClientIds(value));
+      } else if (key === "web-origins") {
+        profile[key] = JSON.stringify([...parseWebOrigins(JSON.stringify(value))]);
+      } else if (key === "token-audience-deny") {
+        const list = parseTokenAudienceDeny(JSON.stringify(value), "tokenAudienceDeny");
+        if (list) profile[key] = JSON.stringify(list);
+      } else if (key === "budget-amount" || key === "min-replicas") {
+        if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${field} must be a number`);
+        profile[key] = String(value);
+      } else if (options[key].type === "boolean") {
+        if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
+        profile[key] = value;
+      } else {
+        if (typeof value !== "string") throw new Error(`${field} must be a string`);
+        profile[key] = value;
+      }
+    }
+  }
+  refuseRemoved(args, undefined);
+  const parsed = parseArgs({ args, options, tokens: true });
+  const explicit = new Set<string>(parsed.tokens.filter((token) => token.kind === "option").map((token) => token.name));
+  const values = { ...parsed.values };
+  for (const [key, value] of Object.entries(profile)) {
+    if (!explicit.has(key)) Object.assign(values, { [key]: value });
+  }
+  if (explicit.has("services") && values.services !== undefined) {
+    try {
+      values.services = JSON.stringify(profileServices(JSON.parse(values.services)));
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new Error("services must be valid JSON");
+      throw error;
+    }
+  }
+  if (explicit.has("gateway") && values.gateway !== undefined) {
+    let parsed: unknown = values.gateway;
+    try {
+      parsed = JSON.parse(values.gateway);
+    } catch {
+      // "none" (or the removed "bundled") as plain text.
+    }
+    values.gateway = JSON.stringify(profileGateways(Array.isArray(parsed) ? { list: parsed } : { one: parsed }));
+  }
+  const notes: string[] = [];
+  if (explicit.has("git-repositories") && values["git-repositories"] !== undefined) {
+    const list = parseGitRepositoriesText(values["git-repositories"], "--git-repositories");
+    values["git-repositories"] = list ? JSON.stringify(list) : undefined;
+  }
+  // No gateway unless the profile names one: Sand deploys no gateway (0.19.0).
+  values.gateway ??= "[]";
+  if (values["mcp-servers"] !== undefined) {
+    try {
+      parseMcpCatalog(values["mcp-servers"], plannedGateways(values.gateway), relayNames(values.services));
+    } catch (error) {
+      throw new Error(`mcpServers: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (explicit.has("person-clients") && values["person-clients"] !== undefined) {
+    try {
+      values["person-clients"] = JSON.stringify(profileClientIds(JSON.parse(values["person-clients"])));
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new Error("person-clients must be valid JSON");
+      throw error;
+    }
+  }
+  if (explicit.has("token-audience-deny") && values["token-audience-deny"] !== undefined) {
+    const list = parseTokenAudienceDeny(values["token-audience-deny"], "--token-audience-deny");
+    values["token-audience-deny"] = list ? JSON.stringify(list) : undefined;
+  }
+  if (explicit.has("web-origins") && values["web-origins"] !== undefined) {
+    try {
+      values["web-origins"] = JSON.stringify([...parseWebOrigins(values["web-origins"])]);
+    } catch (error) {
+      throw new Error((error as Error).message);
+    }
+  }
+  const serviceIds = values.services ? (JSON.parse(values.services) as { appId: string }[]).map((service) => service.appId) : [];
+  const personIds = values["person-clients"] ? (JSON.parse(values["person-clients"]) as string[]) : [];
+  const overlap = serviceIds.find((id) => personIds.includes(id));
+  if (overlap) throw new Error(`services app ${overlap} cannot also be in personClients`);
+  if (values["disk-identity"] !== undefined) {
+    console.warn("warning: diskIdentity / --disk-identity is obsolete and has no effect: the platform builds the disk image from the source, with no pull");
+  }
+  const users = allowedUsers(values["allowed-users"] === undefined ? undefined : JSON.parse(values["allowed-users"]));
+  values["allowed-users"] = JSON.stringify(users);
+  values["admin-users"] = JSON.stringify(adminUsers(values["admin-users"] === undefined ? [] : JSON.parse(values["admin-users"])));
+  const reuse = Boolean(values["entra-api-client-id"] || values["entra-cli-client-id"]);
+  if (reuse) {
+    if (!values["entra-api-client-id"] || !values["entra-cli-client-id"] || !values["entra-scope"]) {
+      throw new Error("reuse requires --entra-api-client-id, --entra-cli-client-id and --entra-scope together");
+    }
+    for (const key of ["entra-api-client-id", "entra-cli-client-id"] as const) {
+      if (!uuid.test(values[key]!)) throw new Error(`--${key} must be an application client-ID UUID`);
+      values[key] = values[key]!.toLowerCase();
+    }
+  } else if (values["skip-entra"]) {
+    throw new Error("--skip-entra requires existing registrations: --entra-api-client-id, --entra-cli-client-id and --entra-scope");
+  } else if (values["entra-scope"] && values["entra-scope"] !== "sand.use") {
+    throw new Error("a custom --entra-scope requires explicit existing API and CLI client IDs");
+  }
+  values["entra-scope"] ??= "sand.use";
+  if (!/^[A-Za-z0-9_.-]+$/.test(values["entra-scope"])) throw new Error("--entra-scope must be an exposed scope name, not a full OAuth URI");
+  const serviceId = serviceIds.find((id) => id === values["entra-api-client-id"] || id === values["entra-cli-client-id"]);
+  if (serviceId) throw new Error(`services app ${serviceId} cannot be the Sand API or CLI app`);
+  if (values.build !== undefined && values.build !== "local") throw new Error("--build must be local (a build with the local docker buildx); CI builds the images otherwise");
+  if (values.store === "postgres") throw new Error(POSTGRES_REMOVED);
+  if (values.store !== "sqlite") throw new Error("--store must be sqlite (the only store)");
+  if (!["0", "1"].includes(values["min-replicas"]!)) throw new Error("--min-replicas must be 0 or 1");
+  let budget: { budgetAmount: number; budgetEmail: string; budgetStartDate: string; budgetEndDate: string } | undefined;
+  if (["budget-amount", "budget-email", "budget-start-date", "budget-end-date"].some((key) => values[key as keyof typeof values] !== undefined)) {
+    const amount = Number(values["budget-amount"]);
+    const email = values["budget-email"];
+    if (!Number.isSafeInteger(amount) || amount <= 0 || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error("budget requires a positive integer --budget-amount and valid --budget-email");
+    }
+    const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const latest = new Date(Date.UTC(now.getUTCFullYear() + 1, now.getUTCMonth(), 1));
+    const start = values["budget-start-date"] ?? month.toISOString().slice(0, 10);
+    const startTime = new Date(`${start}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-01$/.test(start) || !Number.isFinite(startTime.getTime()) || startTime.toISOString().slice(0, 10) !== start || startTime < month || startTime > latest) {
+      throw new Error("budgetStartDate must be the first of this month or a month within the next 12 months (YYYY-MM-DD)");
+    }
+    const end = values["budget-end-date"] ?? new Date(Date.UTC(startTime.getUTCFullYear() + 10, startTime.getUTCMonth(), 1)).toISOString().slice(0, 10);
+    const endTime = new Date(`${end}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(end) || !Number.isFinite(endTime.getTime()) || endTime.toISOString().slice(0, 10) !== end || endTime <= startTime) {
+      throw new Error("budgetEndDate must be a valid YYYY-MM-DD after budgetStartDate");
+    }
+    budget = { budgetAmount: amount, budgetEmail: email, budgetStartDate: `${start}T00:00:00Z`, budgetEndDate: `${end}T00:00:00Z` };
+  }
+  return { values, reuse, budget, notes };
+}
+
+/** Values passed to Bicep; person callers always include the Sand CLI and web app client IDs. */
+export function deploymentCallerEnvironment(
+  values: { services?: string; "person-clients"?: string; "web-origins"?: string },
+  cliClientId: string,
+  webClientId: string,
+) {
+  const services = values.services === undefined ? undefined : JSON.parse(values.services) as { appId: string }[];
+  const personClients = values["person-clients"] === undefined ? [] : JSON.parse(values["person-clients"]) as string[];
+  const hasPersonPolicy = values["person-clients"] !== undefined || (services?.length ?? 0) > 0;
+  const callers = services === undefined ? "" : JSON.stringify(services);
+  const people = hasPersonPolicy
+    ? JSON.stringify([...new Set([...personClients, cliClientId.toLowerCase(), webClientId.toLowerCase()])])
+    : "";
+  return { serviceCallers: callers, personClients: people, webOrigins: values["web-origins"] ?? "" };
+}
+
+/**
+ * The status endpoint for the platform dashboard (platform ADR 0009): the key and the dashboard IDs from the
+ * environment of the deploy (the release workflow gives the poc secret PLATFORM_STATUS_KEY and the variable
+ * PLATFORM_DASHBOARD_IDS). Both or nothing: with only one, or a key that is not 64 hex characters, the service gets
+ * neither, and the deploy shows a warning (never the key).
+ */
+export function platformStatusParameters(env: Record<string, string | undefined>): {
+  platformStatusKey: string;
+  platformDashboardIds: string;
+  warning?: string;
+} {
+  const key = (env.PLATFORM_STATUS_KEY ?? "").trim().toLowerCase();
+  const ids = (env.PLATFORM_DASHBOARD_IDS ?? "").split(",").map((id) => id.trim().toLowerCase()).filter(Boolean).join(",");
+  const none = { platformStatusKey: "", platformDashboardIds: "" };
+  if (!key && !ids) return none;
+  if (!key || !ids) return { ...none, warning: "platform status: PLATFORM_STATUS_KEY and PLATFORM_DASHBOARD_IDS are both needed; the service gets neither" };
+  if (!/^[0-9a-f]{64}$/.test(key)) return { ...none, warning: "platform status: PLATFORM_STATUS_KEY is not 64 hexadecimal characters; the service gets neither" };
+  return { platformStatusKey: key, platformDashboardIds: ids };
+}
+
+/**
+ * Check the address space of the relay VNet (`--relay-address-space`): an IPv4 CIDR of /16 to /23, thus room for the
+ * /24 of the sandboxes and the /29 of the relay (infra/relay.bicep). Gives the CIDR, or throws.
+ */
+export function relayAddressSpace(value: string): string {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(value.trim());
+  const octets = match ? match.slice(1, 5).map(Number) : [];
+  const bits = match ? Number(match[5]) : 0;
+  if (!match || octets.some((octet) => octet > 255) || bits < 16 || bits > 23) {
+    throw new Error(`--relay-address-space must be an IPv4 range of /16 to /23 (given: ${value})`);
+  }
+  const address = octets.reduce((sum, octet) => sum * 256 + octet, 0);
+  if (address % 2 ** (32 - bits) !== 0) throw new Error(`--relay-address-space: ${value} is not the start of its range`);
+  return value.trim();
+}
+
+/** The files of the relay image (images/relay), in the order of the digest. */
+export const RELAY_IMAGE_FILES = ["Dockerfile", "relay.toml", "relay-supervise"] as const;
+
+/** The restart policy of the relay container group (infra/relay.bicep): the idle exit of the supervisor stops it. */
+export const RELAY_RESTART_POLICY = "OnFailure";
+
+/**
+ * The tag of the relay image: `<iroh-relay version>-<12 hexadecimal characters of the SHA-256 of images/relay>`. A
+ * change of the Dockerfile, of relay.toml or of the supervisor gives a new tag, thus one build for each content (as
+ * the vetted tools); the same content is never built twice.
+ */
+export function relayImageTag(version: string, files: Record<string, Uint8Array | string>): string {
+  const hash = new Bun.CryptoHasher("sha256");
+  for (const name of RELAY_IMAGE_FILES) {
+    const data = files[name];
+    if (data === undefined) throw new Error(`images/relay/${name} is missing`);
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    hash.update(`${name}\0${bytes.length}\0`);
+    hash.update(bytes);
+  }
+  return `${version}-${hash.digest("hex").slice(0, 12)}`;
+}
+
+/**
+ * What the deploy does with the relay container group, from what is there (`az container show`; null: none):
+ * - "create": none there.
+ * - "keep": the same image and restart policy; no PUT (a PUT can restart a running group).
+ * - "update": a new image; a PUT (a group that stopped is deployed as new).
+ * - "recreate": another restart policy (before 0.23: `Always`). Azure cannot change the restart policy of a group in
+ *   place: the deploy deletes the group, then the PUT makes it again.
+ */
+export function relayGroupPlan(current: { image?: string; restartPolicy?: string } | null, image: string): "create" | "keep" | "update" | "recreate" {
+  if (!current) return "create";
+  if ((current.restartPolicy ?? "Always").toLowerCase() !== RELAY_RESTART_POLICY.toLowerCase()) return "recreate";
+  return current.image === image ? "keep" : "update";
+}
+
+/** The answer of the Azure Artifacts feed API that the deploy reads: the IDs of the feed and of its project. */
+export interface AzureFeedIds {
+  id?: unknown;
+  project?: { id?: unknown } | null;
+}
+
+const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Add the ID form of each Azure Artifacts feed to its `paths` (docs/package-feeds.md, section 5.1). The NuGet service
+ * index of Azure Artifacts names its resources by ID (`/<org>/<project ID>/_packaging/<feed ID>/nuget/`), not by name,
+ * so the route needs that prefix too. `read` gets `https://feeds.dev.azure.com/<org>/<project>/_apis/packaging/feeds/<feed>`
+ * with the token of the person who deploys. Returns the new catalog text and the paths that it added.
+ */
+export async function addFeedIdPaths(text: string, read: (url: string) => Promise<AzureFeedIds>): Promise<{ text: string; added: string[] }> {
+  const catalog = parseFeedCatalog(text);
+  const raw = JSON.parse(text) as Record<string, Record<string, unknown>>;
+  const added: string[] = [];
+  for (const entry of catalog.values()) {
+    if (entry.public || entry.host !== "pkgs.dev.azure.com") continue;
+    const match = /^\/([^/]+)\/(?:([^/]+)\/)?_packaging\/([^/]+)\/(nuget|npm|pypi|maven)\/$/i.exec(entry.prefixes[0]!);
+    if (!match) continue;
+    const [, org, project, feed, protocol] = match as unknown as [string, string, string | undefined, string, string];
+    const answer = await read(`https://feeds.dev.azure.com/${org}/${project ? `${project}/` : ""}_apis/packaging/feeds/${feed}?api-version=7.1`);
+    const feedId = typeof answer.id === "string" && ID.test(answer.id) ? answer.id : null;
+    const projectId = answer.project ? (typeof answer.project.id === "string" && ID.test(answer.project.id) ? answer.project.id : null) : undefined;
+    if (!feedId || projectId === null || (project && projectId === undefined)) throw new Error(`the Azure Artifacts feed of "${entry.name}" gave no feed or project ID`);
+    const path = `/${org}/${projectId ? `${projectId}/` : ""}_packaging/${feedId}/${protocol}/`;
+    if (entry.prefixes.some((prefix) => prefix.toLowerCase() === path.toLowerCase())) continue;
+    const paths = Array.isArray(raw[entry.name]!.paths) ? (raw[entry.name]!.paths as string[]) : [];
+    raw[entry.name]!.paths = [...paths, path];
+    added.push(`${entry.name}: ${path}`);
+  }
+  const out = JSON.stringify(raw);
+  parseFeedCatalog(out);
+  return { text: out, added };
+}

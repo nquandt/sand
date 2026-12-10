@@ -1,0 +1,10 @@
+{
+  "name": "spike-claude-interface",
+  "private": true,
+  "type": "module",
+  "description": "Spike 0.2 of the sand UI plan. Throwaway code.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.112.0",
+    "@anthropic-ai/claude-agent-sdk": "0.3.332"
+  }
+}

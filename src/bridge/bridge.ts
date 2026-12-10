@@ -1,0 +1,534 @@
+/**
+ * The connection of the bridge to the control plane (docs/ui-architecture.md, section 7).
+ *
+ * - The commands come on one SSE stream: GET `/bridge/v1/sessions/{id}/commands`.
+ * - The bridge sends its messages in batches: POST `/bridge/v1/sessions/{id}/events`. One POST at a time, in sequence.
+ * - Each durable event goes into the spool first. After a new connection, the bridge sends `hello` and then the spool.
+ * - A `prompt.start` with a known prompt ID gets `ok` and does nothing (the control plane sends the prompt in progress again).
+ * - 401, 403, 404, 410: the bridge stops. A 409 is transient; a superseded stream gets an explicit `superseded` frame and stops cleanly.
+ * - The durable event spool holds at most 64 MiB of unacknowledged events; a full spool stops the bridge and harness.
+ */
+import type { BridgeDown, BridgeUp, NativeHandle, RestorePlan } from "../contract/session.ts";
+import type { AdapterSink, ChatAdapter, Draft, TaggedEvent } from "./adapter.ts";
+import { writeBody } from "./restore.ts";
+import type { Spool, SpoolEntry } from "./spool.ts";
+
+export type Fetch = (request: Request) => Promise<Response>;
+
+export interface BridgeOptions {
+  /** The address of the control plane, or of the egress proxy that adds the token. */
+  baseUrl: string;
+  /** The sandbox token, or null: the egress proxy adds it. */
+  token: string | null;
+  sessionId: string;
+  spool: Spool;
+  fetch?: Fetch;
+  log?: (line: string) => void;
+  heartbeatMs?: number;
+  staleMs?: number;
+  /** 0.9.11: stop retrying and exit cleanly after this long without a connection. Default: 15 minutes. */
+  reconnectLimitMs?: number;
+  /** The wait before a new connection: the first value, then double, up to the second value. */
+  retryMs?: [number, number];
+  /**
+   * 0.9.6: the keys of the repositories in the workspace folders. The bridge puts them in `hello`, and sends them
+   * again at the end of a turn when they changed (R13). A failure sends none.
+   */
+  repos?: () => Promise<string[]>;
+  /** The release of this bridge program (a bridge from the control plane), or null: the bridge of the image. */
+  bridgeVersion?: string | null;
+  /** The image recipe of the sandbox ("/etc/sand-image"), or null: not known. */
+  image?: string | null;
+  /** The copy of the native files outside the sandbox (docs/session-state.md). It syncs at each turn end. */
+  mirror?: { sync(): Promise<void> };
+  /** With a mirror: sync at this interval when events came after the last sync. Default: 60 seconds. */
+  mirrorMs?: number;
+  /**
+   * The checkpoints (docs/session-state.md, section 3). The bridge takes one at each turn end, on the `checkpoint`
+   * command, and during a long turn at the first point with no tool in progress after `checkpointMs`.
+   */
+  checkpointer?: { run(): Promise<{ id: string; at: string } | null>; readonly busy: boolean; readonly enabled: boolean; lastAt: number };
+  /** The interval for a checkpoint during a long turn. Default: 5 minutes. */
+  checkpointMs?: number;
+  /** The check interval of the checkpoint timer. Default: 15 seconds. */
+  checkpointCheckMs?: number;
+}
+
+/** The bridge stops: the control plane refused it. */
+export class BridgeRefused extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+const BATCH = 500;
+
+export class Bridge implements AdapterSink {
+  adapter!: ChatAdapter;
+  private readonly fetch: Fetch;
+  private readonly log: (line: string) => void;
+  /** Messages that are not durable events: hello, drafts, command results, heartbeats. */
+  private outbox: BridgeUp[] = [];
+  /** The highest `bridgeSeq` that went out on this connection. */
+  private sentSeq = 0;
+  private connected = false;
+  private posting = false;
+  private abort: AbortController | null = null;
+  private stopped = false;
+  private work: Promise<unknown> = Promise.resolve();
+  private lastFrame = 0;
+  private wakeRun: (() => void) | null = null;
+  /** Events came after the last sync of the mirror. */
+  private mirrorDirty = false;
+  /** A turn runs, and the tools that run now (by item ID). */
+  private turnActive = false;
+  private readonly runningTools = new Set<string>();
+  /** The time when the turn started, or the time of the last checkpoint in this turn. */
+  private turnCheckpointFrom = 0;
+  /** The control plane accepts the `repos` message (its `welcome` says so). */
+  private reposAccepted = false;
+  /** The repository list that the control plane has from this connection (JSON), or null: none sent. */
+  private reposSent: string | null = null;
+  /** The discovery of the turn end, while it runs. */
+  private reposRun: Promise<void> | null = null;
+
+  constructor(private readonly options: BridgeOptions) {
+    this.fetch = options.fetch ?? ((request) => fetch(request));
+    this.log = options.log ?? ((line) => process.stderr.write(`sand-bridge: ${line}\n`));
+  }
+
+  // ------------------------------------------------------------ the sink of the adapter
+
+  events(events: TaggedEvent[]): void {
+    let added: SpoolEntry[];
+    try {
+      added = this.options.spool.add(events);
+    } catch (error) {
+      this.log(`cannot buffer harness events; stopping the bridge: ${error instanceof Error ? error.message : String(error)}`);
+      this.stop();
+      return;
+    }
+    if (added.some((entry) => entry.event.type === "native.changed")) this.options.spool.process = this.adapter.processNumber;
+    let turnEnded = false;
+    for (const { event } of added) {
+      if (event.type === "turn.started") {
+        if (!this.turnActive) this.turnCheckpointFrom = Date.now();
+        this.turnActive = true;
+      } else if (event.type === "turn.completed" || event.type === "turn.failed" || event.type === "turn.canceled") {
+        this.turnActive = false;
+        this.runningTools.clear();
+        turnEnded = true;
+      } else if (event.type === "item.upsert" && event.item.kind === "tool_call") {
+        if (event.item.status === "running") this.runningTools.add(event.item.id);
+        else this.runningTools.delete(event.item.id);
+      }
+    }
+    // The agent can have cloned a repository in this turn: report the list again if it changed (display only).
+    if (turnEnded) void this.reportRepos();
+    if (this.options.checkpointer?.enabled && added.length) {
+      // A checkpoint syncs the mirror first.
+      if (turnEnded) void this.checkpoint("turn end").catch(() => {});
+      else this.mirrorDirty = true;
+    } else if (this.options.mirror && added.length) {
+      // The end of a turn is a settled point: the harness wrote the turn to its native files.
+      if (added.some((entry) => ["turn.completed", "turn.failed", "turn.canceled"].includes(entry.event.type))) this.syncMirror();
+      else this.mirrorDirty = true;
+    }
+    void this.pump();
+  }
+
+  draft(draft: Draft): void {
+    // A draft is not durable. With no connection, the bridge drops it: the full text comes in the item later.
+    if (!this.connected) return;
+    this.outbox = this.outbox.filter((m) => !(m.type === "draft" && m.itemId === draft.itemId));
+    this.outbox.push({ type: "draft", itemId: draft.itemId, kind: draft.kind, text: draft.text, ...(draft.promptId ? { promptId: draft.promptId } : {}) });
+    void this.pump();
+  }
+
+  /**
+   * Send the repositories of the workspace again, at the end of a turn, when the list changed (R13,
+   * docs/repositories-design.md, section 4). Only to a control plane that accepts the `repos` message. One discovery
+   * at a time; the answer is the end of the discovery (for tests).
+   */
+  reportRepos(): Promise<void> {
+    if (!this.reposAccepted || !this.options.repos) return Promise.resolve();
+    if (this.reposRun) return this.reposRun;
+    const read = this.options.repos;
+    this.reposRun = (async () => {
+      try {
+        const repos = await read().catch(() => null);
+        if (!repos || !this.connected || !this.reposAccepted) return;
+        const text = JSON.stringify(repos);
+        if (text === this.reposSent) return;
+        this.reposSent = text;
+        this.outbox = this.outbox.filter((m) => m.type !== "repos");
+        this.outbox.push({ type: "repos", repos });
+        void this.pump();
+      } finally {
+        this.reposRun = null;
+      }
+    })();
+    return this.reposRun;
+  }
+
+  // ------------------------------------------------------------ the run loop
+
+  /** Connect, and reconnect with capped backoff until `stop`, refusal, or the retry window ends. */
+  async run(): Promise<void> {
+    const [first, max] = this.options.retryMs ?? [1_000, 30_000];
+    const retryLimitMs = this.options.reconnectLimitMs ?? 15 * 60_000;
+    let wait = first;
+    let disconnectedAt: number | null = Date.now();
+    const heartbeat = setInterval(() => {
+      if (!this.connected) return;
+      const staleMs = this.options.staleMs ?? 90_000;
+      if (Date.now() - this.lastFrame > staleMs) {
+        disconnectedAt ??= Date.now() - staleMs;
+        this.log("no frame from the control plane for too long; connecting again");
+        this.abort?.abort();
+        return;
+      }
+      this.outbox.push({ type: "heartbeat" });
+      void this.pump();
+    }, this.options.heartbeatMs ?? 30_000);
+    const mirrorTimer = setInterval(() => {
+      if (this.mirrorDirty) this.syncMirror();
+    }, this.options.mirrorMs ?? 60_000);
+    const checkpointTimer = setInterval(() => {
+      const checkpointer = this.options.checkpointer;
+      if (!checkpointer?.enabled || !this.turnActive || this.runningTools.size > 0 || checkpointer.busy) return;
+      const from = Math.max(this.turnCheckpointFrom, checkpointer.lastAt);
+      if (Date.now() - from >= (this.options.checkpointMs ?? 5 * 60_000)) {
+        this.turnCheckpointFrom = Date.now();
+        void this.checkpoint("long turn").catch(() => {});
+      }
+    }, this.options.checkpointCheckMs ?? 15_000);
+    try {
+      while (!this.stopped) {
+        try {
+          await this.connectOnce(() => {
+            wait = first;
+            disconnectedAt = null;
+          });
+        } catch (error) {
+          if (error instanceof BridgeRefused) throw error;
+          if (!this.stopped) this.log(`the connection failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        this.connected = false;
+        if (this.stopped) break;
+        disconnectedAt ??= Date.now();
+        const remaining = retryLimitMs - (Date.now() - disconnectedAt);
+        if (remaining <= 0) {
+          this.log("the reconnect window ended; stopping");
+          break;
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        const timer = setTimeout(resolve, Math.min(wait, remaining));
+        this.wakeRun = () => (clearTimeout(timer), resolve());
+        await promise;
+        this.wakeRun = null;
+        wait = Math.min(wait * 2, max);
+      }
+    } finally {
+      clearInterval(heartbeat);
+      clearInterval(mirrorTimer);
+      clearInterval(checkpointTimer);
+    }
+  }
+
+  /** Copy the native files outside the sandbox now. The answer comes when the copy ends or fails. */
+  syncMirror(): Promise<void> {
+    if (!this.options.mirror) return Promise.resolve();
+    this.mirrorDirty = false;
+    return this.options.mirror.sync();
+  }
+
+  /** Take a checkpoint now. A failure goes to the log; the next checkpoint tries again. */
+  async checkpoint(reason: string): Promise<{ id: string; at: string } | null> {
+    const checkpointer = this.options.checkpointer;
+    if (!checkpointer) return this.syncMirror().then(() => null);
+    this.mirrorDirty = false;
+    try {
+      return await checkpointer.run();
+    } catch (error) {
+      this.log(`the checkpoint (${reason}) failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }
+
+  /** `POST /bridge/v1/sessions/{id}/checkpoints`: commit a checkpoint manifest. */
+  async postCheckpoint(manifest: unknown): Promise<{ status: number; body: unknown }> {
+    const response = await this.fetch(
+      new Request(this.url("checkpoints"), { method: "POST", headers: this.headers({ "content-type": "application/json" }), body: JSON.stringify(manifest) }),
+    );
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      // An answer without JSON: only the status counts.
+    }
+    return { status: response.status, body };
+  }
+
+  /**
+   * `GET /bridge/v1/sessions/{id}/restore`: the restore plan. Null: the control plane has no restore (an older
+   * control plane, or no session files). Other failures throw; the caller tries again.
+   */
+  async getRestorePlan(): Promise<RestorePlan | null> {
+    const response = await this.fetch(new Request(this.url("restore"), { headers: this.headers() }));
+    if (response.status === 404 || response.status === 501) return null;
+    if ([401, 403, 410].includes(response.status)) throw new BridgeRefused(response.status, `the control plane refused the restore: ${response.status}`);
+    if (response.status !== 200) throw new Error(`the restore plan gave ${response.status}`);
+    // The image has no zod: the control plane makes the plan from its schema. Check only the shape.
+    const plan = (await response.json()) as RestorePlan;
+    if (!plan || typeof plan !== "object" || !Array.isArray(plan.toolsAfter) || (plan.checkpoint !== null && typeof plan.checkpoint?.manifest !== "object")) {
+      throw new Error("the restore plan is not valid");
+    }
+    return plan;
+  }
+
+  /** `GET /bridge/v1/sessions/{id}/files?key=`: write one file of the session file store to `dest`. False: no such file. */
+  async getFile(key: string, dest: string): Promise<boolean> {
+    const response = await this.fetch(new Request(`${this.url("files")}?key=${encodeURIComponent(key)}`, { headers: this.headers() }));
+    if (response.status === 404) return false;
+    if (response.status !== 200) throw new Error(`the file ${key} gave ${response.status}`);
+    await writeBody(response, dest);
+    return true;
+  }
+
+  /** `PUT /bridge/v1/sessions/{id}/files`: one part of a file for the session file store. */
+  async putFile(key: string, offset: number, data: Uint8Array, total?: number): Promise<{ status: number; size?: number }> {
+    const url = `${this.url("files")}?key=${encodeURIComponent(key)}&offset=${offset}${total !== undefined ? `&total=${total}` : ""}`;
+    const response = await this.fetch(
+      new Request(url, { method: "PUT", headers: this.headers({ "content-type": "application/octet-stream" }), body: data }),
+    );
+    let size: number | undefined;
+    try {
+      const body = (await response.json()) as { size?: unknown };
+      if (typeof body.size === "number") size = body.size;
+    } catch {
+      // An answer without JSON: only the status counts.
+    }
+    return { status: response.status, ...(size !== undefined ? { size } : {}) };
+  }
+
+  /** Stop the connection and the run loop. */
+  stop(): void {
+    this.stopped = true;
+    this.abort?.abort();
+    this.wakeRun?.();
+  }
+
+  /** Close the connection now. The run loop connects again (a test of a network failure). */
+  dropConnection(): void {
+    this.abort?.abort();
+  }
+
+  /** Wait until the commands that arrived until now are done. */
+  async idle(): Promise<void> {
+    let last: Promise<unknown>;
+    do {
+      last = this.work;
+      await last;
+      await Bun.sleep(5);
+    } while (last !== this.work);
+  }
+
+  private url(action: string): string {
+    return `${this.options.baseUrl.replace(/\/+$/, "")}/bridge/v1/sessions/${encodeURIComponent(this.options.sessionId)}/${action}`;
+  }
+
+  private headers(extra: Record<string, string> = {}): Record<string, string> {
+    return { ...(this.options.token ? { authorization: `Bearer ${this.options.token}` } : {}), ...extra };
+  }
+
+  private async connectOnce(onWelcome: () => void): Promise<void> {
+    const abort = new AbortController();
+    this.abort = abort;
+    const timer = setTimeout(() => abort.abort(), this.options.staleMs ?? 90_000);
+    let response: Response;
+    try {
+      response = await this.fetch(new Request(this.url("commands"), { headers: this.headers({ accept: "text/event-stream" }), signal: abort.signal }));
+    } finally {
+      clearTimeout(timer);
+    }
+    if ([401, 403, 404, 410].includes(response.status)) {
+      throw new BridgeRefused(response.status, `the control plane refused the bridge: ${response.status} ${await response.text()}`);
+    }
+    if (response.status !== 200 || !response.body) throw new Error(`the command stream gave ${response.status}`);
+    this.lastFrame = Date.now();
+    const reader = response.body.getReader();
+    abort.signal.addEventListener("abort", () => void reader.cancel().catch(() => {}));
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.lastFrame = Date.now();
+        buffer += decoder.decode(value, { stream: true });
+        let end: number;
+        while ((end = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          let event = "message";
+          let data = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) data += line.slice(5).trimStart();
+          }
+          if (event === "heartbeat" || !data) continue;
+          const message = JSON.parse(data) as BridgeDown;
+          if (message.type === "superseded") {
+            this.log("this bridge was superseded by a newer connection; stopping");
+            this.stop();
+            break;
+          }
+          if (message.type === "welcome") {
+            onWelcome();
+            this.reposAccepted = message.repos === true;
+            await this.welcome(message.ackedBridgeSeq);
+          } else {
+            this.command(message);
+          }
+        }
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) throw error;
+    } finally {
+      this.connected = false;
+    }
+  }
+
+  private async welcome(acked: number): Promise<void> {
+    const spool = this.options.spool;
+    // A new spool (a restore into a new sandbox) continues after the number that the control plane has.
+    spool.adopt(acked);
+    spool.ack(acked);
+    this.sentSeq = spool.acked;
+    // The outbox of an old connection: drafts are old, heartbeats are of no use. Keep the command results.
+    this.outbox = this.outbox.filter((m) => m.type === "command.result");
+    const native: NativeHandle | undefined = this.adapter.native() ?? spool.native;
+    const repos = await this.options.repos?.().catch(() => [] as string[]) ?? [];
+    // The hello sends a list only when it has keys; with none, the control plane keeps what it has.
+    this.reposSent = repos.length > 0 ? JSON.stringify(repos) : null;
+    this.outbox.unshift({
+      type: "hello",
+      harness: this.adapter.harness,
+      process: this.adapter.processNumber,
+      ...(this.adapter.harnessVersion ? { harnessVersion: this.adapter.harnessVersion } : {}),
+      capabilities: this.adapter.capabilities,
+      ...(native ? { native } : {}),
+      ...(repos.length > 0 ? { repos } : {}),
+      ...(this.options.bridgeVersion ? { bridgeVersion: this.options.bridgeVersion } : {}),
+      ...(this.options.image ? { image: this.options.image } : {}),
+      resumeFromBridgeSeq: spool.acked,
+    });
+    this.connected = true;
+    this.log(`connected; ${spool.entries.length} events in the spool`);
+    await this.pump();
+  }
+
+  /** Send the outbox and the events of the spool that did not go out, one POST at a time. */
+  private async pump(): Promise<void> {
+    if (this.posting || !this.connected) return;
+    this.posting = true;
+    try {
+      while (this.connected) {
+        const spool = this.options.spool;
+        const control = this.outbox.splice(0, BATCH);
+        const events = spool.entries.filter((entry) => entry.bridgeSeq > this.sentSeq).slice(0, BATCH - control.length);
+        if (!control.length && !events.length) break;
+        // The hello goes first; the events go before the command results, thus a result never comes before its events.
+        const hello = control.filter((m) => m.type === "hello");
+        const rest = control.filter((m) => m.type !== "hello");
+        const messages: BridgeUp[] = [...hello, ...events.map((entry) => ({ type: "event" as const, ...entry })), ...rest];
+        let response: Response;
+        try {
+          response = await this.fetch(
+            new Request(this.url("events"), { method: "POST", headers: this.headers({ "content-type": "application/json" }), body: JSON.stringify({ messages }) }),
+          );
+        } catch (error) {
+          this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
+          this.log(`a POST failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.abort?.abort();
+          break;
+        }
+        if (response.status !== 200) {
+          const text = await response.text();
+          this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
+          this.log(`a POST gave ${response.status}: ${text}`);
+          if ([401, 403, 404, 410].includes(response.status)) this.stop();
+          else this.abort?.abort();
+          break;
+        }
+        if (events.length) this.sentSeq = Math.max(this.sentSeq, events.at(-1)!.bridgeSeq);
+        const answer = (await response.json()) as { ackedBridgeSeq?: number };
+        if (typeof answer.ackedBridgeSeq === "number") spool.ack(answer.ackedBridgeSeq);
+      }
+    } finally {
+      this.posting = false;
+    }
+    // A message can come while the last POST runs.
+    if (this.connected && (this.outbox.length || this.options.spool.entries.some((e) => e.bridgeSeq > this.sentSeq))) void this.pump();
+  }
+
+  private result(commandId: string, ok: boolean, error?: string): void {
+    this.outbox.push({ type: "command.result", commandId, ok, ...(error ? { error } : {}) });
+    void this.pump();
+  }
+
+  private command(message: BridgeDown): void {
+    if (message.type === "ack") {
+      this.options.spool.ack(message.bridgeSeq);
+      return;
+    }
+    // The commands run in the sequence that they came in.
+    this.work = this.work.then(() => this.handle(message)).catch((error) => {
+      const commandId = (message as { commandId?: string }).commandId;
+      this.log(`the command ${message.type} failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (commandId) this.result(commandId, false, error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  private async handle(message: BridgeDown): Promise<void> {
+    const spool = this.options.spool;
+    switch (message.type) {
+      case "prompt.start":
+      case "prompt.steer": {
+        if (spool.knows(message.promptId)) return this.result(message.commandId, true);
+        spool.remember(message.promptId);
+        // After a restore, the first prompt tells the agent what changed (docs/session-state.md, section 5).
+        const note = spool.restore.note;
+        const text = note ? `${note}\n\n${message.content}` : message.content;
+        await this.adapter.prompt({ commandId: message.commandId, promptId: message.promptId, text, delivery: message.type === "prompt.steer" ? "steer" : "queue" });
+        if (note) spool.takeRestoreNote();
+        spool.process = this.adapter.processNumber;
+        return this.result(message.commandId, true);
+      }
+      case "turn.interrupt":
+        await this.adapter.interrupt(message.commandId);
+        return this.result(message.commandId, true);
+      case "request.resolve":
+        await this.adapter.answer(message.requestId, message.resolution);
+        return this.result(message.commandId, true);
+      case "configure":
+        await this.adapter.configure({ model: message.model, mode: message.mode, thinking: message.thinking, approvalMode: message.approvalMode });
+        return this.result(message.commandId, true);
+      case "checkpoint": {
+        if (!this.options.checkpointer?.enabled) return this.result(message.commandId, false, "this bridge keeps no checkpoints");
+        const saved = await this.checkpoint("command");
+        return saved ? this.result(message.commandId, true) : this.result(message.commandId, false, "the control plane keeps no session files");
+      }
+      case "shutdown":
+        this.log(`shutdown: ${message.reason}`);
+        await this.adapter.stop();
+        this.result(message.commandId, true);
+        await this.pump();
+        this.stop();
+        return;
+      default:
+        return;
+    }
+  }
+}

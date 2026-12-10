@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Start the connection program (sand-link) if it does not run. Print its endpoint ID.
+# The key and the allow list are in /state, thus they stay after a stop or a move.
+#
+# Also start the SSH service of the sandbox (for "sand code"), if the image has it.
+# It runs as the user sand, and it listens only on 127.0.0.1. Only the stream
+# protocol of sand-link connects to it. The host key is in /state, thus the host
+# identity stays after a stop or a move. The authorized keys are in a file of sand
+# (~/.sand/ssh/authorized_keys), not in ~/.ssh.
+set -euo pipefail
+dir="$HOME/.sand"
+ssh_dir="$dir/ssh"
+ssh_port=2222
+mkdir -p "$dir"
+touch "$dir/link-allow"
+id="$(sand-link id --key "$dir/link-key")"
+
+ssh_args=()
+if [ -x /usr/sbin/sshd ]; then
+  mkdir -p "$ssh_dir"
+  chmod 0700 "$ssh_dir"
+  touch "$ssh_dir/authorized_keys"
+  chmod 0600 "$ssh_dir/authorized_keys"
+  if [ ! -f "$ssh_dir/host_ed25519" ]; then
+    ssh-keygen -q -t ed25519 -N "" -C "sand sandbox host key" -f "$ssh_dir/host_ed25519"
+  fi
+  cat >"$ssh_dir/sshd_config" <<EOF
+# Made by sand-link-start. Changes go away at the next start.
+ListenAddress 127.0.0.1:$ssh_port
+HostKey $ssh_dir/host_ed25519
+PidFile $ssh_dir/sshd.pid
+AuthorizedKeysFile $ssh_dir/authorized_keys
+AllowUsers sand
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PermitRootLogin no
+PermitEmptyPasswords no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+AllowStreamLocalForwarding no
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:* localhost:* [::1]:*
+PermitListen none
+PermitUserEnvironment no
+PrintMotd no
+Subsystem sftp internal-sftp
+EOF
+  pid="$(cat "$ssh_dir/sshd.pid" 2>/dev/null || true)"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    /usr/sbin/sshd -f "$ssh_dir/sshd_config" -E "$ssh_dir/sshd.log"
+  fi
+  ssh_args=(--ssh-port "$ssh_port")
+fi
+
+if ! pgrep -u "$(id -u)" -x sand-link >/dev/null; then
+  trap '' HUP # see sand-bridge-start
+  setsid nohup sand-link serve --key "$dir/link-key" --allow "$dir/link-allow" "${ssh_args[@]}" >"$dir/link.log" 2>&1 </dev/null &
+fi
+echo "$id"

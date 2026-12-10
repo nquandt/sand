@@ -1,0 +1,9 @@
+# The configuration of iroh-relay in the relay container group (docs/docker-design.md, "The relay program").
+http_bind_addr = "0.0.0.0:80"       # plain HTTP: no `tls` section
+enable_relay = true
+enable_quic_addr_discovery = false  # QUIC needs TLS and UDP; neither reaches the relay from a sandbox
+enable_metrics = true
+metrics_bind_addr = "0.0.0.0:9090"  # not reachable from sandboxes (the NSG allows port 80 only)
+
+[access]
+shared_token = ["placeholder"]      # replaced by IROH_RELAY_ACCESS_TOKEN (a secure environment variable)

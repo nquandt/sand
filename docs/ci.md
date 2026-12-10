@@ -1,0 +1,30 @@
+# CI
+
+The workflow `.github/workflows/ci.yml` runs the job `test` on a GitHub-hosted runner (`ubuntu-24.04`) for each push to
+`main`, each pull request, and by hand. All workflows of this repository run on GitHub-hosted runners: a self-hosted
+runner on a public repository would run the code of each pull request.
+
+## Limits
+
+- The tests with a real Docker engine do not run in CI (`SAND_TEST_DOCKER=0`). Run `bun test` on your computer for those.
+- The runner tests only Linux.
+- The Rust work runs only when the relay code changes. An early step of the `test` job ("relay changes") sets
+  `relay=true` when a pull request changes one of these paths (`git diff --name-only HEAD^1 HEAD`: on a pull request
+  the checkout is the merge commit, and its first parent is the base):
+  - `tools/sand-iroh/**` (sand-iroh, its toolchain, and `fetch-relay.ts`)
+  - `src/docker-host/**` (the client and the server of the tunnel)
+  - `src/control/docker-host.ts`, `src/control/relay-grants.ts`, `src/control/relay-life.ts`
+  - `test/docker-relay.test.ts`, `test/fake-docker-hosts.ts`
+  - `.github/workflows/ci.yml`
+
+  These are the imports of `test/docker-relay.test.ts` that exist only for the relay. Its shared imports
+  (`src/control/service.ts`, `store.ts`, `identity.ts`, the contract, the fake backend) are left out: nearly every
+  change touches them. A push to main and a manual run always have `relay=true`, so a shared change that breaks the
+  relay fails on main. Add a path here and in the step when the relay tests load a new relay-only module.
+- With `relay=true` the job installs Rust (rustup-init 1.29.3, sha256 pinned; the toolchain of
+  `tools/sand-iroh/rust-toolchain.toml`), runs `cargo test --locked` and `cargo build --release --locked` for
+  sand-iroh, and gets the pinned iroh-relay (`bun tools/sand-iroh/fetch-relay.ts`). The cargo crates and
+  `tools/sand-iroh/target` are cached, keyed on `Cargo.lock`. `bun test` then has `SAND_RELAY_TESTS=required`: the
+  tests with a local relay in `test/docker-relay.test.ts` run, and a missing binary fails them. With `relay=false`
+  those steps are skipped and the tests with a local relay skip with a warning (as they do locally with no binaries).
+  The check is `test` in both cases.

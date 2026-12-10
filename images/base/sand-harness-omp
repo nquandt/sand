@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Start OMP in the workspace. Continue the last session if one exists.
+set -euo pipefail
+. /usr/local/bin/sand-workdir
+# Recipe 9 and older installed the Orchestra intent skill and a note in AGENTS.md. The tool is gone;
+# remove both from a home folder that a sandbox keeps from an older recipe.
+rm -rf "$HOME/.omp/agent/skills/orchestra-agent-channel"
+notes="$HOME/.omp/agent/AGENTS.md"
+if [[ -f "$notes" ]]; then
+  sed -i '/<!-- orchestra-agent-channel:begin -->/,/<!-- orchestra-agent-channel:end -->/d' "$notes"
+fi
+# The OMP of the release of the control plane, which sand-bridge-start downloads (the chat uses the same). Else the
+# OMP of the image.
+args=(omp)
+for link in /state/sand/programs/current-omp "$HOME/.sand/programs/current-omp"; do
+  if [[ -x "$link" ]]; then args=("$link"); break; fi
+done
+if compgen -G "$HOME/.omp/agent/sessions/*" >/dev/null; then
+  args+=(--continue)
+fi
+exec "${args[@]}" "$@"

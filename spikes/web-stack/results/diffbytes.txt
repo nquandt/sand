@@ -1,0 +1,6 @@
+| react | yes | 12 | 882.1 | 207.0 |
+   files: react-CJsJF69Y.js 97K, stream-tokenizer-D3BMMCQV.js 2K, shiki-DKssAnOm.js 4K, core-7SmSn1hx.js 26K, engine-javascript-DKxkqixV.js 20K, themes-BB-qs7cd.js 3K, langs-D-k_7OsN.js 7K, pierre-dark-DMS-zpcK.js 5K, pierre-light-BHq6aQNU.js 5K, css-28T6ABEL.js 12K, html-xg5kwvwR.js 11K, javascript-DF6j-435.js 16K
+| react-lite | yes | 12 | 900.2 | 212.8 |
+   files: react-I8L69P80.js 103K, stream-tokenizer-Rl9CM63n.js 2K, shiki-DdW5i6pn.js 4K, core-BArtIwIQ.js 26K, engine-javascript-DKxkqixV.js 20K, themes-CO1B5EMh.js 3K, langs-CpGZp6DV.js 7K, pierre-dark-DMS-zpcK.js 5K, pierre-light-BHq6aQNU.js 5K, html-xg5kwvwR.js 11K, css-28T6ABEL.js 12K, javascript-DF6j-435.js 16K
+| solid | yes | 17 | 861.7 | 204.0 |
+   files: unwrapDefault-ByDmBtHB.js 0K, rolldown-runtime-DK3Fl9T5.js 0K, constants-CmGPilXJ.js 0K, stream-tokenizer-Dpvc-1YP.js 2K, shiki-2izgNp-j.js 4K, appendItems-DfiB3ADc.js 9K, lib-Dp2a5_sG.js 9K, core-BvDcJP6R.js 26K, dist-fQv_REY7.js 76K, engine-javascript-DKxkqixV.js 20K, themes-DVucPCVr.js 3K, langs-BVoFAxOm.js 7K, pierre-dark-DMS-zpcK.js 5K, pierre-light-BHq6aQNU.js 5K, css-B6l3ejVl.js 12K, html-DrTLqG4V.js 11K, javascript-DhBmaPc1.js 16K

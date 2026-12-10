@@ -1,0 +1,6 @@
+# The tool versions of this repository: the deploy-poc workflow (jdx/mise-action) and a local `mise install` read this file.
+[tools]
+bun = "1.3.14"
+# The Azure Container Apps sandboxes CLI: the deploy reads and makes the disk image of the base image with it
+# (scripts/deploy-control.ts, --base-image and --base-image-if-needed; docs/deploy-new-tenant.md, section 4).
+"github:microsoft/azure-container-apps" = { version = "1.0.0-preview.5", version_prefix = "aca-cli-v" }

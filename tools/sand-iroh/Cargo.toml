@@ -1,0 +1,20 @@
+[package]
+name = "sand-iroh"
+version = "0.1.0"
+edition = "2024"
+description = "Sand's tunnel tool on iroh: TCP over QUIC streams through one private iroh-relay, relay only"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+# The iroh crate of the same release as the pinned relay (iroh-relay 1.6.0, docs/docker-design.md, "The relay program").
+# No default features: no metrics, no port mapping; ring for TLS (the QUIC handshake inside the relay connection).
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "fs"] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"

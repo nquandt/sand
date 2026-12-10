@@ -1,0 +1,55 @@
+# The variables that each shell in the sandbox gets. Source this file; do not run it.
+
+# A sandbox can have an egress proxy that reads HTTPS requests (see docs/agent-identity.md):
+# - a cloud sandbox: the platform adds the certificate of its proxy to the system list.
+# - a Docker sandbox with the credentials outside: sand adds the certificate of its proxy
+#   container to the system list.
+# A Docker sandbox with the Docker commands also has the authority of the names
+# (https://<name>.sand.localhost, docs/docker-design.md): sand adds it to the system list.
+# These variables tell the programs that do not read the system list where it is:
+# Python (the Azure CLI), Node, and Git. Node takes one file: with the names, the system list.
+for sand_ca in /etc/ssl/certs/adc-egress-proxy-ca.crt /usr/local/share/ca-certificates/sand-proxy.crt /usr/local/share/ca-certificates/sand-names.crt; do
+  if [ -r "$sand_ca" ]; then
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    export NODE_EXTRA_CA_CERTS="$sand_ca"
+    export GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+  fi
+done
+if [ -r /usr/local/share/ca-certificates/sand-names.crt ]; then
+  export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+fi
+unset sand_ca
+
+# The file azure.env has the Azure identity of the sandbox, if the sandbox has one
+# (see docs/agent-identity.md). `sand` writes it.
+if [ -r "${HOME:-/state/home}/.sand/azure.env" ]; then
+  . "${HOME:-/state/home}/.sand/azure.env"
+fi
+
+# The Docker tunnel of a cloud sandbox (docs/docker-design.md, section 4): the control plane writes docker.env
+# (DOCKER_HOST=tcp://127.0.0.1:2375). A value that is already set stays (the Docker backend sets its own).
+if [ -z "${DOCKER_HOST:-}" ] && [ -r "${HOME:-/state/home}/.sand/docker.env" ]; then
+  . "${HOME:-/state/home}/.sand/docker.env"
+fi
+
+# mise (the image has it, see images/base/Dockerfile): its shims and the programs of the
+# user are on the PATH, once each. mise data goes to /state (MISE_DATA_DIR, else the home folder).
+sand_mise_data="${MISE_DATA_DIR:-${HOME:-/state/home}/.local/share/mise}"
+for sand_dir in "$sand_mise_data/shims" "${HOME:-/state/home}/.local/bin"; do
+  case ":$PATH:" in
+    *":$sand_dir:"*) ;;
+    *) PATH="$sand_dir:$PATH" ;;
+  esac
+done
+export PATH
+unset sand_dir sand_mise_data
+
+# mise trusts the config files of the repositories in /workspace (the agent cloned them).
+# The image sets these too; a value that is already set stays.
+if [ -z "${MISE_TRUSTED_CONFIG_PATHS:-}" ]; then
+  export MISE_TRUSTED_CONFIG_PATHS=/workspace
+fi
+if [ -z "${MISE_DISABLE_UPDATE_WARNING:-}" ]; then
+  export MISE_DISABLE_UPDATE_WARNING=1
+fi

@@ -1,0 +1,92 @@
+#!/bin/sh
+# The supervisor of the relay (docs/docker-design.md, "The idle stop of the relay"): the entry point of the relay
+# container. It runs iroh-relay and stops the relay itself when no client has been connected for a while, so that the
+# relay does not run (and cost) while the control plane is scaled to zero and cannot run its sweep.
+#
+# - Each RELAY_CHECK_SECONDS (default 15) it counts the established TCP connections on the relay port 80
+#   (/proc/net/tcp and /proc/net/tcp6). Each live grant holds one: the listener of the Docker host keeps its relay
+#   connection open while it runs. The relay cannot see the grants of the control plane; a connection is the sign of one.
+# - When no connection was seen for RELAY_IDLE_SECONDS (default 600; the time counts from the start), it stops
+#   iroh-relay and exits 0. The container group has the restart policy OnFailure: an exit 0 ends the group
+#   (instance state Stopped or Succeeded, no billing), and the control plane starts it again (the ARM action start)
+#   at the next Docker connection.
+# - iroh-relay that ends by itself is an error: the supervisor exits with its code (1 for 0), and Azure restarts it.
+# - SIGTERM or SIGINT (a stop of the group) goes to iroh-relay; the supervisor then exits 0.
+#
+# The tests (test/relay-supervise.test.ts) replace the clock, the sleep, the connection tables and the relay command:
+#   RELAY_CLOCK   a command that prints the time in seconds   (default: date +%s)
+#   RELAY_SLEEP   a command that waits the given seconds      (default: sleep)
+#   RELAY_TCP     the connection tables, separated by spaces  (default: /proc/net/tcp /proc/net/tcp6)
+#   RELAY_PORT    the port in hexadecimal                     (default: 0050, port 80)
+#   RELAY_CMD     the relay command                           (default: iroh-relay with /etc/iroh-relay.toml)
+set -u
+
+idle="${RELAY_IDLE_SECONDS:-600}"
+check="${RELAY_CHECK_SECONDS:-15}"
+clock="${RELAY_CLOCK:-date +%s}"
+pause="${RELAY_SLEEP:-sleep}"
+tables="${RELAY_TCP:-/proc/net/tcp /proc/net/tcp6}"
+port="${RELAY_PORT:-0050}"
+cmd="${RELAY_CMD:-/usr/local/bin/iroh-relay --config-path /etc/iroh-relay.toml}"
+
+case "$idle$check" in
+  *[!0-9]*) echo "relay-supervise: RELAY_IDLE_SECONDS and RELAY_CHECK_SECONDS must be whole numbers" >&2; exit 2 ;;
+esac
+
+# The established connections (state 01) whose local port is the relay port.
+connections() {
+  # shellcheck disable=SC2086
+  cat $tables 2>/dev/null | awk -v port=":$port" '
+    { split($2, a, ":"); if (":" a[2] == port && $4 == "01") n++ }
+    END { print n + 0 }'
+}
+
+# shellcheck disable=SC2086
+$cmd &
+relay=$!
+stopping=0
+sleeper=""
+on_signal() {
+  stopping=1
+  kill -TERM "$relay" 2>/dev/null
+  # End the wait of the loop at once (also a wait that starts after this trap: it then finds the sleep gone).
+  # KILL, not TERM: a sleep that was just forked runs as a copy of this shell, with its signal handler, until it
+  # execs; a TERM in that time is caught there and lost, and the sleep then runs its whole period.
+  [ -n "$sleeper" ] && kill -KILL "$sleeper" 2>/dev/null
+}
+trap on_signal TERM INT
+
+last=$($clock)
+echo "relay-supervise: the relay runs (pid $relay); it stops after ${idle} s with no connection"
+while :; do
+  # In the background: a signal ends the wait at once (a trap runs only after a foreground command). A signal that
+  # comes before the sleep has its process ID is seen by the check of "stopping" before the wait; one that comes
+  # later kills the sleep. Thus a signal never waits for a whole check period.
+  # shellcheck disable=SC2086
+  $pause "$check" &
+  sleeper=$!
+  [ "$stopping" = 1 ] || wait "$sleeper"
+  if [ "$stopping" = 1 ]; then
+    kill -KILL "$sleeper" 2>/dev/null
+    wait "$relay" 2>/dev/null
+    echo "relay-supervise: stopped by a signal"
+    exit 0
+  fi
+  if ! kill -0 "$relay" 2>/dev/null; then
+    wait "$relay"
+    code=$?
+    [ "$code" = 0 ] && code=1
+    echo "relay-supervise: iroh-relay ended by itself (exit $code); the container exits for a restart" >&2
+    exit "$code"
+  fi
+  now=$($clock)
+  count=$(connections)
+  if [ "$count" -gt 0 ]; then
+    last=$now
+  elif [ $((now - last)) -ge "$idle" ]; then
+    echo "relay-supervise: no connection for $((now - last)) s: the relay stops (the control plane starts it again on use)"
+    kill -TERM "$relay" 2>/dev/null
+    wait "$relay" 2>/dev/null
+    exit 0
+  fi
+done

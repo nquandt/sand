@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Start the chat bridge (sand-bridge) of one session if it does not run.
+#   sand-bridge-start <session id> [<harness> [<folder> [<harness arguments>...]]]
+# <folder>: "-" or no value: the work folder of sand-workdir.
+# The spool and the log are in /state/sand/bridge/<session id>, thus they stay after a stop or a move.
+# The token file (/state/home/.sand/token) must exist: "sand" writes it.
+set -euo pipefail
+session="${1:?usage: sand-bridge-start <session id> [<harness> [<folder> [<harness arguments>...]]]}"
+harness="${2:-omp}"
+folder="${3:--}"
+shift $(( $# < 3 ? $# : 3 ))
+if [[ ! "$session" =~ ^[A-Za-z0-9_-]{1,100}$ ]]; then
+  echo "sand-bridge-start: the session ID has characters that are not permitted" >&2
+  exit 1
+fi
+state="/state/sand/bridge/$session"
+mkdir -p "$state"
+if pgrep -u "$(id -u)" -f -- "sand-bridge --session $session( |\$)" >/dev/null; then
+  echo "running"
+  exit 0
+fi
+# The variables of the sandbox and the work folder of the agent.
+. /usr/local/bin/sand-workdir
+
+# The programs of the release of the control plane (docs/sandbox-updates-and-names.md, part 1): the bridge and OMP.
+# Download each one, check its SHA-256, and keep it in a cache. Each failure uses the program of the image: a sandbox
+# always starts. SAND_BRIDGE_FROM_IMAGE=1: always the programs of the image.
+release_info=""
+release_auth=()
+release_base=""
+release_cache=""
+read_release() {
+  [ "${SAND_BRIDGE_FROM_IMAGE:-}" = "1" ] && return 1
+  local token_file=/state/home/.sand/token token
+  [ -r "$token_file" ] || return 1
+  release_base="$(sed -n 1p "$token_file" | tr -d '[:space:]')"
+  token="$(sed -n 2p "$token_file" | tr -d '[:space:]')"
+  [ -n "$release_base" ] && [ -n "$token" ] || return 1
+  # "outside": the egress proxy adds the token.
+  [ "$token" != "outside" ] && release_auth=(--header "authorization: Bearer $token")
+  release_info="$(curl --fail --silent --show-error --max-time 15 "${release_auth[@]}" "$release_base/bridge/v1/program")" || return 1
+  release_cache=/state/sand/programs
+  mkdir -p "$release_cache" 2>/dev/null && [ -w "$release_cache" ] || release_cache="$HOME/.sand/programs"
+}
+# fetch_program <kind> <version> <sha256> <path of the download> <file name>: print the path of the checked program.
+fetch_program() {
+  local kind="$1" version="$2" sha="$3" path="$4" name="$5" folder file tmp
+  [[ "$version" =~ ^[0-9A-Za-z.+-]{1,40}$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+  folder="$release_cache/$kind-$version"
+  mkdir -p "$folder" || return 1
+  file="$folder/$name"
+  if [ -x "$file" ] && echo "$sha  $file" | sha256sum --check --status; then
+    echo "$file"
+    return 0
+  fi
+  tmp="$(mktemp "$folder/.download.XXXXXX")" || return 1
+  if curl --fail --silent --show-error --max-time 300 "${release_auth[@]}" --output "$tmp" "$release_base$path"     && echo "$sha  $tmp" | sha256sum --check --status; then
+    chmod 0755 "$tmp" && mv -f "$tmp" "$file"
+    # Keep the three newest versions of each kind.
+    ls -1dt "$release_cache/$kind-"*/ 2>/dev/null | tail -n +4 | xargs -r rm -rf
+    echo "$file"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+release_bridge() {
+  local min image
+  min="$(jq -r '.minImage // empty' <<<"$release_info")"
+  [[ "$min" =~ ^[0-9]{1,6}$ ]] || return 1
+  image="$(cat /etc/sand-image 2>/dev/null || echo 0)"
+  [[ "$image" =~ ^[0-9]+$ ]] && [ "$image" -ge "$min" ] || return 1
+  fetch_program bridge "$(jq -r '.version // empty' <<<"$release_info")" "$(jq -r '.sha256 // empty' <<<"$release_info")"     /bridge/v1/program/file sand-bridge
+}
+release_omp() {
+  local file
+  file="$(fetch_program omp "$(jq -r '.omp.version // empty' <<<"$release_info")" "$(jq -r '.omp.sha256 // empty' <<<"$release_info")"     /bridge/v1/omp/file omp)" || return 1
+  # The terminal of the agent (sand-harness-omp) uses the same OMP as the chat.
+  ln -sfn "$file" "$release_cache/current-omp" 2>/dev/null || true
+  echo "$file"
+}
+bridge_program=sand-bridge
+omp_program=""
+if read_release 2>>"$state/bridge.log"; then
+  bridge_program="$(release_bridge 2>>"$state/bridge.log")" || bridge_program=sand-bridge
+  omp_program="$(release_omp 2>>"$state/bridge.log")" || omp_program=""
+fi
+if [ -n "$omp_program" ]; then
+  export SAND_BRIDGE_OMP="[\"$omp_program\"]"
+else
+  # The OMP of the image. A link of an earlier start must not win over it in the terminal.
+  rm -f /state/sand/programs/current-omp "$HOME/.sand/programs/current-omp" 2>/dev/null || true
+fi
+echo "sand-bridge-start: $(date -u +%FT%TZ) $bridge_program ${omp_program:-omp of the image}" >>"$state/bridge.log"
+if [ "$folder" != "-" ]; then cd "$folder"; fi
+# sand-link runs this script in a pseudo terminal. When the script stops, the kernel sends SIGHUP to its
+# process group, and the bridge can get it before setsid and nohup take effect. Thus ignore SIGHUP first.
+trap '' HUP
+setsid nohup "$bridge_program" --session "$session" --harness "$harness" --cwd "$PWD" -- "$@" >>"$state/bridge.log" 2>&1 </dev/null &
+bridge=$!
+# A bridge that stops at once (for example no token) must not give "started".
+sleep 1
+if ! kill -0 "$bridge" 2>/dev/null; then
+  echo "sand-bridge-start: the bridge stopped at once: $(tail -n 1 "$state/bridge.log" 2>/dev/null)" >&2
+  exit 1
+fi
+echo "started"

@@ -1,0 +1,1533 @@
+/**
+ * sand-docker-broker: the Docker Engine API of one sandbox (docs/docker-design.md). The agent in the sandbox runs the
+ * normal `docker` and `docker compose` commands with DOCKER_HOST at this broker. The broker holds the engine socket;
+ * the sandbox does not. It forwards each request to the engine with a policy:
+ *
+ * - The names of the containers, volumes and networks of the sandbox get the prefix `sand-<sandbox>-` in the engine.
+ *   The broker adds it to the requests and removes it from the answers, so two sandboxes can both have a Compose
+ *   project "workspace" on one engine.
+ * - Each container, volume and network of the sandbox gets the label `sand.sandbox=<sandbox>`. A list shows only
+ *   them. A request for another object gets 404, as for an object that does not exist.
+ * - A new container: no privileged mode, no host namespaces, no host paths, no devices, no added capabilities, no
+ *   unconfined security options. CPU, memory and process limits. It joins the sandbox network, which gives it the
+ *   egress of the sandbox, and gets the proxy variables. Host port bindings are removed and kept in the label
+ *   `sand.publish`. A port with no host port (or 0) gets a free port of the port range of the sandbox. The port
+ *   forwarder in the sandbox (forwarder.ts) reads them at `GET /sand/ports`, so `localhost:<port>` works there. The
+ *   answers of inspect and list show these bindings, as a normal engine does (Testcontainers reads them).
+ * - `GET /sand/ports` also gives the names of the running containers (names.ts): the router of the forwarder serves
+ *   them at http(s)://<name>.sand.localhost. Of the labels that start with `sand.`, the agent may set only
+ *   `sand.domain` and `sand.http.port`.
+ * - A network of the agent is internal: the only way out for a container is the sandbox network.
+ * - A bind of the engine socket (for example `-v /var/run/docker.sock:/var/run/docker.sock`, as Ryuk of
+ *   Testcontainers asks) becomes a read-only mount of the scoped socket: a Unix socket that this broker serves, with
+ *   the same policy and scope. The real engine socket never goes into a container.
+ * - Swarm, services, nodes, secrets, configs, plugins and `system df` are refused.
+ *
+ * The file uses only Bun, the built-in modules and names.ts, thus it compiles with no other file of sand.
+ *
+ * Settings (environment):
+ * - SAND_BROKER_SANDBOX: the sandbox ID (required).
+ * - SAND_BROKER_NETWORK: the sandbox network (required). SAND_BROKER_CREATE_NETWORK=1 makes it if it is missing.
+ * - SAND_BROKER_LISTEN: "<port>" or "<host>:<port>" (default 2375), or a Unix socket path.
+ * - SAND_BROKER_ENGINE: the engine socket (default /var/run/docker.sock), or "tcp://<host>:<port>".
+ * - SAND_BROKER_ALLOW_FROM: optional, the addresses that may connect (commas). Other addresses get 403.
+ * - SAND_BROKER_CPUS (default 2), SAND_BROKER_MEMORY_MB (default 2048), SAND_BROKER_PIDS (default 2048): the limits
+ *   of one container.
+ * - SAND_BROKER_ENV: optional, a JSON object of variables for each container (the proxy variables).
+ * - SAND_BROKER_WORKSPACE_VOLUME: optional, the workspace volume of the sandbox. A bind of a path in
+ *   SAND_BROKER_WORKSPACE_DIR (default /workspace) becomes a mount of this volume, with the same subpath. Without it,
+ *   each bind of a path is refused.
+ * - SAND_BROKER_EGRESS: "open" (default) or "closed" (the egress of the sandbox is not open). A closed sandbox cannot
+ *   use a BuildKit build: its steps run on the network of the engine, not on the sandbox network.
+ * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
+ *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
+ * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
+ * - SAND_BROKER_SOCKET_LISTEN: optional, the path of the scoped socket in the broker container. Any process that can
+ *   open this file uses the broker as the sandbox (no SAND_BROKER_ALLOW_FROM), but not `GET /sand/ports`.
+ * - SAND_BROKER_SOCKET_VOLUME and SAND_BROKER_SOCKET_FILE (default docker.sock): the engine volume that holds the
+ *   scoped socket, and the name of the socket in it. Without the volume, a bind of the engine socket is refused.
+ * - SAND_BROKER_SOCKET_PATHS: optional, more paths of the engine socket (commas), next to /var/run/docker.sock and
+ *   /run/docker.sock: for example the socket path of the engine host.
+ *
+ * The objects that the broker makes have two labels: `sand.sandbox=<sandbox>` and `sand.broker=<sandbox>`. Only the
+ * second one makes an object of the sandbox for the broker: the sandbox container and its volumes also have
+ * `sand.sandbox`, and the agent must not see or change them.
+ */
+import { connect, isIP, type Socket } from "node:net";
+import type { Duplex } from "node:stream";
+import { connectHalfOpen, listenHalfOpen, type HalfOpenSocket } from "./half-open.ts";
+import { lookup } from "node:dns/promises";
+import { chmodSync, rmSync } from "node:fs";
+import { posix } from "node:path";
+import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
+
+export const LABEL_SANDBOX = "sand.sandbox";
+/** On each object that the broker makes. The broker sees only the objects with this label. */
+export const LABEL_BROKER = "sand.broker";
+export const LABEL_PORTS = "sand.publish";
+
+export interface BrokerScope {
+  sandbox: string;
+  network: string;
+  nanoCpus: number;
+  memoryBytes: number;
+  pidsLimit: number;
+  env: Record<string, string>;
+  /** The workspace volume of the sandbox, and the path of the workspace in the sandbox. */
+  workspace?: { volume: string; dir: string };
+  /** The egress of the sandbox is not open. */
+  closed?: boolean;
+  /** The host ports for a published port with no host port (first and last). Default DEFAULT_PORT_RANGE. */
+  portRange?: [number, number];
+  /** Optional: the message for a bind of a path (a Docker host with no copy of the workspace). */
+  bindRefusal?: string;
+  /**
+   * The scoped socket: the engine volume with the socket that the broker serves, and the name of the socket in it.
+   * `paths`: the paths of the engine socket that a bind can name (ENGINE_SOCKET_PATHS and more).
+   */
+  socket?: { volume: string; file: string; paths: string[] };
+}
+
+/** The usual paths of the engine socket. A bind of one of them gets the scoped socket. */
+export const ENGINE_SOCKET_PATHS = ["/var/run/docker.sock", "/run/docker.sock"];
+
+/** The host ports for a published port with no host port. Below the Linux ephemeral range (32768 to 60999). */
+export const DEFAULT_PORT_RANGE: [number, number] = [30000, 32767];
+
+/** A published port of a container (the label `sand.publish`). `host` "" or "<a>-<b>": the broker picks the port. */
+export interface PublishedPort {
+  /** "<port>/<protocol>", for example "5432/tcp". */
+  container: string;
+  host: string;
+}
+
+/** The published ports in the label of a container (an empty list for a bad value). */
+export function publishedPorts(labels: Record<string, string> | null | undefined): PublishedPort[] {
+  try {
+    const value = JSON.parse(labels?.[LABEL_PORTS] ?? "[]") as unknown;
+    if (!Array.isArray(value)) return [];
+    return value.filter((port): port is PublishedPort => typeof port?.container === "string" && typeof port?.host === "string");
+  } catch {
+    return [];
+  }
+}
+
+/** "5432" is "5432/tcp". */
+function portKey(port: string): string {
+  return port.includes("/") ? port.toLowerCase() : `${port}/tcp`;
+}
+
+/** The refusal of a bind of a path. */
+function pathRefusal(scope: BrokerScope, source: string, hint = ""): Refusal {
+  if (scope.bindRefusal) return new Refusal(403, `${scope.bindRefusal} ("${source}")`);
+  return new Refusal(403, `bind mounts of paths are not allowed in a sandbox ("${source}"); use a named volume${hint}`);
+}
+
+/** The labels that start with `sand.` that the agent may set: the names of a container and its port for them. */
+const AGENT_LABELS = new Set([LABEL_DOMAIN, LABEL_HTTP_PORT]);
+
+/** The labels of a new object: the labels of the agent with no other `sand.` label, and the labels of the sandbox. */
+function ownLabels(scope: BrokerScope, labels: unknown, extra: Record<string, string> = {}): Record<string, string> {
+  return { ...agentLabels(labels), ...extra, [LABEL_SANDBOX]: scope.sandbox, [LABEL_BROKER]: scope.sandbox };
+}
+
+export class Refusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+// == Names
+
+export function prefixOf(scope: BrokerScope): string {
+  return `sand-${scope.sandbox}-`;
+}
+
+/** The engine name of an object of the sandbox. */
+export function engineName(scope: BrokerScope, name: string): string {
+  const clean = name.replace(/^\//, "");
+  return clean.startsWith(prefixOf(scope)) ? clean : `${prefixOf(scope)}${clean}`;
+}
+
+/** The name that the sandbox sees. Names of other objects stay as they are. */
+export function sandboxName(scope: BrokerScope, name: string): string {
+  const slash = name.startsWith("/") ? "/" : "";
+  const clean = name.replace(/^\//, "");
+  if (clean === scope.network) return `${slash}bridge`;
+  return clean.startsWith(prefixOf(scope)) ? `${slash}${clean.slice(prefixOf(scope).length)}` : name;
+}
+
+/** An engine ID (or a short one), not a name. */
+export function looksLikeId(ref: string): boolean {
+  return /^[0-9a-f]{12,64}$/.test(ref);
+}
+
+/** The engine reference of a container, volume or network that the sandbox names. */
+export function engineRef(scope: BrokerScope, ref: string): string {
+  return looksLikeId(ref) ? ref : engineName(scope, ref);
+}
+
+// == The container policy
+
+/** The refusals of a new container. Each refused field and the reason. */
+const REFUSED_HOST_FIELDS: [string, (value: unknown) => boolean, string][] = [
+  ["Privileged", (v) => v === true, "privileged containers are not allowed"],
+  ["PidMode", (v) => v === "host", "the host PID namespace is not allowed"],
+  ["IpcMode", (v) => v === "host", "the host IPC namespace is not allowed"],
+  ["UTSMode", (v) => v === "host", "the host UTS namespace is not allowed"],
+  ["UsernsMode", (v) => v === "host", "the host user namespace is not allowed"],
+  ["CgroupnsMode", (v) => v === "host", "the host cgroup namespace is not allowed"],
+  ["NetworkMode", (v) => v === "host", "the host network is not allowed"],
+  ["Devices", (v) => Array.isArray(v) && v.length > 0, "devices are not allowed"],
+  ["DeviceRequests", (v) => Array.isArray(v) && v.length > 0, "device requests (GPUs) are not allowed"],
+  ["DeviceCgroupRules", (v) => Array.isArray(v) && v.length > 0, "device cgroup rules are not allowed"],
+  ["CapAdd", (v) => Array.isArray(v) && v.length > 0, "added capabilities are not allowed"],
+  ["CgroupParent", (v) => typeof v === "string" && v !== "", "a cgroup parent is not allowed"],
+  ["MaskedPaths", (v) => v !== undefined && v !== null, "a change of the masked paths is not allowed"],
+  ["ReadonlyPaths", (v) => v !== undefined && v !== null, "a change of the read-only paths is not allowed"],
+  ["OomKillDisable", (v) => v === true, "OomKillDisable is not allowed"],
+  ["Runtime", (v) => typeof v === "string" && v !== "" && v !== "runc", "a runtime other than runc is not allowed"],
+];
+
+/** The volume drivers that a sandbox may use: the local driver with no options (a plain named volume). */
+function isLocalDriver(driver: unknown): boolean {
+  return driver === undefined || driver === null || driver === "" || driver === "local";
+}
+
+function hasEntries(value: unknown): boolean {
+  return value !== undefined && value !== null && (typeof value !== "object" || Object.keys(value).length > 0);
+}
+
+/**
+ * The driver and its options of a new volume (`POST /volumes/create`, a volume mount, `--volume-driver`). Only the
+ * local driver with no options: options of the local driver mount a path of the engine host or a network share, and
+ * another driver is a plugin of the engine.
+ */
+export function checkVolumeDriver(driver: unknown, options: unknown): void {
+  if (!isLocalDriver(driver)) throw new Refusal(403, `the volume driver "${String(driver)}" is not allowed in a sandbox; use the local driver`);
+  if (hasEntries(options)) throw new Refusal(403, "volume driver options are not allowed in a sandbox; use a plain named volume");
+}
+
+/** The labels of the agent with no label that starts with `sand.` other than AGENT_LABELS. */
+function agentLabels(labels: unknown): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries((labels as Record<string, string> | null | undefined) ?? {}).filter(([key]) => !key.startsWith("sand.") || AGENT_LABELS.has(key)),
+  );
+}
+
+/** A volume mount of the agent: no driver and no driver options (an anonymous volume too), no `sand.` labels. */
+function volumeMount(mount: Record<string, unknown>): Record<string, unknown> {
+  const options = mount.VolumeOptions as Record<string, unknown> | null | undefined;
+  if (!options) return mount;
+  const driver = options.DriverConfig as Record<string, unknown> | null | undefined;
+  if (driver) checkVolumeDriver(driver.Name, driver.Options);
+  return { ...mount, VolumeOptions: { ...options, ...(options.Labels ? { Labels: agentLabels(options.Labels) } : {}) } };
+}
+
+/**
+ * The policy of `POST /containers/<id>/exec`: no privileged exec (it gives the process all capabilities and the
+ * devices, as a privileged container). The user is not checked: a new container can run as any user (root too), with
+ * the capabilities of the container. The exec API has no capability fields.
+ */
+export function planExec(spec: Record<string, unknown>): Record<string, unknown> {
+  if (spec.Privileged === true) throw new Refusal(403, "a privileged exec is not allowed");
+  return spec;
+}
+
+/**
+ * The policy of `POST /containers/<id>/update`: the limits of the sandbox, as at the create (NanoCpus, Memory,
+ * PidsLimit and MemorySwap at most the limit; "unlimited" is the limit), and the refused fields of a new container.
+ * A value of 0 for NanoCpus or Memory is "no change". The CPU quota and period, and the real-time CPU fields, go (the
+ * container has NanoCpus).
+ */
+export function planUpdate(scope: BrokerScope, spec: Record<string, unknown>): Record<string, unknown> {
+  for (const [field, refused, reason] of REFUSED_HOST_FIELDS) {
+    if (refused(spec[field])) throw new Refusal(403, reason);
+  }
+  const { CpuQuota: _quota, CpuPeriod: _period, CpuRealtimePeriod: _rtPeriod, CpuRealtimeRuntime: _rtRuntime, ...rest } = spec;
+  const capped = (value: unknown, limit: number, zeroIsNoChange: boolean): number => {
+    const number = Number(value);
+    if (zeroIsNoChange && number === 0) return 0;
+    return number > 0 ? Math.min(number, limit) : limit;
+  };
+  const body: Record<string, unknown> = { ...rest };
+  const present = (field: string) => spec[field] !== undefined && spec[field] !== null;
+  if (present("NanoCpus")) body.NanoCpus = capped(spec.NanoCpus, scope.nanoCpus, true);
+  if (present("Memory")) body.Memory = capped(spec.Memory, scope.memoryBytes, true);
+  // At the create MemorySwap is not set: the engine gives a swap of the memory, a total of twice the memory.
+  if (present("MemorySwap")) body.MemorySwap = capped(spec.MemorySwap, 2 * scope.memoryBytes, true);
+  if (present("PidsLimit")) body.PidsLimit = capped(spec.PidsLimit, scope.pidsLimit, false);
+  return body;
+}
+
+export interface ContainerPlan {
+  body: Record<string, unknown>;
+  /** The engine names of the named volumes that the container uses: each must be of the sandbox or new. */
+  volumes: string[];
+  /** The engine names of the networks other than the sandbox network: each must be of the sandbox. */
+  networks: string[];
+  /** The containers that the new container refers to (network or volumes of another container). */
+  containers: string[];
+  /** The published ports. A port with host "" (or a range) gets its host port in assignPorts. */
+  ports: PublishedPort[];
+  /** `-P`: each exposed port (of the container and of its image) gets a host port. */
+  publishAll: boolean;
+}
+
+/**
+ * A bind of a path in the workspace of the sandbox: a mount of the workspace volume with the same subpath (Docker
+ * Engine 26 or later). Each other path is refused: it is a path of the engine host.
+ */
+export function workspaceMount(scope: BrokerScope, source: string, target: string, readOnly: boolean): Record<string, unknown> {
+  const refused = pathRefusal(scope, source, scope.workspace ? `, or a path in ${scope.workspace.dir}` : "");
+  if (!scope.workspace || source.includes("\\") || source.includes("\0")) throw refused;
+  const dir = posix.normalize(scope.workspace.dir).replace(/\/$/, "");
+  const path = posix.normalize(source).replace(/\/$/, "");
+  if (path !== dir && !path.startsWith(`${dir}/`)) throw refused;
+  const subpath = path.slice(dir.length + 1);
+  return {
+    Type: "volume",
+    Source: scope.workspace.volume,
+    Target: target,
+    ReadOnly: readOnly,
+    ...(subpath ? { VolumeOptions: { Subpath: subpath } } : {}),
+  };
+}
+
+/**
+ * A bind of the engine socket: a read-only mount of the scoped socket (a file in the socket volume, Docker Engine 26
+ * or later), at the same target. Null: the source is not a path of the engine socket. With no socket volume, a bind
+ * of the engine socket is refused.
+ */
+export function socketMount(scope: BrokerScope, source: string, target: string): Record<string, unknown> | null {
+  if (source.includes("\\") || source.includes("\0")) return null;
+  const path = posix.normalize(source).replace(/\/$/, "");
+  const paths = new Set([...ENGINE_SOCKET_PATHS, ...(scope.socket?.paths ?? [])].map((item) => posix.normalize(item)));
+  if (!paths.has(path)) return null;
+  if (!scope.socket) throw new Refusal(403, `the engine socket ("${source}") is not available in this sandbox`);
+  return { Type: "volume", Source: scope.socket.volume, Target: target, ReadOnly: true, VolumeOptions: { Subpath: scope.socket.file } };
+}
+
+/**
+ * The endpoint of a container on the sandbox network: no fixed address and no alias that starts with "sand-". An
+ * alias such as "sand-proxy" or "sand-sandbox" would take the requests of the sandbox, or the access to the broker.
+ */
+function sandboxEndpoint(endpoint: unknown): Record<string, unknown> {
+  const { IPAMConfig: _ipam, IPAddress: _ip, GlobalIPv6Address: _ip6, ...rest } = (endpoint ?? {}) as Record<string, unknown>;
+  const aliases = ((rest.Aliases as string[] | null | undefined) ?? []).filter((alias) => !/^sand-/i.test(alias));
+  const { Aliases: _aliases, ...others } = rest;
+  return { ...others, ...(aliases.length > 0 ? { Aliases: aliases } : {}) };
+}
+
+/** The policy of `POST /containers/create`. Throws a Refusal; else the changed body and the objects to check. */
+export function planContainer(scope: BrokerScope, spec: Record<string, unknown>): ContainerPlan {
+  const host = ((spec.HostConfig as Record<string, unknown> | undefined) ?? {}) as Record<string, unknown>;
+  for (const [field, refused, reason] of REFUSED_HOST_FIELDS) {
+    if (refused(host[field])) throw new Refusal(403, reason);
+  }
+  const securityOpt = (host.SecurityOpt as string[] | undefined) ?? [];
+  if (securityOpt.some((option) => /unconfined|label[:=]disable/i.test(option))) {
+    throw new Refusal(403, "unconfined security options are not allowed");
+  }
+  const sysctls = Object.keys((host.Sysctls as Record<string, string> | undefined) ?? {});
+  if (sysctls.some((name) => !name.startsWith("net."))) throw new Refusal(403, "only net.* sysctls are allowed");
+  // `--volume-driver`: the driver of each volume that the engine makes for the container.
+  checkVolumeDriver(host.VolumeDriver, undefined);
+
+  const volumes: string[] = [];
+  const containers: string[] = [];
+  /** The binds of the workspace, as mounts of the workspace volume. */
+  const workspaceMounts: Record<string, unknown>[] = [];
+  const binds: string[] = [];
+  for (const bind of (host.Binds as string[] | undefined) ?? []) {
+    const [source, ...rest] = bind.split(":");
+    if (source?.startsWith("/") && rest[0]) {
+      const options = (rest[1] ?? "").split(",");
+      workspaceMounts.push(socketMount(scope, source, rest[0]) ?? workspaceMount(scope, source, rest[0], options.includes("ro")));
+      continue;
+    }
+    if (!source || source.startsWith("/") || source.startsWith(".") || source.includes("\\") || /^[A-Za-z]$/.test(source)) {
+      throw pathRefusal(scope, String(source));
+    }
+    const name = engineName(scope, source);
+    volumes.push(name);
+    binds.push([name, ...rest].join(":"));
+  }
+  const mounts = ((host.Mounts as Record<string, unknown>[] | undefined) ?? []).map((mount) => {
+    if (mount.Type === "bind" && typeof mount.Source === "string" && typeof mount.Target === "string") {
+      return socketMount(scope, mount.Source, mount.Target) ?? workspaceMount(scope, mount.Source, mount.Target, mount.ReadOnly === true);
+    }
+    if (mount.Type === "bind" || mount.Type === "npipe" || mount.Type === "cluster") {
+      throw pathRefusal(scope, String(mount.Source));
+    }
+    if (mount.Type === "volume") {
+      const checked = volumeMount(mount);
+      if (typeof mount.Source !== "string" || mount.Source === "") return checked;
+      const name = engineName(scope, mount.Source);
+      volumes.push(name);
+      return { ...checked, Source: name };
+    }
+    return mount;
+  });
+  const volumesFrom = ((host.VolumesFrom as string[] | undefined) ?? []).map((entry) => {
+    const [ref, mode] = entry.split(":");
+    const name = engineRef(scope, ref!);
+    containers.push(name);
+    return mode ? `${name}:${mode}` : name;
+  });
+  const links = ((host.Links as string[] | undefined) ?? []).map((entry) => {
+    const [ref, alias] = entry.split(":");
+    const name = engineRef(scope, ref!);
+    containers.push(name);
+    return alias ? `${name}:${alias}` : name;
+  });
+
+  // Networks: the default network is the sandbox network; a named network is one of the sandbox.
+  const networks: string[] = [];
+  let networkMode = (host.NetworkMode as string | undefined) ?? "";
+  const toEngineNetwork = (name: string) => {
+    if (name === "" || name === "default" || name === "bridge" || name === scope.network) return scope.network;
+    const engine = engineRef(scope, name);
+    networks.push(engine);
+    return engine;
+  };
+  const shared = networkMode.startsWith("container:");
+  if (shared) {
+    const name = engineRef(scope, networkMode.slice("container:".length));
+    containers.push(name);
+    networkMode = `container:${name}`;
+  } else if (networkMode !== "none") {
+    networkMode = toEngineNetwork(networkMode);
+  }
+  const networking = (spec.NetworkingConfig as { EndpointsConfig?: Record<string, unknown> } | undefined)?.EndpointsConfig ?? {};
+  const endpoints: Record<string, unknown> = {};
+  for (const [name, endpoint] of Object.entries(networking)) endpoints[toEngineNetwork(name)] = endpoint;
+  // Each container is on the sandbox network: its way out (the egress of the sandbox), and the way in for the forwarder.
+  if (!shared && networkMode !== "none") endpoints[scope.network] = sandboxEndpoint(endpoints[scope.network]);
+
+  // Published ports: no binding on the engine host. The label keeps them for the forwarder in the sandbox. A port
+  // with no host port (or 0) gets one in assignPorts, as an engine gives a random port.
+  const portBindings = (host.PortBindings as Record<string, { HostIp?: string; HostPort?: string }[] | null> | undefined) ?? {};
+  const ports: PublishedPort[] = [];
+  for (const [containerPort, bindings] of Object.entries(portBindings)) {
+    for (const binding of bindings ?? []) {
+      const hostPort = (binding.HostPort ?? "").trim();
+      ports.push({ container: portKey(containerPort), host: hostPort === "0" ? "" : hostPort });
+    }
+  }
+
+  const env = [...((spec.Env as string[] | undefined) ?? [])];
+  for (const [name, value] of Object.entries(scope.env)) {
+    if (!env.some((entry) => entry.startsWith(`${name}=`))) env.push(`${name}=${value}`);
+  }
+
+  const nanoCpus = Math.min(Number(host.NanoCpus) || scope.nanoCpus, scope.nanoCpus);
+  const memory = Math.min(Number(host.Memory) || scope.memoryBytes, scope.memoryBytes);
+  const pids = Math.min(Number(host.PidsLimit) > 0 ? Number(host.PidsLimit) : scope.pidsLimit, scope.pidsLimit);
+  const { CpuQuota: _quota, CpuPeriod: _period, MemorySwap: _swap, ...hostRest } = host;
+  return {
+    body: {
+      ...spec,
+      Env: env,
+      // Always the label: a label of the image must not give ports.
+      Labels: ownLabels(scope, spec.Labels, { [LABEL_PORTS]: JSON.stringify(ports) }),
+      HostConfig: {
+        ...hostRest,
+        Binds: binds,
+        Mounts: [...mounts, ...workspaceMounts],
+        VolumesFrom: volumesFrom,
+        Links: links,
+        NetworkMode: networkMode,
+        PortBindings: {},
+        PublishAllPorts: false,
+        NanoCpus: nanoCpus,
+        Memory: memory,
+        PidsLimit: pids,
+      },
+      ...(shared || networkMode === "none" ? {} : { NetworkingConfig: { EndpointsConfig: endpoints } }),
+    },
+    volumes: [...new Set(volumes)],
+    networks: [...new Set(networks)],
+    containers: [...new Set(containers)],
+    ports,
+    publishAll: host.PublishAllPorts === true,
+  };
+}
+
+/**
+ * Give each published port of a new container its host port, and write the label. `used`: the host ports of the
+ * other containers of the sandbox ("<port>/<protocol>"). `imageExposed`: the exposed ports of the image (for `-P`).
+ * A port with no host port gets the first free port of the port range of the sandbox; "<a>-<b>": of that range.
+ */
+export function assignPorts(scope: BrokerScope, plan: ContainerPlan, used: Iterable<string>, imageExposed: string[] = []): PublishedPort[] {
+  const wanted = [...plan.ports];
+  if (plan.publishAll) {
+    const exposed = Object.keys((plan.body.ExposedPorts as Record<string, unknown> | undefined) ?? {});
+    for (const port of [...exposed, ...imageExposed].map(portKey)) {
+      if (!wanted.some((entry) => entry.container === port)) wanted.push({ container: port, host: "" });
+    }
+  }
+  const taken = new Set(used);
+  for (const entry of wanted) {
+    if (/^\d+$/.test(entry.host)) taken.add(`${entry.host}/${entry.container.split("/")[1]}`);
+  }
+  const [first, last] = scope.portRange ?? DEFAULT_PORT_RANGE;
+  const result = wanted.map((entry) => {
+    if (/^\d+$/.test(entry.host)) return entry;
+    const protocol = entry.container.split("/")[1]!;
+    const range = /^(\d+)-(\d+)$/.exec(entry.host);
+    const [from, to] = range ? [Number(range[1]), Number(range[2])] : [first, last];
+    for (let port = from; port <= to; port++) {
+      if (!taken.has(`${port}/${protocol}`)) {
+        taken.add(`${port}/${protocol}`);
+        return { container: entry.container, host: String(port) };
+      }
+    }
+    throw new Refusal(500, `no free host port for ${entry.container} in ${from}-${to}`);
+  });
+  (plan.body.Labels as Record<string, string>)[LABEL_PORTS] = JSON.stringify(result);
+  return result;
+}
+
+/** The host ports of the published ports ("<port>/<protocol>"). */
+export function hostPortKeys(ports: PublishedPort[]): string[] {
+  return ports.filter((port) => /^\d+$/.test(port.host)).map((port) => `${port.host}/${port.container.split("/")[1]}`);
+}
+
+// == Requests
+
+/** What the broker does with one request. */
+export interface RequestPlan {
+  method: string;
+  /** The path and the query for the engine. */
+  target: string;
+  /** The new body (JSON), or undefined: the body goes on as it is. */
+  body?: Record<string, unknown>;
+  /** The objects that must be of the sandbox before the request goes on. */
+  owned: { kind: "container" | "exec" | "volume" | "network" | "image"; ref: string }[];
+  /** The policy reads the JSON body: a body that is not JSON is refused (the engine also takes a body with no type). */
+  json?: boolean;
+  /** For a new container: the volumes to make (or check), the networks and containers to check. */
+  container?: ContainerPlan;
+  /** The answer is JSON with names to change back. */
+  answer?: "container" | "containers" | "volume" | "volumes" | "network" | "networks";
+  /**
+   * A change of the running containers (the ports of the forwarder). "start": a start, restart or unpause; the broker
+   * checks the host ports first. "change": a stop, kill, pause or remove.
+   */
+  lifecycle?: "start" | "change";
+}
+
+const START_ACTIONS = new Set(["start", "restart", "unpause"]);
+const STOP_ACTIONS = new Set(["stop", "kill", "pause"]);
+
+function addLabelFilter(scope: BrokerScope, query: URLSearchParams): void {
+  const filters = JSON.parse(query.get("filters") || "{}") as Record<string, string[] | Record<string, boolean>>;
+  const labels = filters.label ?? {};
+  const value = `${LABEL_BROKER}=${scope.sandbox}`;
+  if (Array.isArray(labels)) labels.push(value);
+  else labels[value] = true;
+  filters.label = labels;
+  query.set("filters", JSON.stringify(filters));
+}
+
+/** The first API version of the engine with `VolumeOptions.Subpath` (Docker Engine 26). */
+export const SUBPATH_API = "1.45";
+
+/** True: a version prefix of a path (`/v1.41`) is older than `minimum`. No prefix: the engine uses its own version. */
+export function olderApi(prefix: string, minimum: string): boolean {
+  if (!prefix) return false;
+  const [major = 0, minor = 0] = prefix.slice(2).split(".").map(Number);
+  const [needMajor = 0, needMinor = 0] = minimum.split(".").map(Number);
+  return major < needMajor || (major === needMajor && minor < needMinor);
+}
+
+function hasSubpath(body: Record<string, unknown>): boolean {
+  const host = body.HostConfig as { Mounts?: { VolumeOptions?: { Subpath?: unknown } }[] } | undefined;
+  return (host?.Mounts ?? []).some((mount) => typeof mount?.VolumeOptions?.Subpath === "string" && mount.VolumeOptions.Subpath !== "");
+}
+
+/**
+ * The field names that the policy reads. The engine (Go encoding/json) also takes a field name in another case
+ * ("privileged" for "Privileged"), so the broker gives each of these names its own case before the policy reads it.
+ */
+const POLICY_FIELDS = [
+  "HostConfig", "Privileged", "PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode", "NetworkMode", "Devices",
+  "DeviceRequests", "DeviceCgroupRules", "CapAdd", "CgroupParent", "MaskedPaths", "ReadonlyPaths", "OomKillDisable",
+  "Runtime", "SecurityOpt", "Sysctls", "Binds", "Mounts", "Type", "Source", "Target", "ReadOnly", "VolumeOptions",
+  "DriverConfig", "Subpath", "Name", "Options", "VolumesFrom", "Links", "NetworkingConfig", "EndpointsConfig",
+  "IPAMConfig", "IPAddress", "GlobalIPv6Address", "Aliases", "PortBindings", "HostPort", "HostIp", "PublishAllPorts",
+  "ExposedPorts", "Env", "Image", "Labels", "NanoCpus", "Memory", "MemorySwap", "PidsLimit", "CpuQuota", "CpuPeriod",
+  "CpuRealtimePeriod", "CpuRealtimeRuntime", "Driver", "DriverOpts", "ClusterVolumeSpec", "ConfigFrom", "ConfigOnly",
+  "Ingress", "Attachable", "Internal", "Container", "User", "VolumeDriver", "Volumes", "StorageOpt", "Tmpfs",
+  "Annotations", "Config",
+];
+const POLICY_NAMES = new Map(POLICY_FIELDS.map((field) => [field.toUpperCase(), field]));
+/** The fields whose value is a map: its keys are data (label names, network names, ports), not field names. */
+const MAP_FIELDS = new Set(["Labels", "Sysctls", "ExposedPorts", "Volumes", "PortBindings", "EndpointsConfig", "DriverOpts", "Options", "StorageOpt", "Tmpfs", "Annotations", "Config"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A JSON body with the field names of the policy in their own case. Refused: a field name with a character other than
+ * ASCII (the engine also folds some of them to ASCII letters), and two field names that differ only in case (the
+ * engine takes the last one).
+ */
+export function canonicalBody(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalBody);
+  if (!isPlainObject(value)) return value;
+  // Entries, then fromEntries: a key "__proto__" stays an own field (an assignment would set the prototype).
+  const out: [string, unknown][] = [];
+  const seen = new Set<string>();
+  for (const [key, child] of Object.entries(value)) {
+    if (/[^\x20-\x7e]/.test(key)) throw new Refusal(400, `the field name "${key}" has a character other than ASCII`);
+    const folded = key.toUpperCase();
+    if (seen.has(folded)) throw new Refusal(400, `the field "${key}" is given twice, in different cases`);
+    seen.add(folded);
+    const name = POLICY_NAMES.get(folded) ?? key;
+    out.push([
+      name,
+      MAP_FIELDS.has(name) && isPlainObject(child)
+        ? Object.fromEntries(Object.entries(child).map(([entry, item]) => [entry, canonicalBody(item)]))
+        : canonicalBody(child),
+    ]);
+  }
+  return Object.fromEntries(out);
+}
+
+/** The segments of a path, decoded as the engine decodes them before it routes the request. */
+function decodePath(pathname: string): { raw: string[]; decoded: string[] } {
+  const raw = pathname.split("/").slice(1);
+  try {
+    return { raw, decoded: raw.map(decodeURIComponent) };
+  } catch {
+    throw new Refusal(400, "the path of the request is not valid");
+  }
+}
+
+const BUILDKIT_CLOSED = "a BuildKit build is not available in a sandbox whose egress is not open; use the classic builder (no buildx, or DOCKER_BUILDKIT=0)";
+
+const REFUSED_PREFIXES = ["/swarm", "/services", "/nodes", "/secrets", "/configs", "/plugins", "/tasks", "/system/df"];
+
+/** The plan of one request. `body` is the parsed JSON body when the request has one (else undefined). */
+export function planRequest(scope: BrokerScope, method: string, target: string, rawBody: Record<string, unknown> | undefined): RequestPlan {
+  const body = rawBody === undefined ? undefined : (canonicalBody(rawBody) as Record<string, unknown>);
+  const url = new URL(target, "http://docker");
+  // The policy reads the path as the engine routes it: decoded. A segment with an encoded slash would be two segments
+  // for the engine (only an image name has a slash); a dot segment would be a parent.
+  const segments = decodePath(url.pathname);
+  const versioned = segments.raw.length > 1 && /^v[\d.]+$/.test(segments.decoded[0]!);
+  const version = versioned ? `/${segments.decoded[0]}` : "";
+  const parts = ["", ...segments.decoded.slice(versioned ? 1 : 0)];
+  if (parts[1] !== "images" && parts[1] !== "distribution" && parts.some((part) => part.includes("/"))) {
+    throw new Refusal(400, "an encoded slash in the path is not allowed");
+  }
+  const path = parts.join("/");
+  if (path.split("/").some((part) => part === "." || part === "..")) throw new Refusal(400, "a dot segment in the path is not allowed");
+  /** The path as the client sent it (with no version): the engine decodes it to `path`. */
+  const rawPath = `/${segments.raw.slice(versioned ? 1 : 0).join("/")}`;
+  const query = url.searchParams;
+  const out = (newPath: string, extra: Partial<RequestPlan> = {}): RequestPlan => {
+    const search = query.toString();
+    return { method, target: `${version}${newPath}${search ? `?${search}` : ""}`, owned: [], ...extra };
+  };
+  const segment = (value: string) => encodeURIComponent(value);
+
+  if (REFUSED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) {
+    throw new Refusal(403, `${path} is not available in a sandbox`);
+  }
+
+  // Containers
+  if (path === "/containers/create" && method === "POST") {
+    if (query.get("name")) query.set("name", engineName(scope, query.get("name")!));
+    const container = planContainer(scope, body ?? {});
+    const plan = out(path, { body: container.body, container, json: true });
+    // A mount with a subpath (the workspace or the scoped socket) needs API 1.45: with an older version in the path
+    // (Docker.DotNet of .NET Testcontainers sends 1.41), the engine refuses "VolumeOptions.Subpath".
+    if (hasSubpath(container.body) && olderApi(version, SUBPATH_API)) plan.target = `/v${SUBPATH_API}${plan.target.slice(version.length)}`;
+    return plan;
+  }
+  if (path === "/containers/json") {
+    addLabelFilter(scope, query);
+    return out(path, { answer: "containers" });
+  }
+  if (path === "/containers/prune") {
+    addLabelFilter(scope, query);
+    return out(path);
+  }
+  if (parts[1] === "containers" && parts[2]) {
+    const ref = engineRef(scope, parts[2]);
+    const rest = parts.slice(3).map(segment).join("/");
+    if (parts[3] === "rename" && query.get("name")) query.set("name", engineName(scope, query.get("name")!));
+    const action = parts.length === 4 && method === "POST" ? parts[3]! : parts.length === 3 && method === "DELETE" ? "remove" : "";
+    // An exec and an update: the policy reads the JSON body, and the engine gets the checked body (not the bytes).
+    const checked = action === "exec" ? planExec(body ?? {}) : action === "update" ? planUpdate(scope, body ?? {}) : undefined;
+    return out(`/containers/${segment(ref)}${rest ? `/${rest}` : ""}`, {
+      owned: [{ kind: "container", ref }],
+      ...(checked ? { body: checked, json: true } : {}),
+      answer: parts.length === 4 && parts[3] === "json" ? "container" : undefined,
+      lifecycle: START_ACTIONS.has(action) ? "start" : STOP_ACTIONS.has(action) || action === "remove" ? "change" : undefined,
+    });
+  }
+  if (parts[1] === "exec" && parts[2]) {
+    const rest = parts.slice(3).map(segment).join("/");
+    return out(`/exec/${segment(parts[2])}${rest ? `/${rest}` : ""}`, { owned: [{ kind: "exec", ref: parts[2] }] });
+  }
+  if (path === "/commit" && query.get("container")) {
+    const ref = engineRef(scope, query.get("container")!);
+    query.set("container", ref);
+    return out(path, { owned: [{ kind: "container", ref }] });
+  }
+
+  // Volumes
+  if (path === "/volumes" || path === "/volumes/prune") {
+    addLabelFilter(scope, query);
+    return out(path, { answer: path === "/volumes" ? "volumes" : undefined });
+  }
+  if (path === "/volumes/create" && method === "POST") {
+    const spec = body ?? {};
+    checkVolumeDriver(spec.Driver, spec.DriverOpts);
+    if (spec.ClusterVolumeSpec) throw new Refusal(403, "cluster volumes are not allowed in a sandbox");
+    const name = typeof spec.Name === "string" && spec.Name !== "" ? engineName(scope, spec.Name) : undefined;
+    return out(path, {
+      body: { ...spec, ...(name ? { Name: name } : {}), Labels: ownLabels(scope, spec.Labels) },
+      answer: "volume",
+      json: true,
+    });
+  }
+  if (parts[1] === "volumes" && parts[2]) {
+    const ref = engineName(scope, parts[2]);
+    return out(`/volumes/${segment(ref)}`, { owned: [{ kind: "volume", ref }], answer: method === "GET" ? "volume" : undefined });
+  }
+
+  // Networks
+  if (path === "/networks" || path === "/networks/prune") {
+    addLabelFilter(scope, query);
+    return out(path, { answer: path === "/networks" ? "networks" : undefined });
+  }
+  if (path === "/networks/create" && method === "POST") {
+    const spec = body ?? {};
+    if (spec.Driver && spec.Driver !== "bridge") throw new Refusal(403, `the network driver "${String(spec.Driver)}" is not allowed`);
+    if (spec.ConfigFrom || spec.ConfigOnly || spec.Ingress || spec.Attachable) throw new Refusal(403, "this network option is not allowed");
+    return out(path, {
+      body: {
+        ...spec,
+        Name: engineName(scope, String(spec.Name ?? "")),
+        // The only way out of a container is the sandbox network.
+        Internal: true,
+        Labels: ownLabels(scope, spec.Labels),
+      },
+      json: true,
+    });
+  }
+  if (parts[1] === "networks" && parts[2]) {
+    const ref = engineRef(scope, parts[2]);
+    const owned: RequestPlan["owned"] = [{ kind: "network", ref }];
+    let newBody: Record<string, unknown> | undefined;
+    if ((parts[3] === "connect" || parts[3] === "disconnect") && body?.Container) {
+      const container = engineRef(scope, String(body.Container));
+      owned.push({ kind: "container", ref: container });
+      newBody = { ...body, Container: container };
+    }
+    const rest = parts.slice(3).map(segment).join("/");
+    return out(`/networks/${segment(ref)}${rest ? `/${rest}` : ""}`, {
+      owned,
+      body: newBody,
+      json: parts[3] === "connect" || parts[3] === "disconnect" ? true : undefined,
+      answer: method === "GET" && parts.length === 3 ? "network" : undefined,
+    });
+  }
+
+  // Events: only the objects of the sandbox.
+  if (path === "/events") {
+    addLabelFilter(scope, query);
+    return out(path);
+  }
+  // Build: no host network. The steps of a classic build run on the sandbox network (its egress) with the proxy
+  // variables. A BuildKit build (version=2) runs its steps on the network of the engine: a closed sandbox refuses it.
+  if (path === "/build") {
+    const mode = query.get("networkmode") ?? "";
+    if (/^host$/i.test(mode)) throw new Refusal(403, "a build with the host network is not allowed");
+    // The image gets the labels of the sandbox: the sandbox may remove it (DELETE /images/<name>).
+    query.set("labels", JSON.stringify(ownLabels(scope, JSON.parse(query.get("labels") || "{}"))));
+    if (query.get("version") === "2") {
+      if (scope.closed) throw new Refusal(403, BUILDKIT_CLOSED);
+      return out(path);
+    }
+    const owned: RequestPlan["owned"] = [];
+    if (mode === "" || mode === "default" || mode === "bridge" || mode === scope.network) query.set("networkmode", scope.network);
+    else if (mode !== "none") {
+      const ref = engineRef(scope, mode);
+      owned.push({ kind: "network", ref });
+      query.set("networkmode", ref);
+    }
+    const buildArgs = JSON.parse(query.get("buildargs") || "{}") as Record<string, string>;
+    for (const [name, value] of Object.entries(scope.env)) if (!(name in buildArgs)) buildArgs[name] = value;
+    if (Object.keys(buildArgs).length > 0) query.set("buildargs", JSON.stringify(buildArgs));
+    return out(path, { owned });
+  }
+  // buildx (and `docker build` with BuildKit) talks to BuildKit through /grpc and /session: as /build?version=2.
+  if ((path === "/grpc" || path === "/session") && scope.closed) throw new Refusal(403, BUILDKIT_CLOSED);
+  // Images are of the whole engine. Only an image with the label of the sandbox (built here) may be removed, and a
+  // prune removes only those.
+  if (path === "/images/prune" && method === "POST") {
+    addLabelFilter(scope, query);
+    return out(path);
+  }
+  if (parts[1] === "images" && parts.length > 2 && method === "DELETE") {
+    return out(rawPath, { owned: [{ kind: "image", ref: parts.slice(2).join("/") }] });
+  }
+  // Images, ping, version, info, auth, distribution, session, grpc: as they are.
+  return out(rawPath);
+}
+
+// == Answers
+
+type Json = Record<string, unknown>;
+
+function renameKeys(scope: BrokerScope, map: unknown): unknown {
+  if (!map || typeof map !== "object") return map;
+  return Object.fromEntries(Object.entries(map as Json).map(([key, value]) => [sandboxName(scope, key), value]));
+}
+
+/** The address of a published port in the answers: the forwarder listens on the loopback of the sandbox. */
+export const PUBLISHED_HOST_IP = "0.0.0.0";
+
+/**
+ * The published ports in an answer, as a normal engine gives them: inspect (`HostConfig.PortBindings`, and
+ * `NetworkSettings.Ports` of a running container) and list (`Ports` of a running container). Testcontainers and
+ * `docker port` read them.
+ */
+function publishedAnswer(copy: Json): void {
+  const inspect = copy.Config !== undefined;
+  const labels = (inspect ? (copy.Config as Json).Labels : copy.Labels) as Record<string, string> | null | undefined;
+  if (!labels || labels[LABEL_PORTS] === undefined) return;
+  const ports = publishedPorts(labels).filter((port) => /^\d+$/.test(port.host));
+  const bindings: Record<string, { HostIp: string; HostPort: string }[]> = {};
+  for (const port of ports) (bindings[port.container] ??= []).push({ HostIp: PUBLISHED_HOST_IP, HostPort: port.host });
+  if (inspect) {
+    const running = (copy.State as Json | undefined)?.Running === true;
+    if (copy.HostConfig) copy.HostConfig = { ...(copy.HostConfig as Json), PortBindings: bindings };
+    const settings = copy.NetworkSettings as Json | undefined;
+    if (running && settings) copy.NetworkSettings = { ...settings, Ports: { ...((settings.Ports as Json | null) ?? {}), ...bindings } };
+    return;
+  }
+  if (copy.State !== "running") return;
+  const published = new Set(ports.map((port) => port.container));
+  const kept = ((copy.Ports as Json[] | null) ?? []).filter((entry) => !published.has(`${entry.PrivatePort}/${entry.Type}`));
+  copy.Ports = [
+    ...kept,
+    ...ports.map((port) => {
+      const [privatePort, type] = port.container.split("/");
+      return { IP: PUBLISHED_HOST_IP, PrivatePort: Number(privatePort), PublicPort: Number(port.host), Type: type };
+    }),
+  ];
+}
+
+function containerAnswer(scope: BrokerScope, container: Json): Json {
+  const copy: Json = { ...container };
+  publishedAnswer(copy);
+  if (typeof copy.Name === "string") copy.Name = sandboxName(scope, copy.Name);
+  if (Array.isArray(copy.Names)) copy.Names = (copy.Names as string[]).map((name) => sandboxName(scope, name));
+  if (Array.isArray(copy.Mounts)) {
+    copy.Mounts = (copy.Mounts as Json[]).map((mount) => (typeof mount.Name === "string" ? { ...mount, Name: sandboxName(scope, mount.Name) } : mount));
+  }
+  const settings = copy.NetworkSettings as Json | undefined;
+  if (settings?.Networks) copy.NetworkSettings = { ...settings, Networks: renameKeys(scope, settings.Networks) };
+  const host = copy.HostConfig as Json | undefined;
+  if (host) {
+    copy.HostConfig = {
+      ...host,
+      ...(typeof host.NetworkMode === "string" ? { NetworkMode: sandboxName(scope, host.NetworkMode) } : {}),
+      ...(Array.isArray(host.Binds) ? { Binds: (host.Binds as string[]).map((bind) => sandboxName(scope, bind)) } : {}),
+    };
+  }
+  return copy;
+}
+
+/** The JSON answer with the names that the sandbox sees. */
+export function rewriteAnswer(scope: BrokerScope, kind: NonNullable<RequestPlan["answer"]>, answer: unknown): unknown {
+  switch (kind) {
+    case "container":
+      return containerAnswer(scope, answer as Json);
+    case "containers":
+      return (answer as Json[]).map((container) => containerAnswer(scope, container));
+    case "volume": {
+      const volume = answer as Json;
+      return typeof volume.Name === "string" ? { ...volume, Name: sandboxName(scope, volume.Name) } : volume;
+    }
+    case "volumes": {
+      const list = answer as { Volumes?: Json[] | null };
+      return { ...list, Volumes: (list.Volumes ?? []).map((volume) => rewriteAnswer(scope, "volume", volume)) };
+    }
+    case "network": {
+      const network = answer as Json;
+      return { ...network, ...(typeof network.Name === "string" ? { Name: sandboxName(scope, network.Name) } : {}) };
+    }
+    case "networks":
+      return (answer as Json[]).map((network) => rewriteAnswer(scope, "network", network));
+  }
+}
+
+// == The engine
+
+export interface EngineAddress {
+  path?: string;
+  host?: string;
+  port?: number;
+}
+
+export function engineAddress(value: string | undefined): EngineAddress {
+  if (!value) return { path: "/var/run/docker.sock" };
+  const tcp = /^tcp:\/\/([^:]+):(\d+)$/.exec(value);
+  return tcp ? { host: tcp[1]!, port: Number(tcp[2]) } : { path: value.replace(/^unix:\/\//, "") };
+}
+
+function openEngine(address: EngineAddress): Socket {
+  return address.path ? connect({ path: address.path, allowHalfOpen: true }) : connect({ host: address.host!, port: address.port!, allowHalfOpen: true });
+}
+
+/** A connection to the engine for a piped stream: a half-close of the client goes on, and the answer still comes. */
+function openEngineStream(address: EngineAddress): HalfOpenSocket {
+  return connectHalfOpen(address.path ? { unix: address.path } : { hostname: address.host!, port: address.port! });
+}
+
+interface Response {
+  status: number;
+  headers: string[];
+  body: Buffer;
+}
+
+/** The largest chunked JSON body that the broker reads whole. */
+const MAX_JSON_BODY = 16 * 1024 * 1024;
+
+/** True if the data has the whole chunked body (up to the last chunk, of size 0, and its empty line). */
+export function chunkedComplete(data: Buffer): boolean {
+  let offset = 0;
+  while (offset < data.length) {
+    const lineEnd = data.indexOf("\r\n", offset);
+    if (lineEnd < 0) return false;
+    const size = Number.parseInt(data.subarray(offset, lineEnd).toString(), 16);
+    if (Number.isNaN(size)) return false;
+    if (size === 0) return data.indexOf("\r\n\r\n", lineEnd) >= 0;
+    offset = lineEnd + 2 + size + 2;
+  }
+  return false;
+}
+
+/** Decode a body with chunked transfer encoding. */
+export function dechunk(data: Buffer): Buffer {
+  const parts: Buffer[] = [];
+  let offset = 0;
+  while (offset < data.length) {
+    const lineEnd = data.indexOf("\r\n", offset);
+    if (lineEnd < 0) break;
+    const size = Number.parseInt(data.subarray(offset, lineEnd).toString(), 16);
+    if (!size) break;
+    parts.push(data.subarray(lineEnd + 2, lineEnd + 2 + size));
+    offset = lineEnd + 2 + size + 2;
+  }
+  return Buffer.concat(parts);
+}
+
+/** One whole request to the engine, and the whole answer (for the JSON answers and the checks). */
+export function engineRequest(address: EngineAddress, method: string, target: string, body?: unknown, headers: string[] = []): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const socket = openEngine(address);
+    const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
+    const head = [
+      `${method} ${target} HTTP/1.1`,
+      "Host: docker",
+      ...headers.filter((header) => !/^(host|connection|content-length|content-type|transfer-encoding|accept-encoding):/i.test(header)),
+      ...(body === undefined ? [] : ["Content-Type: application/json"]),
+      `Content-Length: ${payload.length}`,
+      "Connection: close",
+    ];
+    // No half-close after the request: the engine (a Go HTTP server) can take it as a closed client and not answer.
+    socket.write(Buffer.concat([Buffer.from(`${head.join("\r\n")}\r\n\r\n`), payload]));
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", reject);
+    // "end", not "close": with allowHalfOpen the socket stays open until this side ends it too.
+    socket.on("end", () => {
+      socket.end();
+      const all = Buffer.concat(chunks);
+      const end = all.indexOf("\r\n\r\n");
+      if (end < 0) return reject(new Error("the engine closed the connection with no answer"));
+      const [statusLine, ...answerHeaders] = all.subarray(0, end).toString().split("\r\n");
+      const raw = all.subarray(end + 4);
+      const chunked = answerHeaders.some((header) => /^transfer-encoding:\s*chunked/i.test(header));
+      resolve({ status: Number(statusLine!.split(" ")[1]), headers: answerHeaders, body: chunked ? dechunk(raw) : raw });
+    });
+  });
+}
+
+// == The server
+
+function send(client: Duplex, status: number, headers: string[], body: Buffer): void {
+  const kept = headers.filter((header) => !/^(content-length|transfer-encoding|connection):/i.test(header));
+  client.end(Buffer.concat([
+    Buffer.from(`HTTP/1.1 ${status} ${status < 400 ? "OK" : "Error"}\r\n${[...kept, `Content-Length: ${body.length}`, "Connection: close"].join("\r\n")}\r\n\r\n`),
+    body,
+  ]));
+}
+
+function sendError(client: Duplex, status: number, message: string): void {
+  send(client, status, ["Content-Type: application/json"], Buffer.from(JSON.stringify({ message })));
+}
+
+interface IncomingHead {
+  method: string;
+  target: string;
+  headers: string[];
+  /** The body bytes that came with the head. */
+  rest: Buffer;
+  length: number;
+  chunked: boolean;
+}
+
+/**
+ * The end of a request head: the index of the empty line and the length of the separator. A line can end with LF
+ * only, as the engine (a Go HTTP server) accepts: Docker.DotNet (Testcontainers for .NET) sends such lines.
+ */
+export function headEnd(buffer: Buffer): { end: number; separator: number } | null {
+  const match = /\r?\n\r?\n/.exec(buffer.toString("latin1"));
+  return match ? { end: match.index, separator: match[0].length } : null;
+}
+
+/** The client ended its data before a whole request (a probe: connect, then close). It gets no answer. */
+class ClientGone extends Error {
+  constructor() {
+    super("the client ended its data before a whole request");
+  }
+}
+
+function readHead(client: Duplex): Promise<IncomingHead> {
+  return new Promise((resolveHead, reject) => {
+    let buffer = Buffer.alloc(0);
+    // The connection is half-open (allowHalfOpen): with no answer and no close, it stays in CLOSE_WAIT, and Bun polls
+    // it with no end (one CPU at 100 %). sand-docker-dial probes the broker this way at each connection.
+    const onEnd = () => reject(new ClientGone());
+    const resolve = (head: IncomingHead) => {
+      client.off("end", onEnd);
+      resolveHead(head);
+    };
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const found = headEnd(buffer);
+      if (!found) {
+        if (buffer.length > 64 * 1024) reject(new Refusal(431, "the request head is too large"));
+        return;
+      }
+      const { end, separator } = found;
+      const [requestLine, ...headers] = buffer.subarray(0, end).toString().split(/\r?\n/);
+      const [method, target] = requestLine!.split(" ");
+      const lengthHeader = headers.find((header) => /^content-length:/i.test(header));
+      const length = lengthHeader ? Number(lengthHeader.split(":")[1]) : 0;
+      const chunked = headers.some((header) => /^transfer-encoding:\s*chunked/i.test(header));
+      const rest = buffer.subarray(end + separator);
+      // A chunked JSON body (Docker.DotNet sends one) is read whole and decoded: the broker must read the policy fields.
+      if (chunked && isJson(headers)) {
+        if (!chunkedComplete(rest)) {
+          if (rest.length > MAX_JSON_BODY) reject(new Refusal(413, "the JSON body is too large"));
+          return;
+        }
+        const decoded = dechunk(rest);
+        client.off("data", onData);
+        client.pause();
+        const plain = headers.filter((header) => !/^(transfer-encoding|content-length):/i.test(header));
+        return resolve({ method: method!, target: target!, headers: [...plain, `Content-Length: ${decoded.length}`], rest: decoded, length: decoded.length, chunked: false });
+      }
+      // A JSON body is read whole; a streamed body (a build context, an archive, chunked) goes on as it is.
+      if (chunked || rest.length >= length || !isJson(headers)) {
+        client.off("data", onData);
+        client.pause();
+        resolve({ method: method!, target: target!, headers, rest, length, chunked });
+      }
+    };
+    client.on("data", onData);
+    client.once("end", onEnd);
+    client.on("error", reject);
+  });
+}
+
+function isJson(headers: string[]): boolean {
+  return headers.some((header) => /^content-type:\s*application\/json/i.test(header));
+}
+
+export interface BrokerOptions {
+  scope: BrokerScope;
+  engine: EngineAddress;
+  allowFrom?: string[];
+}
+
+async function isOwned(options: BrokerOptions, kind: RequestPlan["owned"][number]["kind"], ref: string): Promise<boolean> {
+  const { engine, scope } = options;
+  if (kind === "image") {
+    const image = await engineRequest(engine, "GET", `/images/${encodeURIComponent(ref)}/json`);
+    if (image.status === 404) throw new Refusal(404, `No such image: ${ref}`);
+    if (image.status !== 200) return false;
+    const labels = (((JSON.parse(image.body.toString()) as Json).Config as Json | undefined)?.Labels ?? null) as Record<string, string> | null;
+    return labels?.[LABEL_BROKER] === scope.sandbox;
+  }
+  if (kind === "exec") {
+    const exec = await engineRequest(engine, "GET", `/exec/${encodeURIComponent(ref)}/json`);
+    if (exec.status !== 200) return false;
+    return isOwned(options, "container", String((JSON.parse(exec.body.toString()) as Json).ContainerID ?? ""));
+  }
+  const path = kind === "container" ? `/containers/${encodeURIComponent(ref)}/json` : `/${kind}s/${encodeURIComponent(ref)}`;
+  const found = await engineRequest(engine, "GET", path);
+  if (found.status !== 200) return false;
+  const object = JSON.parse(found.body.toString()) as Json;
+  const labels = (kind === "container" ? (object.Config as Json | undefined)?.Labels : object.Labels) as Record<string, string> | null | undefined;
+  return labels?.[LABEL_BROKER] === scope.sandbox;
+}
+
+function notFound(kind: string, ref: string, scope: BrokerScope): Refusal {
+  if (kind === "image") {
+    return new Refusal(403, `the image ${ref} is not of this sandbox: the engine is shared, and a sandbox removes only the images that it built`);
+  }
+  const name = sandboxName(scope, ref);
+  return new Refusal(404, kind === "exec" ? `No such exec instance: ${name}` : `No such ${kind}: ${name}`);
+}
+
+/** The checks of a new container: its volumes exist and are of the sandbox (else the broker makes them). */
+async function prepareContainer(options: BrokerOptions, plan: ContainerPlan): Promise<void> {
+  const { engine, scope } = options;
+  for (const volume of new Set(plan.volumes)) {
+    const found = await engineRequest(engine, "GET", `/volumes/${encodeURIComponent(volume)}`);
+    if (found.status === 404) {
+      const made = await engineRequest(engine, "POST", "/volumes/create", { Name: volume, Labels: ownLabels(scope, {}) });
+      if (made.status >= 300) throw new Refusal(made.status, `the volume ${sandboxName(scope, volume)} cannot be made`);
+    } else if (!(await isOwned(options, "volume", volume))) {
+      throw new Refusal(409, `the volume ${sandboxName(scope, volume)} is not of this sandbox`);
+    }
+  }
+  for (const network of new Set(plan.networks)) {
+    if (!(await isOwned(options, "network", network))) throw notFound("network", network, scope);
+  }
+  for (const container of new Set(plan.containers)) {
+    if (!(await isOwned(options, "container", container))) throw notFound("container", container, scope);
+  }
+}
+
+// == Ports: the route of the forwarder
+
+/**
+ * One published port of a running container (`GET /sand/ports`). The forwarder in the sandbox listens on
+ * 127.0.0.1:<hostPort> and connects to <address>:<containerPort> on the sandbox network. `service` and `project`: the
+ * Compose labels, for a later router by name.
+ */
+export interface PortEntry {
+  /** The name of the container that the sandbox sees. */
+  container: string;
+  id: string;
+  /** The address of the container on the sandbox network ("" if it has none). */
+  address: string;
+  containerPort: number;
+  hostPort: number;
+  protocol: string;
+  service?: string;
+  project?: string;
+}
+
+/** The published ports of the running containers in a list answer of the engine (`GET /containers/json`). */
+export function portEntries(scope: BrokerScope, containers: Json[]): PortEntry[] {
+  const entries: PortEntry[] = [];
+  for (const container of containers) {
+    if (container.State !== undefined && container.State !== "running") continue;
+    const labels = (container.Labels as Record<string, string> | null) ?? {};
+    if (labels[LABEL_BROKER] !== scope.sandbox) continue;
+    const networks = ((container.NetworkSettings as Json | undefined)?.Networks as Record<string, { IPAddress?: string }> | undefined) ?? {};
+    const name = sandboxName(scope, ((container.Names as string[] | undefined) ?? [])[0] ?? "").replace(/^\//, "");
+    for (const port of publishedPorts(labels)) {
+      if (!/^\d+$/.test(port.host)) continue;
+      const [containerPort, protocol] = port.container.split("/");
+      entries.push({
+        container: name,
+        id: String(container.Id ?? ""),
+        address: networks[scope.network]?.IPAddress ?? "",
+        containerPort: Number(containerPort),
+        hostPort: Number(port.host),
+        protocol: protocol ?? "tcp",
+        ...(labels["com.docker.compose.service"] ? { service: labels["com.docker.compose.service"] } : {}),
+        ...(labels["com.docker.compose.project"] ? { project: labels["com.docker.compose.project"] } : {}),
+      });
+    }
+  }
+  return entries.sort((a, b) => a.hostPort - b.hostPort || a.protocol.localeCompare(b.protocol));
+}
+
+/**
+ * The names of one running container (`GET /sand/ports`, names.ts): the router of the forwarder sends
+ * http(s)://<name> to <address>:<port>.
+ */
+export interface NameEntry {
+  /** The name of the container that the sandbox sees. */
+  container: string;
+  id: string;
+  address: string;
+  names: string[];
+  port: number;
+  service?: string;
+  project?: string;
+}
+
+/** The names of the running containers in a list answer of the engine. Sorted by container: the first has a name. */
+export function nameEntries(scope: BrokerScope, containers: Json[]): NameEntry[] {
+  const entries: NameEntry[] = [];
+  for (const container of containers) {
+    if (container.State !== undefined && container.State !== "running") continue;
+    const labels = (container.Labels as Record<string, string> | null) ?? {};
+    if (labels[LABEL_BROKER] !== scope.sandbox) continue;
+    const networks = ((container.NetworkSettings as Json | undefined)?.Networks as Record<string, { IPAddress?: string }> | undefined) ?? {};
+    const name = sandboxName(scope, ((container.Names as string[] | undefined) ?? [])[0] ?? "").replace(/^\//, "");
+    // The TCP ports of the container: the exposed ones (the engine lists them) and the published ones.
+    const ports = [
+      ...((container.Ports as Json[] | undefined) ?? []).filter((port) => (port.Type ?? "tcp") === "tcp").map((port) => Number(port.PrivatePort)),
+      ...publishedPorts(labels).filter((port) => port.container.endsWith("/tcp")).map((port) => Number(port.container.split("/")[0])),
+    ].filter((port) => port > 0);
+    const names = hostNames(name, labels);
+    if (names.length === 0) continue;
+    entries.push({
+      container: name,
+      id: String(container.Id ?? ""),
+      address: networks[scope.network]?.IPAddress ?? "",
+      names,
+      port: httpPort(labels, ports),
+      ...(labels["com.docker.compose.service"] ? { service: labels["com.docker.compose.service"] } : {}),
+      ...(labels["com.docker.compose.project"] ? { project: labels["com.docker.compose.project"] } : {}),
+    });
+  }
+  return entries.sort((a, b) => a.container.localeCompare(b.container));
+}
+
+/**
+ * The state of the ports in one broker. `version` grows at each start, stop or remove through the broker. The
+ * forwarder asks with `applied=<epoch>:<version>` (the list it applied); the answer of a start waits (up to 3
+ * seconds) until the forwarder applied the new list, so a client can connect at once after `docker start`.
+ */
+interface PortsState {
+  epoch: string;
+  version: number;
+  applied: number;
+  lastPoll: number;
+  listeners: Set<() => void>;
+  /** The creates go one at a time: two random ports must not be the same. */
+  queue: Promise<unknown>;
+}
+
+function newPortsState(): PortsState {
+  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve() };
+}
+
+function notifyPorts(state: PortsState): void {
+  for (const listener of [...state.listeners]) listener();
+}
+
+/** Wait until `done()` is true or the time is over. */
+function waitPorts(state: PortsState, done: () => boolean, ms: number): Promise<void> {
+  if (done()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      state.listeners.delete(check);
+      resolve();
+    };
+    const check = () => {
+      if (done()) finish();
+    };
+    const timer = setTimeout(finish, ms);
+    state.listeners.add(check);
+  });
+}
+
+function serially<T>(state: PortsState, work: () => Promise<T>): Promise<T> {
+  const result = state.queue.then(work, work);
+  state.queue = result.catch(() => {});
+  return result;
+}
+
+/** The containers of the sandbox, from the engine. */
+async function sandboxContainers(options: BrokerOptions, runningOnly: boolean): Promise<Json[]> {
+  const filters: Record<string, string[]> = { label: [`${LABEL_BROKER}=${options.scope.sandbox}`] };
+  if (runningOnly) filters.status = ["running"];
+  const answer = await engineRequest(options.engine, "GET", `/containers/json?all=1&filters=${encodeURIComponent(JSON.stringify(filters))}`);
+  if (answer.status !== 200) throw new Refusal(502, `the engine did not list the containers (status ${answer.status})`);
+  return JSON.parse(answer.body.toString()) as Json[];
+}
+
+/** `GET /sand/ports?applied=<epoch>:<version>&wait=<ms>`: the published ports and the names of the running containers. */
+async function portsRoute(options: BrokerOptions, state: PortsState, client: Duplex, url: URL): Promise<void> {
+  const [epoch, version] = (url.searchParams.get("applied") ?? "").split(":");
+  const applied = epoch === state.epoch ? Number(version) || 0 : -1;
+  state.lastPoll = Date.now();
+  if (applied > state.applied) {
+    state.applied = applied;
+    notifyPorts(state);
+  }
+  // A long poll: the answer comes at a change, or after the wait (a container can also stop by itself).
+  const wait = Math.min(Number(url.searchParams.get("wait")) || 0, 5000);
+  if (wait > 0 && applied >= state.version) await waitPorts(state, () => state.version > applied, wait);
+  state.lastPoll = Date.now();
+  const current = state.version;
+  const containers = await sandboxContainers(options, true);
+  const ports = portEntries(options.scope, containers);
+  const names = nameEntries(options.scope, containers);
+  send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify({ epoch: state.epoch, version: current, ports, names })));
+}
+
+/** A start must not take a host port of another running container of the sandbox (as the engine refuses it). */
+async function checkPortsFree(options: BrokerOptions, ref: string): Promise<void> {
+  const found = await engineRequest(options.engine, "GET", `/containers/${encodeURIComponent(ref)}/json`);
+  if (found.status !== 200) return;
+  const container = JSON.parse(found.body.toString()) as Json;
+  const mine = new Set(hostPortKeys(publishedPorts((container.Config as Json | undefined)?.Labels as Record<string, string> | undefined)));
+  if (mine.size === 0) return;
+  for (const other of await sandboxContainers(options, true)) {
+    if (other.Id === container.Id) continue;
+    for (const key of hostPortKeys(publishedPorts(other.Labels as Record<string, string> | undefined))) {
+      if (mine.has(key)) throw new Refusal(500, `Bind for ${PUBLISHED_HOST_IP}:${key.split("/")[0]} failed: port is already allocated`);
+    }
+  }
+}
+
+/** The exposed ports of an image (for `-P`). */
+async function imageExposedPorts(engine: EngineAddress, image: unknown): Promise<string[]> {
+  if (typeof image !== "string" || image === "") return [];
+  const found = await engineRequest(engine, "GET", `/images/${encodeURIComponent(image)}/json`);
+  if (found.status !== 200) return [];
+  return Object.keys((((JSON.parse(found.body.toString()) as Json).Config as Json | undefined)?.ExposedPorts as Json | null) ?? {});
+}
+
+/** False for an attach or an exec start with no stdin. */
+async function readsStdin(options: BrokerOptions, url: URL): Promise<boolean> {
+  const path = url.pathname.replace(/^\/v[\d.]+\//, "/");
+  if (/^\/containers\/[^/]+\/attach$/.test(path)) return /^(1|true)$/i.test(url.searchParams.get("stdin") ?? "");
+  const exec = /^\/exec\/([^/]+)\/start$/.exec(path);
+  if (!exec) return true;
+  const found = await engineRequest(options.engine, "GET", `/exec/${exec[1]}/json`);
+  if (found.status !== 200) return true;
+  return (JSON.parse(found.body.toString()) as Json).OpenStdin !== false;
+}
+
+async function handle(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, scoped = false): Promise<void> {
+  const { scope, engine } = options;
+  const incoming = await readHead(client);
+  const url = new URL(incoming.target, "http://docker");
+  if (url.pathname === "/sand/ports" && incoming.method === "GET") {
+    // The route of the forwarder in the sandbox, not of a container with the scoped socket.
+    if (scoped) throw new Refusal(404, "page not found");
+    return portsRoute(options, state, client, url);
+  }
+  let body: Record<string, unknown> | undefined;
+  const whole = !incoming.chunked && isJson(incoming.headers) && incoming.length > 0;
+  if (whole) body = JSON.parse(incoming.rest.subarray(0, incoming.length).toString() || "{}") as Record<string, unknown>;
+
+  const plan = planRequest(scope, incoming.method, incoming.target, body);
+  // The engine also reads a JSON body with no Content-Type: the policy must read the same body.
+  if (plan.json && body === undefined && (incoming.chunked || incoming.length > 0)) {
+    throw new Refusal(415, "the body of this request must be JSON (Content-Type: application/json)");
+  }
+  for (const { kind, ref } of plan.owned) {
+    if (!(await isOwned(options, kind, ref))) throw notFound(kind, ref, scope);
+  }
+  if (plan.container) {
+    const container = plan.container;
+    await prepareContainer(options, container);
+    // The host ports: free ports of the sandbox, one create at a time.
+    const answer = await serially(state, async () => {
+      const used = (await sandboxContainers(options, false)).flatMap((other) => hostPortKeys(publishedPorts(other.Labels as Record<string, string> | undefined)));
+      assignPorts(scope, container, used, container.publishAll ? await imageExposedPorts(engine, container.body.Image) : []);
+      return engineRequest(engine, plan.method, plan.target, container.body, incoming.headers);
+    });
+    return send(client, answer.status, answer.headers, answer.body);
+  }
+  if (plan.lifecycle) {
+    if (plan.lifecycle === "start") await checkPortsFree(options, plan.owned[0]!.ref);
+    const answer = await engineRequest(engine, plan.method, plan.target, undefined, incoming.headers);
+    if (answer.status >= 200 && answer.status < 300) {
+      const target = ++state.version;
+      notifyPorts(state);
+      // A forwarder that asked in the last 10 seconds: wait until it listens on the new ports.
+      if (plan.lifecycle === "start" && Date.now() - state.lastPoll < 10_000) await waitPorts(state, () => state.applied >= target, 3000);
+    }
+    return send(client, answer.status, answer.headers, answer.body);
+  }
+
+  // A JSON answer with names: one whole request, then the changed answer.
+  if (plan.answer) {
+    const answer = await engineRequest(engine, plan.method, plan.target, plan.body ?? body, incoming.headers);
+    if (answer.status >= 200 && answer.status < 300 && answer.body.length > 0) {
+      const changed = rewriteAnswer(scope, plan.answer, JSON.parse(answer.body.toString()));
+      return send(client, answer.status, answer.headers, Buffer.from(JSON.stringify(changed)));
+    }
+    return send(client, answer.status, answer.headers, answer.body);
+  }
+
+  // Else: the request goes on, and the bytes are piped in both directions (attach, exec, logs -f, build, events).
+  const newBody = plan.body ? Buffer.from(JSON.stringify(plan.body)) : whole ? incoming.rest.subarray(0, incoming.length) : incoming.rest;
+  const upgrade = incoming.headers.some((header) => /^upgrade:/i.test(header));
+  const headers = incoming.headers.filter((header) => !/^(content-length|connection):/i.test(header) && !(plan.body && /^transfer-encoding:/i.test(header)));
+  if (!incoming.chunked || plan.body) headers.push(`Content-Length: ${plan.body || whole ? newBody.length : incoming.length}`);
+  headers.push(upgrade ? "Connection: Upgrade" : "Connection: close");
+  // A Unix socket listener of Bun closes at the half-close of the client (half-open.ts): a stream with no stdin does
+  // not read the client after the request, so the output still comes. (A stream with stdin on the scoped socket can
+  // still lose the output that comes after the end of stdin.)
+  const hold = client.unixListener && upgrade && !(await readsStdin(options, url));
+  if (hold) client.holdReads();
+  // Both ends keep a half-close: the Docker CLI ends its data after the upgrade of an attach, and the output comes after.
+  const upstream = openEngineStream(engine);
+  upstream.write(`${plan.method} ${plan.target} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
+  upstream.write(newBody);
+  if (hold) {
+    // The end of the output ends the connection (the end of the data of the client is not read).
+    client.on("finish", () => client.destroy());
+  } else {
+    client.pipe(upstream);
+    client.resume();
+  }
+  upstream.pipe(client);
+  const close = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  upstream.on("error", close);
+  client.on("error", close);
+  // The client is gone: nothing more to give it. (The engine ending its data ends the client through the pipe.)
+  client.on("close", close);
+}
+
+/**
+ * True if the address may use the broker. An entry of `allowFrom` is an address, or a name that the broker resolves
+ * at each connection (the network alias of the sandbox container: its address can change at a restart).
+ */
+export async function isAllowed(allowFrom: string[] | undefined, address: string): Promise<boolean> {
+  if (!allowFrom || allowFrom.length === 0) return true;
+  const from = address.replace(/^::ffff:/, "");
+  for (const entry of allowFrom) {
+    if (isIP(entry)) {
+      if (entry === from) return true;
+      continue;
+    }
+    try {
+      const found = await lookup(entry, { all: true });
+      if (found.some((item) => item.address.replace(/^::ffff:/, "") === from)) return true;
+    } catch {
+      // A name that does not resolve allows no address.
+    }
+  }
+  return false;
+}
+
+/**
+ * Start the broker. `listen`: the address of the sandbox ("<port>", "<host>:<port>" or a Unix socket path), with
+ * `allowFrom`. `socket`: optional, the path of the scoped socket for the containers of the agent (no `allowFrom`: the
+ * file is only in the socket volume). Both use one state of the ports.
+ */
+export function startBroker(
+  options: BrokerOptions,
+  listen: string,
+  socket?: string,
+): { close: () => void; ready: Promise<{ port?: number }> } {
+  const state = newPortsState();
+  // Bun.listen, not node:net: a socket of node:net in Bun 1.3 cannot write after the half-close of its peer (half-open.ts).
+  const connection = (scoped: boolean) => (client: HalfOpenSocket) => {
+    (async () => {
+      // Also for GET /sand/ports: only the sandbox may use the broker.
+      if (!scoped && !(await isAllowed(options.allowFrom, client.remoteAddress ?? ""))) {
+        throw new Refusal(403, "this address may not use the Docker broker of the sandbox");
+      }
+      await handle(options, state, client, scoped);
+    })().catch((error: unknown) => {
+      if (client.destroyed) return;
+      // Close the connection (also the half-open socket of Bun).
+      if (error instanceof ClientGone) return void client.destroy();
+      if (error instanceof Refusal) sendError(client, error.status, error.message);
+      else sendError(client, 500, `sand broker: ${(error as Error).message}`);
+    });
+  };
+  const onPath = (path: string, scoped: boolean) => {
+    rmSync(path, { force: true });
+    const listener = listenHalfOpen({ unix: path }, connection(scoped));
+    chmodSync(path, 0o666);
+    return listener;
+  };
+  let server: Bun.SocketListener<HalfOpenSocket>;
+  if (/^\d+$/.test(listen)) server = listenHalfOpen({ hostname: "0.0.0.0", port: Number(listen) }, connection(false));
+  else if (/^[^/]+:\d+$/.test(listen)) {
+    const [host, port] = listen.split(":");
+    server = listenHalfOpen({ hostname: host!, port: Number(port) }, connection(false));
+  } else server = onPath(listen, false);
+  const scopedServer = socket ? onPath(socket, true) : undefined;
+  const port = (server as { port?: number }).port;
+  return {
+    close: () => {
+      server.stop(true);
+      scopedServer?.stop(true);
+    },
+    ready: Promise.resolve(port ? { port } : {}),
+  };
+}
+
+export function scopeFromEnvironment(env: Record<string, string | undefined>): BrokerScope {
+  const sandbox = env.SAND_BROKER_SANDBOX;
+  const network = env.SAND_BROKER_NETWORK;
+  if (!sandbox || !network) throw new Error("SAND_BROKER_SANDBOX and SAND_BROKER_NETWORK are required");
+  return {
+    sandbox,
+    network,
+    nanoCpus: Math.round(Number(env.SAND_BROKER_CPUS ?? 2) * 1e9),
+    memoryBytes: Number(env.SAND_BROKER_MEMORY_MB ?? 2048) * 1024 * 1024,
+    pidsLimit: Number(env.SAND_BROKER_PIDS ?? 2048),
+    env: env.SAND_BROKER_ENV ? (JSON.parse(env.SAND_BROKER_ENV) as Record<string, string>) : {},
+    ...(env.SAND_BROKER_WORKSPACE_VOLUME
+      ? { workspace: { volume: env.SAND_BROKER_WORKSPACE_VOLUME, dir: env.SAND_BROKER_WORKSPACE_DIR || "/workspace" } }
+      : {}),
+    ...(env.SAND_BROKER_EGRESS === "closed" ? { closed: true } : {}),
+    ...(env.SAND_BROKER_PORT_RANGE ? { portRange: portRange(env.SAND_BROKER_PORT_RANGE) } : {}),
+    ...(env.SAND_BROKER_BIND_REFUSAL ? { bindRefusal: env.SAND_BROKER_BIND_REFUSAL } : {}),
+    ...(env.SAND_BROKER_SOCKET_VOLUME
+      ? {
+          socket: {
+            volume: env.SAND_BROKER_SOCKET_VOLUME,
+            file: env.SAND_BROKER_SOCKET_FILE || "docker.sock",
+            paths: (env.SAND_BROKER_SOCKET_PATHS ?? "").split(",").map((path) => path.trim()).filter((path) => path.startsWith("/")),
+          },
+        }
+      : {}),
+  };
+}
+
+function portRange(value: string): [number, number] {
+  const match = /^(\d+)-(\d+)$/.exec(value.trim());
+  const [first, last] = match ? [Number(match[1]), Number(match[2])] : [0, 0];
+  if (!match || first < 1 || last > 65535 || first > last) throw new Error(`SAND_BROKER_PORT_RANGE must be "<first>-<last>" (1 to 65535): "${value}"`);
+  return [first, last];
+}
+
+if (import.meta.main) {
+  const scope = scopeFromEnvironment(process.env);
+  const engine = engineAddress(process.env.SAND_BROKER_ENGINE);
+  // No engine: stop with a clear message (sand shows it), not a broker that answers each request with an error.
+  const ping = await engineRequest(engine, "GET", "/_ping").catch((error: unknown) => error as Error);
+  if (ping instanceof Error || ping.status !== 200) {
+    console.error(`sand-docker-broker: the engine at ${process.env.SAND_BROKER_ENGINE ?? "/var/run/docker.sock"} does not answer: ${ping instanceof Error ? ping.message : `status ${ping.status}`}`);
+    process.exit(1);
+  }
+  if (process.env.SAND_BROKER_CREATE_NETWORK === "1") {
+    const found = await engineRequest(engine, "GET", `/networks/${encodeURIComponent(scope.network)}`);
+    if (found.status === 404) await engineRequest(engine, "POST", "/networks/create", { Name: scope.network, Driver: "bridge", Labels: { [LABEL_SANDBOX]: scope.sandbox } });
+  }
+  const listen = process.env.SAND_BROKER_LISTEN ?? "2375";
+  const allowFrom = process.env.SAND_BROKER_ALLOW_FROM?.split(",").map((value) => value.trim()).filter(Boolean);
+  await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
+  // A stop of the container (SIGTERM) ends the broker at once: it keeps no state.
+  process.on("SIGTERM", () => process.exit(0));
+  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}`);
+}

@@ -1,0 +1,14 @@
+# Go to the work folder of the agent. Source this file; do not run it.
+# One repository in /workspace: its folder. More than one, or none: /workspace.
+# Load the variables of the sandbox first: a program that sand starts does not always get BASH_ENV.
+. /etc/sand-env
+cd /workspace
+if [ ! -e .git ]; then
+  shopt -s nullglob dotglob
+  entries=(*)
+  shopt -u nullglob dotglob
+  if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+    cd "${entries[0]}"
+  fi
+  unset entries
+fi

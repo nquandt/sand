@@ -1,0 +1,5 @@
+#!/bin/sh
+# The Azure CLI with the Azure identity of the sandbox. Thus "sand exec <name> -- az ..."
+# works also when no shell loaded the variables.
+. /etc/sand-env
+exec /usr/bin/az "$@"

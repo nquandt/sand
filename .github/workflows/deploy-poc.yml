@@ -1,0 +1,284 @@
+name: deploy-poc
+
+# Deploy the control plane to the POC (scripts/deploy-control.ts). A tag "v<version>" deploys it after the release
+# workflow made the GitHub Release (release.yml calls this workflow). By hand: Actions > deploy-poc > Run workflow, with a tag.
+# The job "image" builds and pushes the images (GitHub Actions builds, the registry only stores); the deploy does not build.
+# The setup (Azure federated credential, roles, the "poc" environment and its secrets) is in docs/deploy-github-actions.md.
+# All jobs run on GitHub-hosted runners.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Upload the sand programs of this version (from its GitHub Release, or a build) for "sand update"
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      release:
+        description: Upload the sand programs of this version (from its GitHub Release, or a build) for "sand update"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # The images of the deploy (scripts/images.ts). GitHub Actions builds them and pushes them to the registry of the
+  # profile; the registry only stores them (no ACR Task: its build time is billed). The layers are cached in the
+  # GitHub Actions cache. A tag that is in the registry is not
+  # built again (the relay image is built only for a new version or content of images/relay).
+  image:
+    runs-on: ubuntu-24.04
+    environment: poc
+    timeout-minutes: 45
+    steps:
+      - name: Tag only
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::deploy-poc deploys a tag v<version>, not the branch $GITHUB_REF_NAME. Select a tag in \"Use workflow from\"."
+            exit 1
+          fi
+      # The Azure IDs: from environment secrets (masked by GitHub), else from environment variables. A mask keeps them
+      # out of the rest of the log (azure/login and az print the tenant and the subscription).
+      - name: Mask the Azure IDs
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          for value in "$AZURE_CLIENT_ID" "$AZURE_TENANT_ID" "$AZURE_SUBSCRIPTION_ID"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      # The names and tags (registry, sand-control:<version>, iroh-relay:<version>-<digest>) from the profile.
+      - name: Plan
+        id: plan
+        env:
+          PROFILE: ${{ secrets.SAND_POC_PROFILE }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/sand-image"
+          mkdir -p "$dir"
+          if [ -z "$PROFILE" ]; then
+            echo "The environment poc has no secret SAND_POC_PROFILE."
+            exit 1
+          fi
+          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
+          plan=$(bun scripts/images.ts plan --config "$dir/poc.json")
+          subscription=$(printf '%s\n' "$plan" | sed -n 's/^subscription=//p')
+          if [ -n "$subscription" ]; then echo "::add-mask::$subscription"; fi
+          printf '%s\n' "$plan" | tee -a "$GITHUB_OUTPUT"
+          rm -rf "$dir"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Registry login and the images to build
+        id: registry
+        env:
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+          SUBSCRIPTION: ${{ steps.plan.outputs.subscription || secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+          CONTROL_TAG: ${{ steps.plan.outputs.control_tag }}
+          RELAY: ${{ steps.plan.outputs.relay }}
+          RELAY_TAG: ${{ steps.plan.outputs.relay_tag }}
+        run: |
+          az acr login --subscription "$SUBSCRIPTION" --name "$REGISTRY"
+          # True when the repository $1 has the tag $2. A repository with no image yet has no tags.
+          has() {
+            az acr repository show-tags --subscription "$SUBSCRIPTION" --name "$REGISTRY" --repository "$1" -o tsv 2>/dev/null |
+              awk -v tag="$2" '$0 == tag { found = 1 } END { exit !found }'
+          }
+          if has sand-control "$CONTROL_TAG"; then
+            echo "sand-control:$CONTROL_TAG is in the registry: not built again"; echo "control=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sand-control:$CONTROL_TAG: build"; echo "control=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$RELAY" != "true" ]; then
+            echo "the profile has no Docker relay"; echo "relay=false" >> "$GITHUB_OUTPUT"
+          elif has iroh-relay "$RELAY_TAG"; then
+            echo "iroh-relay:$RELAY_TAG is in the registry"; echo "relay=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "iroh-relay:$RELAY_TAG: build"; echo "relay=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.registry.outputs.control == 'true' || steps.registry.outputs.relay == 'true'
+      # One image manifest for linux/amd64: no provenance or SBOM attestation, thus no image index
+      # (scripts/registry-cleanup.ts deletes untagged manifests).
+      - name: Build and push sand-control
+        if: steps.registry.outputs.control == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/control/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.plan.outputs.registry }}.azurecr.io/sand-control:${{ steps.plan.outputs.control_tag }}
+          cache-from: type=gha,scope=sand-control
+          cache-to: type=gha,mode=max,scope=sand-control
+      # The pinned iroh-relay of n0, checked against its sha256, with the files of images/relay (scripts/images.ts).
+      - name: Relay build context
+        id: relay
+        if: steps.registry.outputs.relay == 'true'
+        env:
+          RELAY_TAG: ${{ steps.plan.outputs.relay_tag }}
+        run: |
+          dir="$RUNNER_TEMP/relay-context"
+          mkdir -p "$dir"
+          tag=$(bun scripts/images.ts relay-context "$dir")
+          if [ "$tag" != "$RELAY_TAG" ]; then echo "::error::the relay context has the tag $tag, not $RELAY_TAG"; exit 1; fi
+          echo "context=$dir" >> "$GITHUB_OUTPUT"
+      - name: Build and push iroh-relay
+        if: steps.registry.outputs.relay == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.relay.outputs.context }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.plan.outputs.registry }}.azurecr.io/iroh-relay:${{ steps.plan.outputs.relay_tag }}
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-24.04
+    environment: poc
+    # A new disk image of the base image (a new recipe) adds about 25 minutes.
+    timeout-minutes: 90
+    # One deploy at a time, also when release.yml calls this workflow. A second run waits; it does not stop a running deploy.
+    concurrency:
+      group: deploy-poc
+      cancel-in-progress: false
+    steps:
+      # The POC runs a tagged version only. By hand, select a tag in "Use workflow from" (for example to deploy an
+      # earlier version again).
+      - name: Tag only
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::deploy-poc deploys a tag v<version>, not the branch $GITHUB_REF_NAME. Select a tag in \"Use workflow from\"."
+            exit 1
+          fi
+      # The Azure IDs: from environment secrets (masked by GitHub), else from environment variables. A mask keeps them
+      # out of the rest of the log (azure/login and az print the tenant and the subscription).
+      - name: Mask the Azure IDs
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          for value in "$AZURE_CLIENT_ID" "$AZURE_TENANT_ID" "$AZURE_SUBSCRIPTION_ID"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tool versions come from mise.toml: bun, and aca for the disk image of the base image. mise-action installs
+      # mise and caches the tools between runs.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - run: bun install --frozen-lockfile
+      - run: aca --version
+      # The Azure CLI is on the ubuntu-24.04 image.
+      - run: az version -o tsv --query '"azure-cli"'
+
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      # The profile is the JSON of the owner's poc.json. Its local paths do not exist here:
+      # releaseDir and identities are removed; identities come from their own secret. A githubBot field stays,
+      # so the deploy stops with the text of the removed option (docs/upgrades).
+      - name: Profile
+        env:
+          PROFILE: ${{ secrets.SAND_POC_PROFILE }}
+          GITHUB_BOT: ${{ secrets.SAND_POC_GITHUB_BOT }}
+          IDENTITIES: ${{ secrets.SAND_POC_IDENTITIES }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/sand-poc"
+          mkdir -p "$dir"
+          if [ -z "$PROFILE" ]; then
+            echo "The environment poc has no secret SAND_POC_PROFILE."
+            exit 1
+          fi
+          if [ -n "$GITHUB_BOT" ]; then
+            echo "The secret SAND_POC_GITHUB_BOT is removed: the GitHub bot operations are removed. Delete the secret (see the upgrade note)."
+            exit 1
+          fi
+          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
+          if [ -n "$IDENTITIES" ]; then
+            printf '%s' "$IDENTITIES" > "$dir/identities.json"
+          fi
+
+      # Keep the registry in the storage of its SKU (Basic: 10 GB). The newest 10 version tags of sand-control, the tag
+      # being deployed and the image of the live app stay; older tags, commit tags and untagged manifests are deleted
+      # (scripts/registry-cleanup.ts). It runs here, after the push of the job "image" and before the deploy, in the
+      # concurrency group of the deploy, so the live image is the one that runs now. It never fails the deploy.
+      - name: Registry cleanup
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          plan=$(bun scripts/images.ts plan --config "$RUNNER_TEMP/sand-poc/poc.json")
+          value() { printf '%s\n' "$plan" | sed -n "s/^$1=//p"; }
+          subscription=$(value subscription)
+          if [ -n "$subscription" ]; then echo "::add-mask::$subscription"; fi
+          bun scripts/registry-cleanup.ts --registry "$(value registry)" --repository sand-control --tag "$(value control_tag)" \
+            --resource-group "$(value resource_group)" --app "$(value app)" ${subscription:+--subscription "$subscription"}
+
+      - name: Deploy
+        id: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          # Optional (platform ADR 0009): the status endpoint for the platform dashboard. Both or nothing.
+          PLATFORM_STATUS_KEY: ${{ secrets.PLATFORM_STATUS_KEY }}
+          PLATFORM_DASHBOARD_IDS: ${{ vars.PLATFORM_DASHBOARD_IDS }}
+        run: |
+          dir="$RUNNER_TEMP/sand-poc"
+          # --base-image-if-needed: a new disk image only when the newest one has an older recipe (or there is none).
+          args=(--config "$dir/poc.json" --skip-entra --base-image-if-needed)
+          if [ -f "$dir/identities.json" ]; then args+=(--identities "$dir/identities.json"); fi
+          if [ "$RELEASE" != "true" ]; then args+=(--no-release); fi
+          bun scripts/deploy-control.ts "${args[@]}"
+
+      # Optional (platform ADR 0009): tell the platform dashboard about this deploy. It never fails the deploy.
+      # A new login first: the deploy can take longer than the federated token lives (a new disk image: 25 minutes).
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        if: vars.PLATFORM_DASHBOARD_URL != ''
+        continue-on-error: true
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Register with the platform dashboard
+        if: vars.PLATFORM_DASHBOARD_URL != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          PLATFORM_DASHBOARD_URL: ${{ vars.PLATFORM_DASHBOARD_URL }}
+          PLATFORM_DASHBOARD_AUDIENCE: ${{ vars.PLATFORM_DASHBOARD_AUDIENCE }}
+          PLATFORM_STATUS_KEY: ${{ secrets.PLATFORM_STATUS_KEY }}
+          # The URL that the deploy printed, else the variable SAND_POC_CONTROL_URL (https://<app>.<environment>.<region>.azurecontainerapps.io).
+          CONTROL_URL: ${{ steps.deploy.outputs.url || vars.SAND_POC_CONTROL_URL }}
+        run: |
+          if [ -z "$CONTROL_URL" ]; then
+            echo "::warning::no control plane URL (no deploy output and no variable SAND_POC_CONTROL_URL): not registered"
+            exit 0
+          fi
+          bun src/vendor/platform-status.ts register --product sand --url "$CONTROL_URL" \
+            --link "Repo=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --link "Release=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+
+      - name: Remove the profile
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sand-poc"

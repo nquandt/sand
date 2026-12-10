@@ -1,0 +1,299 @@
+# Agent host: sandboxes and sessions owned by an agent
+
+Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0). Accepted 2026-12-04. The decisions of the review are in section 12. Section 13 gives
+the settings, the admin path and the clarifications of the build. Cross-product decisions: platform
+[ADR 0006](https://github.com/nquandt/platform/blob/main/docs/adr/0006-private-work-is-the-person-shared-work-is-the-agent.md)
+and [ADR 0007](https://github.com/nquandt/platform/blob/main/docs/adr/0007-agent-plane-owns-agents.md), and
+platform `docs/agent-plane.md` (phase 1). Work items: AB#2 (bot session owner), AB#3 (inference funding).
+
+## 1. Goal
+
+A service with the app role `Sand.AgentHost` (Agent Plane) can create a sandbox and a chat session whose **owner is
+an agent identity** (`agent:<identity>`), not a person. People who talk to the agent are **actors**. Sand records
+each actor, but Agent Plane decides who may act.
+
+After this change:
+
+- Two people can send prompts to one agent session. Each prompt has its own author, and no personal credential is
+  used.
+- A person can no longer bind an agent identity to their own sandbox. The `--identity` CLI option is removed (section 9).
+
+Not in scope: pools (a later design), break-glass shells, retention release, A2A. They are in platform
+`docs/agent-plane.md` phase 5.
+
+## 2. What Sand has today
+
+| Fact | Where |
+| --- | --- |
+| Each `Caller` has a `user: User`, a person. | `src/control/service.ts:246` |
+| Sandboxes are keyed by `(user_id, sandbox_id)`. Sessions have `owner_user_id`. | `src/control/store.ts:315`, `src/control/sessions/store.ts:336` |
+| A service acts for a person (`via`). It cannot bind an agent identity, set `spec.env` or set `spec.egress`. | `docs/service-callers.md` rule 7 |
+| A person in an identity's `users` list binds it to their own sandbox. | `src/control/service.ts` `usableIdentity`, `boundIdentity` |
+| Prompts record `author` and `source`. | `src/control/sessions/store.ts:1146` |
+| The relay sends `x-sand-principal: agent:<identity>` for a sandbox with an identity, and `x-sand-user` for the person. | `docs/service-callers.md`, "Relay" |
+
+## 3. The owner is a principal
+
+Represent an agent owner as a **synthetic `User`** with `id = "agent:<identity>"` and `login = "agent:<identity>"`.
+An Entra object ID never has a colon, so the two kinds cannot collide. All the code that is keyed by the owner
+(sandboxes, sessions, tokens, labels, usage, the event feed) then works with no schema change.
+
+The risk is code that treats the owner as a person. Each of these paths must refuse or branch on an agent owner.
+The implementation must find them all. A test makes an agent owner and calls each path.
+
+| Path | For an agent owner |
+| --- | --- |
+| Admission (`isAllowedUser`, `SAND_ALLOWED_USERS`) | Not used. The host's configuration admits the identity (section 4). |
+| Provider logins (`credentials`), `/v1/logins/*` | Never a person's login. Inference: section 7. |
+| Git logins of the person | Not used. The identity's Git policy and its App are the only Git access (ADR 0005). |
+| Service grants (`service_grants`) | Not used. The host has no person grant. |
+| Person views: `/v1/sandboxes`, `/v1/sessions`, `/v1/stream` | A person never sees an agent-owned record in their own lists. |
+| Terminal, exec, file, attach, `sand pull` | Refused for everyone (break-glass is later). |
+| Personal project (`personalProject`) | One project for each agent owner, the same mechanism. |
+
+## 4. The host
+
+A new entry kind in `SAND_SERVICES`:
+
+```json
+[{ "appId": "<Agent Plane app ID>", "name": "agentplane", "modes": ["agent-host"],
+   "agentHost": { "identities": ["supply-dev", "platform-dev"] } }]
+```
+
+- Mode `agent-host` needs an app-only token with the role `Sand.AgentHost`. It has no person header and no person
+  grant.
+- `agentHost.identities` lists the identities in `SAND_IDENTITIES` that this host may own. `["*"]` allows all of
+  them. An identity in the list is no longer usable by a person (section 9).
+- The owner of each call is named by `x-sand-owner: agent:<identity>`. Sand checks that the identity is in the list.
+  A host sees and changes only the records whose owner is in its list and whose `via` is the host.
+- The paths are those of a service (`docs/service-callers.md`, "The paths a service can use"), with these changes:
+  - `POST /v1/sandboxes` must have `identity` equal to the owner's identity. Only the cloud backend is allowed (an
+    agent runs on no person's computer).
+  - `spec.env` and `spec.egress` stay refused.
+  - `GET /v1/repositories*` uses the identity's Git policy, not a person's login.
+
+## 5. The actor
+
+- Each command that changes a session must have `x-sand-actor: user:<object ID>` or `agent:<identity>` (an agent
+  that calls another agent). A missing or malformed header gets 400.
+- Commands: create, prompts (post, cancel, retry), interrupt, steer, answers to requests, configure.
+- Sand does not authorize the actor. Agent Plane did. Sand records it:
+  - `prompts.author` = the actor; `prompts.source` = `host:<appId>`.
+  - `session_participants`: one row for each actor with the role `actor`, the first time it acts.
+  - Events (`prompt.queued`, `request.resolved`): `actor`.
+  - Audit: `actor` = the actor principal, `owner` = the agent, `via` = the host.
+- **The actor of the current turn.** The session keeps the author of the running prompt. The relay sends it as
+  `x-sand-user` when it is a person (and leaves `x-sand-user` out for an agent actor). Thus Switchboard audits the
+  person behind an agent call (contract AB#10).
+
+## 6. The sandbox of an agent
+
+- The identity endpoint, the Azure forward and the gateway agent tokens check the host, not `canUse(identity, user)`:
+  the identity is still in the host's list, and the host is still in `SAND_SERVICES`.
+- `x-sand-principal` on the relay is `agent:<identity>`, as today.
+- The Git proxy uses the identity's Git policy. A commit trailer `On-behalf-of: <actor>` is AB#5, not this change.
+- When the sandbox is deleted, its sessions are archived, as today. Their events stay. This is the base of the
+  retention contract in phase 5.
+
+## 7. Inference (AB#3)
+
+An agent session must not use a person's model logins. Two options:
+
+1. **The agent identity pays (recommended).** The model provider accepts an Entra token, and the agent identity
+   has a role on the model resource (for example Azure OpenAI or Foundry). The control plane gets the token as for
+   the gateway agent tokens. No secret is stored. To check: whether the `omp` provider path of Sand can use an Entra
+   token for a model endpoint.
+2. **A login for the agent owner.** A credentials row with `user_id = "agent:<identity>"`. The host sets it through
+   a new host-only path. It is simpler to build, but it stores a secret for each agent.
+
+Phase 1 can start with option 2 behind a flag, if option 1 needs more work. Decide in review.
+
+## 8. Records and schema
+
+- No new columns for the owner. `user_id` and `owner_user_id` hold `agent:<identity>`.
+- `session_participants.role` gets the value `actor`.
+- Sessions get `turn_actor` (nullable), the author of the running prompt.
+- Additive and idempotent on SQLite, as the service change was.
+
+## 9. Agent identities and the CLI
+
+Agent identities are owned by Agent Plane. Sand does not offer a CLI option for binding one to a person's sandbox.
+The control plane refuses `identity` from a person for an identity in a host's list (403 `identity_hosted`).
+
+`sand list` and Sand web show the owner of each record. A person sees only their own records, so the column is
+"you" in phase 1. It becomes useful when break-glass access and pools come.
+
+## 10. Tests
+
+- A host creates an agent sandbox and session. Two actors prompt it. The prompts have their own authors, and the
+  participants table has both actors.
+- A host cannot name an identity outside its list, a person owner, or another host's records.
+- A person cannot see, read, prompt, attach to or exec in an agent-owned record. A person cannot bind a hosted
+  identity.
+- A command with no `x-sand-actor` gets 400.
+- The relay sends `x-sand-principal: agent:<identity>`, and `x-sand-user` is the person of the running prompt.
+- No path reads a person's credentials for an agent owner (section 3 table, one test for each row).
+- Removal of the identity from the host's list stops token requests and new commands at once.
+
+## 11. HTTP contract for the host
+
+The host uses the service paths (`docs/service-callers.md`, "The paths a service can use") with an app-only token
+that has the role `Sand.AgentHost`. These headers are on each call:
+
+| Header | Value |
+| --- | --- |
+| `x-sand-owner` | `agent:<identity>`. Required on each call. No `x-sand-on-behalf-of`. |
+| `x-sand-actor` | `user:<object ID>` or `agent:<agent id>`. Required on each call that changes a session or a sandbox. |
+| `x-sand-actor-name` | Optional. The display name of the actor, for the transcript and audit. At most 200 characters. |
+
+The calls that Agent Plane makes:
+
+1. `POST /v1/sessions` with `{ harness, backend: "cloud", sandbox: { new: {} }, prompt, title, labels,
+   clientRequestId, mcp?, instructions? }`. Sand makes the sandbox with `identity` = the owner's identity. The answer
+   is the session (with `currentSandboxId` when known). A retry with the same `clientRequestId` gets the same session.
+   The two optional fields (0.19.1 and later) are the sandbox layer of the new sandbox; with `sandboxId` each gets
+   400 `invalid`:
+   - `mcp: { servers?: { <name>: <entry> }, repository?: boolean }`: the MCP servers of the persona. The same shape
+     and rules as the `mcp` of `POST /v1/sandboxes` (docs/mcp.md, "A service"): no secrets, and a `gateway` entry
+     names a known gateway (else 400 `invalid`).
+   - `instructions: string`: extra instructions for the harness (the persona), at most 32 KiB in UTF-8 (else 400
+     `invalid`). Sand writes them between `<!-- sand:instructions:begin -->` and `<!-- sand:instructions:end -->` at
+     the end of `~/.omp/agent/AGENTS.md` (omp reads this user-scope context file at each session start) and
+     `~/.claude/CLAUDE.md` (claude's user memory). The rest of each file stays.
+
+   Sand keeps both with the sandbox. Each prepare writes them again: the create, each start, and new compute after a
+   retirement or a lost compute. The new sandbox gets the MCP step of every cloud sandbox: the platform layer, the
+   admin catalog (`SAND_MCP_SERVERS`, else each gateway with `default: true`) and `mcp.servers`. The credentials of an
+   agent sandbox are outside (the egress proxy adds its token), thus its gateway entries are written, and the relay
+   calls the gateway with `x-sand-principal: agent:<identity>` and the agent tokens of the gateway's `tokenResources`
+   (`x-switchboard-upstream-token`).
+2. `POST /v1/sessions/<id>/prompts` with `{ clientRequestId, content }`. The prompt `author` is the actor.
+3. `GET /v1/sessions/<id>/items?after=<seq>` (the transcript) and
+   `GET /v1/sessions/<id>/prompts/<pid>/wait?timeout=<s>` (the long poll). Each prompt item has its `author`.
+4. `GET /v1/sessions/<id>` and `PATCH /v1/sessions/<id>` (`archived`).
+
+The host never gets an `x-sand-owner` that is not in its `agentHost.identities`, and never a person owner.
+
+## 12. Decisions of the review (2026-12-04)
+
+1. Inference: **option 2 first.** An administrator signs in a provider login for the agent owner:
+   `sand admin agent-login <identity> <provider>` (the device flow of `sand login`, stored under
+   `agent:<identity>`). The administrator chooses the account; it should be a service account, not a person.
+   Option 1 (an Entra token for a model endpoint) comes later.
+2. The host makes only `chat` sessions at first.
+3. `basedOn` is not required at first. Prompts queue in order.
+4. The host may set labels with the prefix `agentplane.` only. Other prefixes get 400.
+5. The persona's Switchboard profile is not sent yet. It comes with AB#7.
+6. The CLI options `sand new --identity` and `sand agent --new --identity` are removed. The control plane refuses
+   `identity` from a person for an identity in a host's list (403 `identity_hosted`).
+
+## 13. As built
+
+Settings:
+
+- `SAND_SERVICES` takes an entry with `"modes": ["agent-host"]` and `"agentHost": { "identities": [...] }`. `["*"]`
+  means all identities of `SAND_IDENTITIES`. Such an entry has no other mode. It can have its own `relay` (section
+  14), but not a platform relay. Each identity has one host. The start stops when a host names an identity that is not in `SAND_IDENTITIES`, or when two hosts name one
+  identity.
+- The host's app needs the app role `Sand.AgentHost` (an app-only token). `scripts/deploy-control.ts` adds the role
+  to the Sand API app, and keeps an existing role.
+
+Admin path: `/v1/admin/agent-logins/<identity>` (GET), `/v1/admin/agent-logins/<identity>/<provider>` (PUT,
+DELETE), `/v1/admin/agent-logins/<identity>/<provider>/start` and `.../poll` (POST). Only an administrator. The
+identity must be in a host's list, else 404. The CLI is `sand admin agent-login <identity> <provider>`.
+
+Clarifications of the build:
+
+1. Refusals of the owner (`x-sand-owner` missing, a person, not in the host's list, or with
+   `x-sand-on-behalf-of`) get 403, with an audit row. A malformed `x-sand-actor` or `x-sand-actor-name` gets 400.
+   A call that changes something (not GET) with no `x-sand-actor` gets 400.
+2. `backend: "cloud"` names the cloud backend of the control plane. The name of the backend (for example `azure`)
+   is also accepted.
+3. `GET /v1/sessions/<id>/items?after=<seq>` gives the items after that sequence number, oldest first.
+4. The host can read the service event feed `GET /v1/events` with the role `Sand.AgentHost`.
+5. The sandbox token of an agent sandbox can use only `GET /v1/me` and `PUT` of its own sandbox record outside the
+   paths of the sandbox (gateway, relay, identity token, Git). No token for a child sandbox, no exec, no list.
+6. A Git provider login is refused for an agent owner. The Git proxy of an agent sandbox uses the Git policy of the
+   identity only.
+7. `sessions.turn_actor` is set when a prompt starts. The relay sends `x-sand-user` only while a prompt runs and
+   its actor is `user:<object ID>`.
+8. An actor row (`session_participants.role = 'actor'`) gives no read access to the session.
+
+## 14. The run tools and the policy of a run (R-12, R-15)
+
+Platform ADR 0013 makes a run of Agent Plane a typed call: the agent ends the run with the output tools of Agent
+Plane, and the persona sets what the agent can do with Git and pull requests. Sand gives two parts.
+
+### The run tools through the relay of the host (R-12)
+
+The `SAND_SERVICES` entry of the host can have its own relay:
+
+```json
+{ "appId": "<Agent Plane app>", "name": "agentplane", "modes": ["agent-host"],
+  "agentHost": { "identities": ["*"] },
+  "relay": { "url": "https://<Agent Plane host>/v1/run-tools", "audience": "api://<AGENTPLANE_CLIENT_ID>", "mcp": true } }
+```
+
+- Only the sandboxes of that host reach `/relay/agentplane/...`; a sandbox of a person, of a service or of another
+  host gets 403. A platform relay (`"platform": true`) is refused for a host.
+- With `"mcp": true` the relay is not written into each sandbox of the host. A session gets it only when its create
+  call names it: `mcp: { servers: { "<key>": { "gateway": "agentplane", "tools": ["*"] } } }`. Thus a conversation
+  of a person with an agent does not get the run tools.
+- The call goes to `https://<Agent Plane host>/v1/run-tools/mcp` with the token of Sand's managed identity for the
+  audience, `x-sand-session: <session ID>`, `x-sand-principal: agent:<identity>` and the other relay headers
+  ([service-callers.md](service-callers.md#relay)). Agent Plane finds the run by `x-sand-session` and checks that the
+  caller is `service:<app ID of Sand's managed identity>` (`AGENTPLANE_RUN_TOOLS_CALLER`).
+- The relay name is not also a name in `SAND_GATEWAYS`. With this relay Agent Plane sets
+  `AGENTPLANE_RUN_TOOLS_GATEWAY=agentplane` and needs no `SAND_GATEWAYS` entry for the run tools (before, the entry
+  `agentplane-runs` made the run tools a gateway that each sandbox could reach).
+
+### The policy of a run (R-15)
+
+The create call of a session with a new sandbox can carry `policy` ([git.md](git.md#the-policy-of-a-session)):
+
+```json
+{ "sandbox": { "new": {} },
+  "policy": { "git": "push-branch", "branchPrefix": "agent/<agent>/", "pullRequest": "draft" } }
+```
+
+Agent Plane computes the capabilities of the run (platform guard, then the identity's Git policy, then the agent
+definition, then the persona, then the profile; each level only narrows) and sends the result:
+
+| Capability of the run | `policy` |
+|---|---|
+| `git: none` | `git: "none"` (and no `repos`: a clone is refused) |
+| `git: read` | `git: "read"` |
+| `git: push-branch` | `git: "push-branch"`, `branchPrefix: "agent/<agent>/"` |
+| `pullRequest: none`, `draft`, `open` | `pullRequest`, the same value |
+
+Sand cannot widen the policy: the repository list of the deployment, the protected branches and the Git policy of
+the identity still apply. A sandbox keeps its policy for its life (also when its session is archived); `GET` of the
+session shows it as `policy`. Agent Plane also leaves out the MCP servers that the persona does not need.
+
+### One identity for the agent and for the caller of Agent Plane
+
+An agent identity can be the same managed identity as a service that calls Agent Plane (owner decision of
+2026-12-09: for testing, the agent identity `footing` is the managed identity of the Footing service, `<footing-id>`
+in these examples). The steps: [agent-identity.md](agent-identity.md#a-managed-identity-as-an-agent-identity).
+Sand does not need two principals:
+
+- Sand sees the identity only as an agent identity of `SAND_IDENTITIES`. Footing calls Agent Plane, not Sand, so it
+  has no `SAND_SERVICES` entry. (An app ID can be an agent identity or a service of Sand, not both: the start stops.)
+- The relay sends `x-sand-principal: agent:<identity>`, and Agent Plane's caller check is on Sand's own managed
+  identity. Neither compares the agent identity with a service caller.
+- The Git policy of the identity is the same for each persona that uses it. Thus the `reader` persona is read-only
+  only because of the run's `policy` (`git: "read"`, `pullRequest: "none"`): the Git proxy checks it before the
+  identity's Git policy and before the installation token, and the relay refuses the pull-request and
+  content-write tools. Agent Plane must send `policy` for each run of such an identity.
+- A sandbox with the identity can get tokens of it for other APIs (the identity token path; never Sand's own API).
+  With a shared identity that would include the API of Agent Plane as the Footing service: a `reader` sandbox could
+  start runs as Footing. Close it with the token audience rule
+  ([agent-identity.md](agent-identity.md#token-audiences)):
+  - for each sandbox, the deploy profile `"tokenAudienceDeny": ["api://<AGENTPLANE_CLIENT_ID>", "api://<FOOTING_CLIENT_ID>"]`
+    (`SAND_TOKEN_AUDIENCE_DENY`; an example: the app IDs of the API apps of Agent Plane and Footing in your tenant).
+    `api://<app ID>` also covers the bare app ID; add any other identifier URI of the app;
+  - or, narrower, `tokenAudiences.allow` on the identity `footing` in `SAND_IDENTITIES`: only the audiences its agents
+    need.
+  A refusal is `403 token_audience` and an audit row `token.refused`. A separate identity for production is still
+  the clean split; Agent Plane can also refuse a token of an agent identity as a service caller.
+

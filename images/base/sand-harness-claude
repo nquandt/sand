@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Start Claude Code in the workspace. Continue the last session if one exists.
+set -euo pipefail
+. /usr/local/bin/sand-workdir
+args=(claude)
+# Claude Code keeps the sessions of a folder in a folder with "-" for each "/".
+if compgen -G "$HOME/.claude/projects/${PWD//\//-}/*.jsonl" >/dev/null; then
+  args+=(--continue)
+fi
+exec "${args[@]}" "$@"

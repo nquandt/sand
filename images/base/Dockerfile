@@ -1,0 +1,229 @@
+# The base image for sand sandboxes. Build from the repository root:
+#   docker build -f images/base/Dockerfile -t sand-base .
+# It has a non-root user, Git, a session keeper (sand-session), the connection
+# program (sand-link) and the agent harnesses.
+# sand-link: the connection program (iroh). See link/src/main.rs.
+FROM rust:1-bookworm AS link
+WORKDIR /src
+COPY link/Cargo.toml link/Cargo.lock ./
+COPY link/src ./src
+RUN cargo build --release --locked && cp target/release/sand-link /usr/local/bin/sand-link
+
+# sand-iroh: the TCP tunnel through the relay of the VNet (docs/docker-design.md, "The tunnel through a relay in the
+# VNet (design)"; tools/sand-iroh). The pin is the locked source: Cargo.toml pins iroh =1.6.0 (the version of the
+# relay), Cargo.lock pins each crate with its checksum, and --locked refuses any other.
+FROM rust:1-bookworm AS iroh
+WORKDIR /src
+COPY tools/sand-iroh/Cargo.toml tools/sand-iroh/Cargo.lock ./
+COPY tools/sand-iroh/src ./src
+RUN cargo build --release --locked && cp target/release/sand-iroh /usr/local/bin/sand-iroh
+
+# sand-bridge: the chat bridge, one compiled file. See src/bridge/main.ts.
+FROM oven/bun:1.3.14 AS bridge
+WORKDIR /src
+COPY package.json bun.lock ./
+COPY packages/contract/package.json ./packages/contract/package.json
+COPY packages/client-core/package.json ./packages/client-core/package.json
+COPY packages/ui-session/package.json ./packages/ui-session/package.json
+COPY apps/sand-web/package.json ./apps/sand-web/package.json
+COPY packages/entra/package.json ./packages/entra/package.json
+COPY packages/handoff/package.json ./packages/handoff/package.json
+COPY packages/repo-key/package.json ./packages/repo-key/package.json
+RUN bun install --frozen-lockfile --production --ignore-scripts --filter sand
+COPY src ./src
+COPY packages/repo-key/src ./packages/repo-key/src
+RUN bun build --compile --target=bun-linux-x64-baseline src/bridge/main.ts --outfile /usr/local/bin/sand-bridge
+# sand-docker-broker: the Docker Engine API of a sandbox (docs/docker-design.md). Only the broker container of a
+# Docker sandbox runs it; the sandbox itself has the Docker CLI with DOCKER_HOST at the broker.
+RUN bun build --compile --target=bun-linux-x64-baseline src/docker-broker/broker.ts --outfile /usr/local/bin/sand-docker-broker
+# sand-docker-ports: the port forwarder in a Docker sandbox. It listens on 127.0.0.1:<host port> for each published
+# port of a container of the agent, so `localhost:5432` works in the sandbox, and it is the router of the names
+# (http(s)://<name>.sand.localhost on ports 80 and 443). The sandbox container starts it.
+RUN bun build --compile --target=bun-linux-x64-baseline src/docker-broker/forwarder.ts --outfile /usr/local/bin/sand-docker-ports
+# sand-docker-tunnel: the Docker tunnel client of a cloud sandbox (docs/docker-design.md, section 4). It is also the port
+# forwarder there (it uses forwarder.ts, thus it is compiled). The control plane starts it.
+RUN bun build --compile --target=bun-linux-x64-baseline src/docker-host/tunnel.ts --outfile /usr/local/bin/sand-docker-tunnel
+
+FROM ubuntu:24.04 AS build
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY images/base/sand-session.c /src/sand-session.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/sand-session /src/sand-session.c
+
+FROM ubuntu:24.04
+
+ARG OMP_VERSION=18.22.2
+ARG OMP_SHA256=80a692c5adb9c71124bb11e77bd7edb3cf8fbbab6980db3206dcb6a4cb2905b5
+
+# python3: the Python backend of the omp tool "eval". libicu74: .NET needs ICU for globalization.
+# The toolchains of a project (for example the .NET SDK) are not in the image.
+# libnss-myhostname: each name that ends with .localhost is 127.0.0.1 and ::1 for each program that uses the C
+# library (curl, .NET, Node, Python, Git), so https://<name>.sand.localhost reaches the router of the names in the
+# sandbox (docs/docker-design.md, "Slice 3b: HTTPS names"). openssl: the certificates of the names.
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        dtach \
+        git \
+        iptables \
+        jq \
+        less \
+        libicu74 \
+        libnss-myhostname \
+        openssh-client \
+        openssh-server \
+        openssl \
+        procps \
+        python3 \
+        ripgrep \
+        sudo \
+        unzip \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
+    && sed -i -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf \
+    && grep -q '^hosts: files myhostname dns$' /etc/nsswitch.conf
+
+# The SSH service of "sand code" runs as the user sand on 127.0.0.1 (see sand-link-start).
+# The image has no host key: each sandbox makes its own key in /state.
+
+# The Azure CLI, from the package repository of Microsoft. A sandbox with an agent
+# identity uses it (see docs/agent-identity.md).
+RUN curl --fail --silent --show-error --location --retry 3 https://packages.microsoft.com/keys/microsoft.asc \
+        --output /etc/apt/keyrings/microsoft.asc \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ noble main" \
+        > /etc/apt/sources.list.d/azure-cli.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends azure-cli \
+    && rm -rf /var/lib/apt/lists/* \
+    && az version --output none
+
+# OMP (oh-my-pi), with a fixed version and checksum.
+RUN curl --fail --location --retry 3 \
+        "https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/omp-linux-x64" \
+        --output /usr/local/bin/omp \
+    && echo "${OMP_SHA256}  /usr/local/bin/omp" | sha256sum --check --strict \
+    && chmod 0755 /usr/local/bin/omp \
+    && omp --version
+
+# Bun, with a fixed version and checksum. The egress proxy of a Docker sandbox with the
+# credentials outside runs on it, in a separate container (see docs/agent-identity.md).
+ARG BUN_VERSION=1.3.14
+ARG BUN_SHA256=a063908ae08b7852ca10939bbdc6ceed3ddabce8fb9402dce83d65d73b36e6c7
+RUN curl --fail --location --retry 3 \
+        "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64-baseline.zip" \
+        --output /tmp/bun.zip \
+    && echo "${BUN_SHA256}  /tmp/bun.zip" | sha256sum --check --strict \
+    && unzip -q -j /tmp/bun.zip '*/bun' -d /usr/local/bin \
+    && rm /tmp/bun.zip \
+    && chmod 0755 /usr/local/bin/bun \
+    && bun --version
+
+# mise, with a fixed version and checksum. It installs the toolchains of a project (for example
+# the .NET SDK) in the home folder on /state, with no sudo. See the skill sand-tools (src/client/handoff.ts).
+ARG MISE_VERSION=2026.11.5
+ARG MISE_SHA256=7a5b051d6f17d335c502f8047a5175cf3103f347d91942771c60da4e302ebcb0
+RUN curl --fail --location --retry 3 \
+        "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-x64" \
+        --output /usr/local/bin/mise \
+    && echo "${MISE_SHA256}  /usr/local/bin/mise" | sha256sum --check --strict \
+    && chmod 0755 /usr/local/bin/mise \
+    && mise --version
+
+# The Docker CLI and the Compose plugin, with fixed versions and checksums. DOCKER_HOST points to the Docker broker of
+# the sandbox (docs/docker-design.md). No buildx: a build uses the classic builder, whose steps the broker puts on the
+# sandbox network (the egress of the sandbox).
+# The engine (dockerd, containerd, runc; and iptables above) is for the Docker host sandbox of a cloud sandbox
+# (docs/docker-design.md, section 4): the same image, thus one disk image. Nothing starts it in an agent sandbox.
+ARG DOCKER_CLI_VERSION=29.10.1
+ARG DOCKER_CLI_SHA256=061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962
+ARG DOCKER_COMPOSE_VERSION=5.8.1
+ARG DOCKER_COMPOSE_SHA256=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+RUN curl --fail --location --retry 3 \
+        "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+        --output /tmp/docker.tgz \
+    && echo "${DOCKER_CLI_SHA256}  /tmp/docker.tgz" | sha256sum --check --strict \
+    && tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 \
+    && rm /tmp/docker.tgz \
+    && chmod 0755 /usr/local/bin/docker /usr/local/bin/dockerd /usr/local/bin/containerd /usr/local/bin/runc \
+    && mkdir -p /usr/local/lib/docker/cli-plugins \
+    && curl --fail --location --retry 3 \
+        "https://github.com/docker/compose/releases/download/v${DOCKER_COMPOSE_VERSION}/docker-compose-linux-x86_64" \
+        --output /usr/local/lib/docker/cli-plugins/docker-compose \
+    && echo "${DOCKER_COMPOSE_SHA256}  /usr/local/lib/docker/cli-plugins/docker-compose" | sha256sum --check --strict \
+    && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
+    && docker --version \
+    && dockerd --version \
+    && docker compose version
+
+# Claude Code, from the official installer. The program goes to /usr/local/bin,
+# because the home folder is on the /state volume.
+RUN export HOME=/opt/claude-install \
+    && mkdir -p "$HOME" \
+    && curl --fail --silent --show-error --location https://claude.ai/install.sh | bash \
+    && cp --dereference "$HOME/.local/bin/claude" /usr/local/bin/claude \
+    && chmod 0755 /usr/local/bin/claude \
+    && rm -rf "$HOME" \
+    && claude --version
+ENV DISABLE_AUTOUPDATER=1
+
+# One non-root user. Its home folder is in /state, thus the harness data
+# (sessions, logins) stays when the container stops or moves.
+RUN userdel --remove ubuntu \
+    && useradd --uid 1000 --create-home --home-dir /state/home --shell /bin/bash sand \
+    && echo 'sand ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/sand \
+    && chmod 0440 /etc/sudoers.d/sand \
+    && mkdir -p /workspace /state/sand \
+    && chown -R sand:sand /workspace /state
+
+# The recipe number of the image (IMAGE_VERSION in src/version.ts). "sand image build" gives it.
+ARG SAND_IMAGE_VERSION=0
+LABEL sand.image.version="${SAND_IMAGE_VERSION}"
+RUN echo "${SAND_IMAGE_VERSION}" > /etc/sand-image
+
+COPY --from=build /usr/local/bin/sand-session /usr/local/bin/sand-session
+COPY --from=link /usr/local/bin/sand-link /usr/local/bin/sand-link
+COPY --from=iroh /usr/local/bin/sand-iroh /usr/local/bin/sand-iroh
+COPY --from=bridge /usr/local/bin/sand-bridge /usr/local/bin/sand-bridge
+COPY --from=bridge /usr/local/bin/sand-docker-broker /usr/local/bin/sand-docker-broker
+COPY --from=bridge /usr/local/bin/sand-docker-ports /usr/local/bin/sand-docker-ports
+COPY --from=bridge /usr/local/bin/sand-docker-tunnel /usr/local/bin/sand-docker-tunnel
+COPY images/base/sand-harness-omp images/base/sand-harness-claude images/base/sand-workdir images/base/sand-link-start images/base/sand-bridge-start /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/sand-session /usr/local/bin/sand-link-start /usr/local/bin/sand-harness-omp /usr/local/bin/sand-harness-claude \
+        /usr/local/bin/sand-bridge /usr/local/bin/sand-bridge-start /usr/local/bin/sand-docker-broker /usr/local/bin/sand-docker-ports \
+        /usr/local/bin/sand-docker-tunnel /usr/local/bin/sand-iroh \
+    && mkdir -p /state/sand/bridge /state/sand/programs && chown sand:sand /state/sand/bridge /state/sand/programs
+# The egress proxy of a Docker sandbox with the credentials outside. Only the proxy container runs it.
+COPY src/proxy/proxy.ts /usr/local/lib/sand/proxy.ts
+# The byte bridge of the Docker tunnel in the Docker host sandbox (docs/docker-design.md, section 4; sand-docker-dial
+# runs it). The client in the agent sandbox is sand-docker-tunnel (above).
+COPY src/docker-host/dial.ts /usr/local/lib/sand/docker-dial.ts
+COPY images/base/sand-docker-dial /usr/local/bin/sand-docker-dial
+RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts \
+    && chmod 0755 /usr/local/bin/sand-docker-dial
+
+# Each shell loads /etc/sand-env: a login shell, an interactive shell, and a
+# Bash script (BASH_ENV). /usr/local/bin/az loads it for the Azure CLI.
+COPY images/base/sand-env /etc/sand-env
+COPY images/base/sand-az /usr/local/bin/az
+RUN chmod 0644 /etc/sand-env && chmod 0755 /usr/local/bin/az \
+    && echo '. /etc/sand-env' > /etc/profile.d/sand-env.sh \
+    && echo '. /etc/sand-env' >> /etc/bash.bashrc
+
+# The shims of mise are on the PATH, thus each process finds the tools, also with no shell.
+# mise trusts the config files of the repositories in /workspace: the agent cloned them.
+# The version of mise comes from the image: mise shows no update warning.
+ENV HOME=/state/home \
+    LANG=C.UTF-8 \
+    BASH_ENV=/etc/sand-env \
+    MISE_TRUSTED_CONFIG_PATHS=/workspace \
+    MISE_DISABLE_UPDATE_WARNING=1 \
+    PATH=/state/home/.local/bin:/state/home/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+USER sand
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
