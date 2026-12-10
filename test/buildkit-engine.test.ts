@@ -221,6 +221,23 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.b)).toEqual({ code: 0, out: "", err: "" });
   }, 60_000);
 
+  test("DEBUG", async () => {
+    for (const args of [
+      ["buildx", "ls"],
+      ["buildx", "build", "--progress", "plain", "."],
+      ["build", "--progress", "plain", "."],
+      ["builder", "build", "--progress", "plain", "."],
+    ]) {
+      const r = await run(["docker", "--debug", ...args], client.a, join(dir, "plain"));
+      console.log(`== docker ${args.join(" ")}: ${r.code}
+${r.out}
+${r.err.split("
+").filter((l) => !/unimplemented call|commandconn: starting/.test(l)).slice(0, 25).join("
+")}`);
+    }
+    console.log(await run(["sh", "-c", "docker version; cat $HOME/.docker/config.json; ls -la $HOME/.docker $HOME/.docker/buildx; cat $HOME/.docker/buildx/current"], client.a));
+  }, 300_000);
+
   test("docker build: a cache mount, a heredoc, COPY --link and stages; docker images shows the short name; docker run", async () => {
     const built = await docker("a", ["build", "--progress", "plain", "-t", `bk-features-${id}`, "."], join(dir, "features"));
     expect(built.code, built.err).toBe(0);
