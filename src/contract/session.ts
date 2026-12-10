@@ -622,9 +622,10 @@ export const CreateSessionBody = z.object({
       /** 0.20.0: opaque labels of the new sandbox (the rules of session labels). With `from`, they replace its labels. */
       labels: CallerLabels.optional(),
       /**
-       * 0.24.0: the feed selection of the new sandbox (docs/package-feeds.md, section 5.2): names of the catalog, added
-       * to the feeds with `default: true`. `defaultFeeds: false` leaves out the defaults. With `from`, they replace its
-       * selection.
+       * 0.24.0, deprecated (removed in the next release): the feed selection of the new sandbox
+       * (docs/package-feeds.md, section 5.2). It changes only the public feeds: names of the catalog are added to the
+       * public feeds with `default: true`, and `defaultFeeds: false` leaves out those defaults. A feed with a credential
+       * needs no selection. With `from`, they replace its selection.
        */
       feeds: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/)).max(50).optional(),
       defaultFeeds: z.boolean().optional(),

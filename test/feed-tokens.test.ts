@@ -215,7 +215,7 @@ describe("the agent and shared sources in /feeds/forward", () => {
     ]);
     const refused = await forward(sandbox, "/contoso/build/_packaging/agents/nuget/v3/index.json");
     expect(refused.status).toBe(403);
-    expect(await refused.text()).toContain("sand: This sandbox has no package feed");
+    expect(await refused.text()).toContain('sand: This sandbox does not get the package feed "agent-feed" (an agent credential serves only a sandbox on the cloud backend)');
     expect((await forward(sandbox, "/contoso/build/_packaging/shared/npm/registry/x")).status).toBe(200);
     expect(seen.map((item) => item.authorization)).toEqual([`Basic ${Buffer.from("machine:value-of-feed-shared").toString("base64")}`]);
   });
@@ -223,12 +223,15 @@ describe("the agent and shared sources in /feeds/forward", () => {
   test("a person's sandbox never uses an agent credential", async () => {
     const answer = await service.fetch(new Request("http://control.test/v1/sandboxes", {
       method: "POST", headers: { authorization: "Bearer alice", "content-type": "application/json" },
-      body: JSON.stringify({ name: "mine", spec: { feeds: { names: ["agent-feed", "shared-feed"], defaults: false } } }),
+      body: JSON.stringify({ name: "mine" }),
     }));
     const id = ((await answer.json()) as { sandbox: { sandboxId: string } }).sandbox.sandboxId;
     const { feeds, leftOut } = await feedsOf((await store.getSandbox("id-alice", id))!);
     expect(feeds.map((feed) => feed.entry.name)).toEqual(["shared-feed"]);
-    expect(leftOut).toEqual([{ name: "agent-feed", reason: "the feed has no credential for a person's sandbox" }]);
+    expect(leftOut).toEqual([
+      { name: "agent-feed", reason: "the feed has no credential for a person's sandbox" },
+      { name: "agent-secret", reason: "the feed has no credential for a person's sandbox" },
+    ]);
   });
 
   test("a credential that fails is a 502 sand: text with no value and no source detail", async () => {

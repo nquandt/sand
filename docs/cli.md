@@ -36,9 +36,10 @@ Usage:
                                            backend; open). deny: only the control plane.
                                            allow-list: also each --allow-host (a name, or
                                            *.<domain>). Azure: open or deny.
-                                           --feed: a package feed of the control plane's
-                                           catalog, with the feeds of the profile and the
-                                           defaults (--no-default-feeds: not the defaults).
+                                           --feed, --no-default-feeds: deprecated (removed in
+                                           the next release); they change only the public
+                                           feeds. A sandbox gets the feeds with a credential
+                                           that it may use without them.
                                            --approval needs a control plane and --harness omp; without a prompt it creates the chat session.
                                            --profile: the defaults of a profile (default: the
                                            profile of "sand profile use"). --mcp: one more MCP server.

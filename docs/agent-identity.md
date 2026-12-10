@@ -304,7 +304,8 @@ The variable `SAND_IDENTITIES` of the control plane holds JSON:
   is a managed identity of the control plane, not a GitHub App. An Entra agent identity cannot be a user of an
   Azure DevOps organization. See section 6 of `azure-devops-design.md`.
 - `feeds` (optional): the names of the package feeds of `SAND_FEEDS` with a credential that a sandbox of the
-  identity can use (at most 50; see [package-feeds.md](package-feeds.md), section 5.2). Absent: no feed with a
+  identity gets (at most 50; see [package-feeds.md](package-feeds.md), section 5.2). No selection is needed: each
+  sandbox of the identity gets them, narrowed only by `policy.feeds` of its session. Absent: no feed with a
   credential; public feeds still apply. A name that `SAND_FEEDS` does not have stops the start of the control plane.
   A feed with `credential.agent` (`managedIdentity` or `secret`) serves only a sandbox of the identity on the cloud
   backend; on Docker the feed uses its `shared` secret, if any, or is left out.

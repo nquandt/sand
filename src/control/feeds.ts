@@ -1,7 +1,7 @@
 /**
  * The feed catalog of the deployment (SAND_FEEDS, deploy key `feeds`) and the effective set of a sandbox
  * (docs/package-feeds.md, sections 5.1 and 5.2). A feed is a credentialed route: an egress rule (host, path prefix,
- * GET and HEAD) and a credential source. A public feed has no route: only egress hosts.
+ * every method; the control plane forwards GET and HEAD) and a credential source. A public feed has no route: only egress hosts.
  *
  * The catalog holds no secret. The control plane does not start if an entry is not valid, or if two entries match the
  * same host and path.
@@ -268,7 +268,10 @@ export function catalogView(catalog: FeedCatalog): CatalogFeedView[] {
   }));
 }
 
-/** The selection of a sandbox with none recorded: the defaults. */
+/**
+ * The selection of a sandbox with none recorded: the public feeds with `default: true`. Deprecated, removed in the next release
+ * (docs/package-feeds.md, section 5.2): the selection affects only public feeds.
+ */
 export const DEFAULT_SELECTION: FeedSelection = { names: [], defaults: true };
 
 /** The names of a selection that the catalog does not have. */
@@ -290,10 +293,16 @@ export interface EffectiveFeed {
 }
 
 /**
- * The effective set of a sandbox (docs/package-feeds.md, section 5.2). Each level only narrows: the catalog, then the
- * identity (agent sandboxes), then the selection, then the policy of the session. The credential follows the owner of
- * the work: a person's sandbox uses `person`, else `shared`, never `agent`; an agent sandbox uses `agent` (cloud only),
- * else `shared`. A public feed needs no credential, and `identities[].feeds` does not limit it.
+ * The effective set of a sandbox (docs/package-feeds.md, section 5.2). Each level only narrows.
+ *
+ * - A feed with a credential: every such feed of the catalog whose credential the owner of the work can use. A
+ *   person's sandbox uses `person`, else `shared`, never `agent`. An agent sandbox gets only the feeds that its identity
+ *   names in `identities[].feeds`, with `agent` (cloud only), else `shared`. There is no selection: the feed only
+ *   makes authentication possible, and the project names the feed in its own client settings.
+ * - A public feed (no credential, egress hosts only): the feeds with `default: true`. The deprecated selection (0.24.0:
+ *   the profile's `feeds`, `--feed`, `--no-default-feeds`) still adds or removes public feeds for one release, and has
+ *   no effect on the feeds with a credential.
+ * - Then the policy of the session narrows both (`[]`: none; null: no limit).
  */
 export function effectiveFeeds(
   catalog: FeedCatalog,
@@ -304,7 +313,6 @@ export function effectiveFeeds(
   unserved: (credential: Exclude<FeedCredentialUse, { owner: "public" }>) => string | null = () => null,
 ): { feeds: EffectiveFeed[]; leftOut: FeedLeftOut[] } {
   const chosen = selection ?? DEFAULT_SELECTION;
-  const names = [...new Set([...chosen.names, ...(chosen.defaults ? [...catalog.values()].filter((entry) => entry.default).map((entry) => entry.name) : [])])];
   const feeds: EffectiveFeed[] = [];
   const leftOut: FeedLeftOut[] = [];
   const add = (entry: FeedEntry, credential: Exclude<FeedCredentialUse, { owner: "public" }>) => {
@@ -312,32 +320,35 @@ export function effectiveFeeds(
     if (reason === null) feeds.push({ entry, credential });
     else leftOut.push({ name: entry.name, reason });
   };
-  for (const name of names) {
-    const entry = catalog.get(name);
-    if (!entry) {
-      leftOut.push({ name, reason: "not in the catalog of the deployment" });
+  // A name of the deprecated selection that the catalog does not have (a catalog can change after the create).
+  for (const name of chosen.names) if (!catalog.has(name)) leftOut.push({ name, reason: "not in the catalog of the deployment" });
+  for (const entry of catalog.values()) {
+    const name = entry.name;
+    if (entry.public) {
+      // A public feed opens egress hosts only: `default: true`, or (deprecated) the selection.
+      if (!((chosen.defaults && entry.default) || chosen.names.includes(name))) continue;
+      if (policy && !policy.includes(name)) leftOut.push({ name, reason: "the policy of the session does not name it" });
+      else feeds.push({ entry, credential: { owner: "public" } });
+      continue;
+    }
+    const credential = entry.credential!;
+    if (!owner.agent) {
+      if (!credential.person && !credential.shared) {
+        leftOut.push({ name, reason: "the feed has no credential for a person's sandbox" });
+        continue;
+      }
+    } else if (!(owner.agent.feeds ?? []).includes(name)) {
+      leftOut.push({ name, reason: `the identity "${owner.agent.identity}" does not name it in "feeds"` });
       continue;
     }
     if (policy && !policy.includes(name)) {
       leftOut.push({ name, reason: "the policy of the session does not name it" });
       continue;
     }
-    if (entry.public) {
-      feeds.push({ entry, credential: { owner: "public" } });
-      continue;
-    }
-    const credential = entry.credential!;
     if (!owner.agent) {
       if (credential.person) add(entry, { owner: "person", source: credential.person });
-      else if (credential.shared) add(entry, { owner: "shared", source: "secret" });
-      else leftOut.push({ name, reason: "the feed has no credential for a person's sandbox" });
-      continue;
-    }
-    if (!(owner.agent.feeds ?? []).includes(name)) {
-      leftOut.push({ name, reason: `the identity "${owner.agent.identity}" does not name it in "feeds"` });
-      continue;
-    }
-    if (credential.agent && owner.cloud) {
+      else add(entry, { owner: "shared", source: "secret" });
+    } else if (credential.agent && owner.cloud) {
       add(entry, { owner: "agent", source: "managedIdentity" in credential.agent ? "managedIdentity" : "secret" });
     } else if (credential.shared) {
       add(entry, { owner: "shared", source: "secret" });
@@ -360,14 +371,47 @@ function egressHostsOf(feed: EffectiveFeed): string[] {
   return feed.credential.owner === "public" ? [feed.entry.host, ...feed.entry.contentHosts] : [...feed.entry.contentHosts];
 }
 
-/** The methods of a feed route: read only (docs/package-feeds.md, section 4.1). */
+/**
+ * The methods that the control plane forwards on a feed route: read only (docs/package-feeds.md, section 4.1). The
+ * egress rule sends every method to the control plane, which answers the others itself (`405`, audited).
+ */
 export const FEED_METHODS = ["GET", "HEAD"] as const;
 
-/** The routes of the effective set: one for each prefix of each feed with a credential. No header, no token. */
+/**
+ * The methods that the control plane forwards for this feed. Today read only for each feed; slice 7 (`access:
+ * "publish"`) adds the write methods here for a feed that allows them.
+ */
+export function feedMethods(_entry: FeedEntry): readonly string[] {
+  return FEED_METHODS;
+}
+
+/**
+ * The routes of the effective set: one for each prefix of each feed with a credential. No header, no token. The egress
+ * rule matches every method; `methods` are the methods that the control plane forwards (the others get a `sand:` 405).
+ */
 export function feedRoutes(feeds: EffectiveFeed[]): { feed: string; host: string; path: string; methods: string[] }[] {
   return feeds.flatMap((feed) =>
-    feed.credential.owner === "public" ? [] : feed.entry.prefixes.map((prefix) => ({ feed: feed.entry.name, host: feed.entry.host, path: `${prefix}*`, methods: [...FEED_METHODS] })),
+    feed.credential.owner === "public" ? [] : feed.entry.prefixes.map((prefix) => ({ feed: feed.entry.name, host: feed.entry.host, path: `${prefix}*`, methods: [...feedMethods(feed.entry)] })),
   );
+}
+
+/**
+ * The refusal routes: each prefix of each feed with a credential in the catalog that is not in the effective set. The
+ * egress sends a request there to the control plane too, which answers a `sand:` 403 (audited), so that the client never
+ * gets the uncredentialed 401 of the feed service. A public feed has none: its host is not a route.
+ */
+export function feedRefusalRoutes(catalog: FeedCatalog, feeds: EffectiveFeed[]): { feed: string; host: string; path: string }[] {
+  const inSet = new Set(feeds.map((feed) => feed.entry.name));
+  return [...catalog.values()].flatMap((entry) =>
+    entry.public || inSet.has(entry.name) ? [] : entry.prefixes.map((prefix) => ({ feed: entry.name, host: entry.host, path: `${prefix}*` })),
+  );
+}
+
+/** The catalog feed (with a credential) for an original host and path, or null: the same match as `feedFor`. */
+export function catalogFeedFor(catalog: FeedCatalog, host: string, path: string): FeedEntry | null {
+  const name = host.toLowerCase().replace(/:443$/, "").replace(/\.$/, "");
+  const lower = path.toLowerCase();
+  return [...catalog.values()].find((entry) => !entry.public && entry.host === name && entry.prefixes.some((prefix) => lower.startsWith(prefix.toLowerCase()))) ?? null;
 }
 
 /**

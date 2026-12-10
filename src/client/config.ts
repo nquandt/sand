@@ -59,7 +59,10 @@ export interface SandProfile {
   env?: Record<string, string>;
   /** MCP entries (docs/mcp.md). */
   mcpServers?: Record<string, unknown>;
-  /** Feed names of the catalog of the control plane (docs/package-feeds.md): added to the defaults of "sand new". */
+  /**
+   * Deprecated (removed in the next release): feed names of the catalog of the control plane (docs/package-feeds.md).
+   * They change only the public feeds of "sand new"; a sandbox gets the feeds with a credential without them.
+   */
   feeds?: string[];
 }
 

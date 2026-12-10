@@ -156,7 +156,7 @@ This is a sand sandbox. Git goes through the sand proxy with the GitHub login of
 - Before a commit, run \`cat ~/.sand/git-identity-warning\`. If it is not empty, tell the user its text before you commit. Do not invent a Git identity, and do not commit as a placeholder identity without telling the user.
 - If a push fails (the Git host or the proxy refuses it, for example for a change in \`.github/workflows\`), do not try to go around the refusal. Commit the work, run \`sand-handoff\` in the repository, and give its full output to the engineer. The skill \`sand-handoff\` has the procedure.
 - If a tool of the project is missing (for example \`dotnet\`, \`node\`, or \`go\`), install it with \`mise\`. The skill \`sand-tools\` has the procedure.
-- Package feeds (NuGet, npm, and others) come through Sand: a restore or an install uses the real feed URL with no credential, and Sand adds the credential outside the sandbox. Never look for a token or a PAT, and never put one in \`nuget.config\`, \`.npmrc\`, or an environment variable. If a feed is refused (a message that starts with \`sand:\`), give the message to the user. Do not try another way to reach the feed.
+- Package feeds (NuGet, npm, and others): use the project's own feed settings (its \`nuget.config\` or \`.npmrc\`) with the real feed URLs and no credential. Sand adds the credential outside the sandbox. Never look for a token or a PAT, and never put one in \`nuget.config\`, \`.npmrc\`, or an environment variable. If a feed is refused (a message that starts with \`sand:\`), give the message to the user. Do not try another way to reach the feed.
 <!-- sand:end -->
 `;
 

@@ -207,6 +207,32 @@ async function az(args: string[], options: { allowFailure?: boolean; input?: str
 
 const step = (text: string) => console.log(`\n== ${text}`);
 
+/**
+ * In GitHub Actions with an OIDC login (azure/login; the workflow gives SAND_LOGIN_CLIENT_ID and SAND_LOGIN_TENANT_ID): a new login with a new federated assertion, as azure/login does.
+ * The assertion lives about 5 minutes (AADSTS700024), so after a long step (a disk image: 10 to 25 minutes) the Azure
+ * CLI cannot get a token for a resource that it has no cached token for. Elsewhere (a person's computer) nothing
+ * happens. A failure is a warning: the cached tokens can still serve. Nothing is printed of the token or the IDs.
+ */
+async function githubRelogin(): Promise<void> {
+  const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const request = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  const clientId = process.env.SAND_LOGIN_CLIENT_ID;
+  const tenant = process.env.SAND_LOGIN_TENANT_ID;
+  if (!url || !request || !clientId || !tenant) return;
+  try {
+    const answer = await fetch(`${url}&audience=${encodeURIComponent("api://AzureADTokenExchange")}`, { headers: { authorization: `Bearer ${request}` } });
+    if (!answer.ok) throw new Error(`the GitHub token request gave HTTP ${answer.status}`);
+    const assertion = ((await answer.json()) as { value?: string }).value;
+    if (!assertion) throw new Error("the GitHub token request gave no token");
+    await az(["login", "--service-principal", "--username", clientId, "--tenant", tenant, "--federated-token", assertion, "-o", "none"]);
+    await az(["account", "set", "--subscription", subscription, "-o", "none"]);
+    console.log("a new Azure login of the workflow (the federated assertion lives about 5 minutes)");
+  } catch (error) {
+    // The message of az names no secret (az() keeps only its stderr); it is shortened all the same.
+    console.warn(`warning: the new Azure login failed (${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300)}); later az calls use the cached tokens`);
+  }
+}
+
 async function graphPatch(objectId: string, body: unknown): Promise<void> {
   const file = `${process.env.TEMP ?? "/tmp"}/sand-graph-${crypto.randomUUID()}.json`;
   await Bun.write(file, JSON.stringify(body));
@@ -958,6 +984,11 @@ async function newestDisk(name: string, waitForRole = false): Promise<DiskImage 
   }
 }
 
+// The ID paths of the Azure Artifacts feeds, read before the disk image: a disk image takes 10 to 25 minutes, and in
+// GitHub Actions the federated assertion of the login lives about 5 minutes (AADSTS700024), so a first token for a new
+// resource (Azure DevOps) after the disk image fails. See also githubRelogin.
+const feedsText = feedCatalog.size > 0 ? await feedsWithIds(values.feeds!) : "";
+
 const diskName = values["sandbox-image"]!;
 const baseImage = Boolean(values["base-image"]);
 const baseImageIfNeeded = Boolean(values["base-image-if-needed"]);
@@ -1005,6 +1036,8 @@ if (sandboxGroup) {
       rmSync(context, { recursive: true, force: true });
     }
     console.log(`disk image "${diskName}": built from ${tag} (recipe ${IMAGE_VERSION})`);
+    // A new login of the workflow for each later az use (the assertion of the first login has expired by now).
+    await githubRelogin();
   }
   await groupIdentityCheck();
 }
@@ -1071,7 +1104,7 @@ const outputs = await deployment({
   azureDevOpsOrgs,
   azureDevOpsGitIdentity,
   gitRepositories: values["git-repositories"] ?? "",
-  feeds: feedCatalog.size > 0 ? await feedsWithIds(values.feeds!) : "",
+  feeds: feedsText,
   gitIdentityIds: await gitIdentityResourceIds(),
   feedsIdentity,
   feedIdentityIds: await identityResourceIds(feedSources.identities, '"feeds" (credential.agent.managedIdentity)'),

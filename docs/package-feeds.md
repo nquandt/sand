@@ -1,7 +1,7 @@
 # Package feeds and registries
 
-Status: slices 1, 2, 3 and 5 are built (Unreleased, section 11): the catalog, the selection, the effective set, `sand
-feeds`, the egress hosts of public feeds, the feed route `/feeds/forward` with the person's Azure DevOps login, the
+Status: slices 1, 2, 3 and 5 are built (0.24.0, section 11; the change of 2026-12-10 is in "Unreleased" there): the
+catalog, the effective set, `sand feeds`, the egress hosts of public feeds, the feed route `/feeds/forward` with the person's Azure DevOps login, the
 `managedIdentity` and `secret` sources (agent work and shared access, cloud deployment), and the NuGet and npm
 client settings with the hint in the agent files. OCI (slices 4 and 6) and publish (slice 7) are not built. The rest of this file is the design
 of 2026-12-09. The decision that binds more than Sand is platform ADR 0014
@@ -16,10 +16,12 @@ GHCR (4.2) and the path match of Azure Artifacts (5.1).
    sandboxes next.
 2. No feed credential is in the sandbox. This is the rule of [Git access](git.md#the-rule): the agent can use the
    access through Sand, but it can never read a token.
-3. One mechanism. A new feed of a known kind is configuration only: the deployment catalog and a profile.
+3. One mechanism. A new feed of a known kind is configuration only: the deployment catalog (and, for an agent, its
+   identity).
 4. Read only. Publish is a later, separate access.
 5. Clients use the real feed URLs. A repository that already names its feed in `NuGet.config` or `.npmrc` works
-   with no change, and lockfiles keep the real URLs.
+   with no change, and lockfiles keep the real URLs. Projects configure their own feeds: Sand only makes the
+   authentication possible, and writes no client settings unless the catalog asks for them (`configure: true`).
 6. The owner of the work selects the credential (platform ADR 0006): a person's sandbox uses the person's grant, an
    agent's sandbox uses the agent's.
 
@@ -130,32 +132,39 @@ spike 1) are for named providers. This design does not use them.
 
 ```
 dotnet restore in the sandbox ──(real URL, no credential)──▶ egress layer (local proxy or Azure egress policy)
-   ──(rule: host + path prefix + GET/HEAD; Rewrite + sandbox token)──▶ control plane /feeds/forward
+   ──(rule: host + path prefix, every method; Rewrite + sandbox token)──▶ control plane /feeds/forward
    ──(checks; credential of the owner)──▶ pkgs.dev.azure.com
    ◀── 200 (metadata) or 30x to a signed content URL ── the client follows the redirect directly
 ```
 
 1. For each feed of the sandbox, the control plane adds a rule to the rule table (`requestRules` in
-   `src/control/service.ts`): `{ host, path: "<prefix>*", methods: ["GET", "HEAD"], headers: { authorization:
-   "Bearer <sandbox token>" }, forward: { host: <control>, path: "/feeds/forward" } }`. The same table goes to the
-   Azure policy and to the local proxy, as today.
+   `src/control/service.ts`): `{ host, path: "<prefix>*", headers: { authorization: "Bearer <sandbox token>" },
+   forward: { host: <control>, path: "/feeds/forward" } }`, with no method limit. Each feed of the catalog with a
+   credential that the sandbox does not get has the same rule (a refusal route). The same table goes to the Azure
+   policy and to the local proxy, as today.
 2. The egress layer puts the original host and target in the forward headers (`X-Ms-Adc-Original-*` on Azure,
    `X-Sand-Original-*` locally), as for `/azure/forward`.
-3. `/feeds/forward` checks: the sandbox token; the feed is in the effective set of the sandbox (section 5); the
-   original host and path match that feed; the method is `GET` or `HEAD`. Then it removes the headers of the
-   sandbox and of the proxies, adds the credential (section 6), and sends the request.
+3. `/feeds/forward` checks: the sandbox token; the feed is in the effective set of the sandbox (section 5), else a
+   `sand:` `403` with the reason; the original host and path match that feed; the method is `GET` or `HEAD`, else
+   Sand's own `405` (`Allow: GET, HEAD`; "read only in Sand, publish is not supported yet"). Then it removes the
+   headers of the sandbox and of the proxies, adds the credential (section 6), and sends the request.
 4. It streams the answer (no 16 MiB limit, unlike `/azure/forward`) and does not follow redirects. A redirect to a
    signed content URL goes back to the client. The client fetches the content from the storage host with no Sand
    credential. The signed URL is a short, read-only grant for one file; Sand accepts that the sandbox sees it.
    Do not follow the redirect with the credential: the signed URLs of Azure Artifacts and of GitHub NuGet refuse a
    request with an `Authorization` header (`403`, validation 2026-12-09).
 5. A `401` or `403` of the feed goes to the sandbox as `403` with a `sand:` message and no detail of the token.
-   Audit: `feed.refused` (policy) and `feed.credential_failed` (the feed refused the credential), at most once an
-   hour for each sandbox and feed. Reads are not audited one by one; the access log has the count.
+   Audit: `feed.refused` (policy, method, not in the set) and `feed.credential_failed` (the feed refused the
+   credential), at most once an hour for each sandbox, feed and action (and method, for a refused method), with the
+   sandbox, its owner and identity, the feed, the method and the path; never a header or a body. Reads are not
+   audited one by one; the access log has the count.
 
-Other methods to the feed host do not match the rule. In mode `open` they go out with no credential and the feed
-refuses them. In modes `deny` and `allow-list` the egress refuses them. `npm audit` (a `POST`) therefore fails;
-the npm settings that Sand writes set `audit=false` for a feed that has no audit route.
+Each method on the paths of a feed comes to Sand, so the client never gets the uncredentialed answer of the feed
+service (a `401` that could send an agent to look for a token). A write method (`PUT`, `POST`, `DELETE`) gets Sand's
+`405`. `npm audit` (a `POST`) therefore fails; the npm settings that Sand writes set `audit=false` for a feed that has
+no audit route. Slice 7 (`access: "publish"`) adds the write methods for a feed that allows them
+(`feedMethods` in `src/control/feeds.ts`). Other paths of the feed host are not routes: in mode `open` they go out
+with no credential, in modes `deny` and `allow-list` the egress refuses them.
 
 **TLS.** On Azure, a host with a rule is inspected (`Partial`), and the platform installs its CA in the sandbox. On
 the Docker backend, the local proxy opens TLS only for the hosts of its rules, with the CA of the sandbox. The base
@@ -208,8 +217,7 @@ docker / crane / dockerd ── GET /v2/<owner>/<image>/manifests/<tag> ──�
 
 A client that first asks the realm (`GET /token?scope=...`) gets from the control plane a placeholder token with no
 value outside the route; the route replaces the `Authorization` header in each request. `GET /v2/` (the API check)
-matches the route too. Only `GET` and `HEAD` match, so `push` fails at the egress (modes `deny`, `allow-list`) or at
-the registry (mode `open`, no credential). A manifest is small; the blobs go direct, as the 4.1 content.
+matches the route too. Only `GET` and `HEAD` are forwarded, so `push` gets Sand's `405` (4.1). A manifest is small; the blobs go direct, as the 4.1 content.
 
 The pull token of a token route is in the client (and in `dockerd`) for its life (75 minutes for ACR). It can pull
 only the repository of that scope. This is the same class as the signed content URL of 4.1.
@@ -226,14 +234,16 @@ Where the pull runs:
 
 ### 4.3 Public registries
 
-A feed with `"public": true` has no route and no credential. It adds its hosts and content hosts to the egress of
-modes `deny` and `allow-list`, and its client settings. In mode `open` it needs nothing. This is configuration
+A feed with `"public": true` has no route and no credential. With `default: true` it adds its hosts and content hosts
+to the egress of modes `deny` and `allow-list` of each sandbox (and its client settings with `configure: true`). In
+mode `open` it needs nothing. This is configuration
 only, and it works today with `allowHosts` on the Docker backend.
 
 ### 4.4 Client settings
 
-Most repositories already name their feeds, and they work as they are. For a feed with `"configure": true`, Sand
-writes user-level settings at each prepare of the sandbox (as `~/.sand/gitconfig`), between Sand markers, with no
+Most repositories already name their feeds, and they work as they are: a project configures its own feeds, with the
+real URLs and no credential. Sand writes nothing by default (`configure` is `false`). Only for a feed with
+`"configure": true` (opt-in, for a feed that the projects do not name themselves), Sand writes user-level settings at each prepare of the sandbox (as `~/.sand/gitconfig`), between Sand markers, with no
 credential:
 
 | Kind | File | Content |
@@ -255,8 +265,7 @@ credential:
   "work-nuget": {
     "kind": "nuget",
     "url": "https://pkgs.dev.azure.com/<org>/<project>/_packaging/<feed>/nuget/v3/index.json",
-    "credential": { "person": "azure-devops", "agent": { "managedIdentity": "<client ID>" } },
-    "default": true
+    "credential": { "person": "azure-devops", "agent": { "managedIdentity": "<client ID>" } }
   },
   "work-npm": {
     "kind": "npm",
@@ -289,8 +298,8 @@ credential:
 | `credential.shared` | One read credential for people and agents: a Key Vault secret. Only for a feed that accepts no personal grant that Sand can hold (GHCR, GitHub Packages). The access of the secret must be read of packages that each allowed user can read anyway. The audit records the person or the agent. |
 | `form` | `bearer` (default) or `basic` (any user name, the token as password). Azure Artifacts and GitHub Packages accept both (validation 2026-12-09). |
 | `public` | No credential, no route; egress and settings only. |
-| `default` | Each sandbox gets the feed unless a profile or a policy removes it. |
-| `configure` | Sand writes the client settings (4.4). |
+| `default` | A public feed only: each sandbox gets its egress hosts (modes `deny` and `allow-list`) unless the policy of the session removes it. No effect on a feed with a credential (section 5.2). |
+| `configure` | Opt-in, default `false`: Sand writes the client settings (4.4). Else Sand writes nothing, and the project names the feed itself. |
 
 The control plane does not start if an entry is not valid, if two entries match the same host and path, or if a
 secret or a managed identity is unknown. The deploy script assigns each managed identity to the control plane and
@@ -298,17 +307,25 @@ gives the control plane "Key Vault Secrets User" on each named secret (as for th
 
 ### 5.2 Who gets which feed
 
-Each level only narrows. Sand never widens.
+Each level only narrows. Sand never widens. A feed makes authentication possible; it does not configure a client, so
+no sandbox has to select a feed (changed 2026-12-10: the selection level is gone for the feeds with a credential).
 
 1. The catalog: the outer limit.
-2. Agent sandboxes: `identities[].feeds` in `SAND_IDENTITIES` (a list of names). Absent: no feed with an `agent`
-   or `shared` credential; public feeds still apply.
-3. The selection: the profile (`profiles.<name>.feeds` in `~/.sand/config.json`), `sand new --feed <name>`
-   (repeat), and the entries with `default: true`. `--no-default-feeds` removes the defaults. A name that is not in
-   the catalog is an error.
-4. The policy of the session (R-15, [git.md](git.md#the-policy-of-a-session)): `"feeds": ["work-nuget"]` narrows;
-   `[]` gives none. Not set: no limit. Agent Plane computes it as for `git` (platform guard, identity, agent
-   definition, persona, profile).
+2. The owner of the work and its credential:
+   - A person's sandbox: each feed with a `person` credential, else a `shared` one. Never an `agent` credential.
+   - An agent sandbox: only the feeds that its identity names in `identities[].feeds` of `SAND_IDENTITIES`, with the
+     `agent` credential (cloud backend only), else the `shared` one. Absent: no feed with a credential.
+3. Public feeds (`public: true`, no credential, egress hosts only): the entries with `default: true`, for each
+   sandbox. `identities[].feeds` does not limit them.
+4. The policy of the session (R-15, [git.md](git.md#the-policy-of-a-session)): `"feeds": ["work-nuget"]` narrows,
+   public feeds too; `[]` gives none. Not set: no limit. An agent host computes it as for `git`. Agent Plane (as of
+   2026-12-10) sends no `feeds` in its policy, so no limit: an Agent Plane sandbox gets the feeds of its identity.
+
+Deprecated, for one release (0.24.0 had a selection level): the profile key `feeds`, `sand new --feed <name>`,
+`--no-default-feeds`, and `sandbox.new.feeds`/`defaultFeeds` of the session API. They are still accepted and stored
+(the CLI prints a warning, and leaves out a name that the catalog does not have), but they change only the public
+feeds: a named public feed is added, `--no-default-feeds` removes the public defaults. They never add or remove a feed
+with a credential. They go in the next release.
 
 The effective set is fixed for the placement and goes into the rule table. `sand feeds <sandbox>` and
 `GET /v1/sandboxes/<id>/feeds` show it, with each rule, the credential kind (never the value) and the content hosts
@@ -452,13 +469,31 @@ Each slice is small and has tests with fakes before the real test.
 | 2 | `/feeds/forward` and the feed rules on both backends (person work): the `azure-devops` source, `bearer` and `basic` forms, `GET`/`HEAD`, streaming, no redirect follow, content hosts (`*.blob.core.windows.net` for Azure Artifacts), the second path prefix by ID (`paths`, read by the deploy script), the `sand:` refusals and the audit. Tested with a fake Azure Artifacts, then against V1. |
 | 3 | Agent work: the `managedIdentity` and `secret` sources, cloud only, `<prefix>-feeds-id` in the deploy script, Key Vault roles. Tested against V1 and V2. |
 | 4 | OCI: the token route for ACR (`/feeds/oci-token`, the exchange, the check of `actions`), the full route for other registries (the `/v2/<owner>/` and realm rules, the placeholder realm token), the host token of the Docker host, `registrytoken` in the broker for ACR, and the broker's refusal of a full-route registry. Tested with a fake registry, then V3, V4 and a new V5. |
-| 5 | Client settings writers (4.4) and the hint in the agent files ("feeds come through Sand; never look for a token"). |
+| 5 | Client settings writers (4.4, opt-in) and the hint in the agent files ("use the project's own feed settings with the real URLs and no credential; never look for a token"). |
 | 6 | The `entra` person source for ACR (on-behalf-of; the exchange accepts a person's token, the on-behalf-of step is still to test) and the `githubApp` source (only if step 3 shows that GHCR accepts an installation token; 9.3). |
 | 7 | Later: `access: "publish"` (the write methods, an audit record for each publish, as a push), and an allow-list of `POST` paths (`npm audit`). |
 
 ## 11. What is built
 
-### Slice 1 (Unreleased)
+### Unreleased: authentication only, no selection (2026-12-10)
+
+- The effective set (5.2) has no selection level for the feeds with a credential: a person's sandbox gets each feed
+  with a `person` or `shared` credential, an agent sandbox the feeds of its identity (an Agent Plane sandbox, made with
+  no selection, got none before). Public feeds: `default: true`, and the deprecated selection for one release. The
+  policy of the session narrows as before. `sand feeds <sandbox>` lists each feed of the catalog that the sandbox does
+  not get, with the reason.
+- The profile key `feeds`, `--feed` and `--no-default-feeds` are deprecated (a warning of the CLI, no error).
+- `configure` stays opt-in; the hint in the agent files says to use the project's own feed settings.
+- Each method on the prefixes of a feed goes to `/feeds/forward`: Sand answers a write method with its `405` and an
+  audit row, and a feed of the catalog that the sandbox does not get (a refusal route) with a `403` and an audit row.
+  Choice: the refusal routes cover only the feeds with a credential (their hosts are already inspected for the routes);
+  a public feed host is not made a route. A sandbox has one rule for each prefix of each feed with a credential in
+  the catalog (open item 5).
+- Tests: `test/feeds.test.ts` (the effective set with no selection, the deprecated selection, the policy),
+  `test/feeds-forward.test.ts` (every method is a route, Sand's `405` with an audit row for each method, the refusal
+  route), `test/feed-settings.test.ts` (no settings file with `configure` off).
+
+### Slice 1 (0.24.0)
 
 - `SAND_FEEDS` (deploy key `feeds`, flag `--feeds`). The control plane and the deploy script refuse a catalog that is
   not valid, two entries on the same host and path (case is ignored), and a name in `identities[].feeds` that the
@@ -491,7 +526,7 @@ Each slice is small and has tests with fakes before the real test.
   the rule shape of before, so an update does not reset its rules. The release test must check that Azure matches a
   wildcard host (`*.blob.core.windows.net`) in an `Allow` rule.
 
-### Slice 2 (Unreleased)
+### Slice 2 (0.24.0)
 
 - Each prefix of each feed with a credential in the effective set is a rule `{ host, path: "<prefix>*", methods:
   ["GET", "HEAD"], headers: { authorization: "Bearer <sandbox token>" }, forward: <control>/feeds/forward }`, on both
@@ -530,7 +565,7 @@ Each slice is small and has tests with fakes before the real test.
 - Tests: `test/feeds-forward.test.ts`, with a fake Azure Artifacts (service index, ID paths, `303` to a blob host,
   `401` with no header, `404` for a reader that is not allowed) behind the forward fetch of the service.
 
-### Slice 3 (Unreleased)
+### Slice 3 (0.24.0)
 
 - `credential.agent.managedIdentity`: an Azure DevOps token (`499b84ac-.../.default`) of that managed identity of the
   container app, kept until 10 minutes before its end; two requests at the same time make one token request; a
@@ -558,7 +593,7 @@ Each slice is small and has tests with fakes before the real test.
   error, the agent and shared sources through `/feeds/forward`, `managedIdentity` on Docker, a person's sandbox
   never uses an agent credential, a control plane with no source).
 
-### Slice 5 (Unreleased)
+### Slice 5 (0.24.0)
 
 - At each connect of a sandbox (the CLI after `new` and `start`, and the control plane when it prepares a cloud
   sandbox), Sand writes the client settings of each feed of the effective set with `configure: true`, from
@@ -575,9 +610,10 @@ Each slice is small and has tests with fakes before the real test.
 - Not written yet: `pip.conf` and Maven `settings.xml` (the brief of this work named NuGet and npm only).
 - A control plane before the feeds (`404` on the route): no settings, no error. Another error stops the connect, as
   the other settings do.
-- The hint in `~/.claude/CLAUDE.md` and `~/.omp/agent/AGENTS.md` (the Sand block) has a line: package feeds come
-  through Sand with the real URL and no credential; never look for a token or a PAT, never put one in `nuget.config`,
-  `.npmrc` or an environment variable; give a `sand:` refusal to the user and do not try another way.
+- The hint in `~/.claude/CLAUDE.md` and `~/.omp/agent/AGENTS.md` (the Sand block) has a line: use the project's own
+  feed settings (`nuget.config`, `.npmrc`) with the real feed URLs and no credential, Sand adds the credential
+  outside the sandbox; never look for a token or a PAT, never put one in `nuget.config`, `.npmrc` or an environment
+  variable; give a `sand:` refusal to the user and do not try another way.
 - Tests: `test/feed-settings.test.ts` (the writers, the merge with a file of the user, the removal, a control plane
   before the feeds, and a cloud sandbox that the control plane prepares).
 

@@ -64,7 +64,7 @@ export function nugetConfig(current: string, feeds: FeedView[]): string | null {
 /**
  * The npm settings with the npm feeds to configure: `@<scope>:registry=<url>` for each scope of a feed, else
  * `registry=<url>` (only the first such feed). `audit=false` when the default registry is a feed with a credential:
- * an audit is a POST, and the feed route takes only GET and HEAD. Null: no change.
+ * an audit is a POST, and the feed route forwards only GET and HEAD. Null: no change.
  */
 export function npmrc(current: string, feeds: FeedView[]): string | null {
   const npm = feeds.filter((feed) => feed.configure && feed.kind === "npm");
