@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   BROKER_HOST,
   BUILD_PROXY_SCRIPT,
+  buildProxies,
   DockerBackend,
   LABEL_BROKER,
   PROXY_ENV,
@@ -194,6 +195,16 @@ describe("docker backend: create with the broker", () => {
 });
 
 describe("docker backend: the proxy of the builds", () => {
+  test("buildProxies: the proxy by its IP on the sandbox network (a step has no engine DNS); no proxy: null", () => {
+    const env = { HTTP_PROXY: "http://sand-proxy:3128", HTTPS_PROXY: "http://sand-proxy:3128", NO_PROXY: "localhost,sand-proxy" };
+    expect(buildProxies(env, "172.18.0.2")).toEqual({ httpProxy: "http://172.18.0.2:3128", httpsProxy: "http://172.18.0.2:3128", noProxy: "localhost,sand-proxy" });
+    expect(buildProxies(env, "fd00::2")!.httpProxy).toBe("http://[fd00::2]:3128");
+    expect(buildProxies(env, null)!.httpProxy).toBe("http://sand-proxy:3128");
+    // Only the host sand-proxy changes.
+    expect(buildProxies({ HTTP_PROXY: "http://sand-proxy.example:3128" }, "172.18.0.2")!.httpProxy).toBe("http://sand-proxy.example:3128");
+    expect(buildProxies({}, "172.18.0.2")).toBeNull();
+  });
+
   const hasJq = spawnSync("jq", ["--version"]).status === 0 && spawnSync("sh", ["-c", "true"]).status === 0;
   const run = (config: string, input: string): string | null => {
     const home = mkdtempSync(join(dir, "config-"));

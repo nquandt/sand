@@ -1509,7 +1509,8 @@ Facts (checked 2026-12-10):
 - Rootless buildkitd (moby/buildkit `docs/rootless.md`, v0.35.2): it needs the seccomp, AppArmor and system paths
   confinement off, or `--oci-worker-no-process-sandbox` instead of the system paths (then a step can kill or ptrace
   the buildkitd of its container); the network mode of the steps is always the network namespace of buildkitd
-  ("host"); Ubuntu 24.04 needs `kernel.apparmor_restrict_unprivileged_userns=0` on the host.
+  ("host"); Ubuntu 24.04 needs `kernel.apparmor_restrict_unprivileged_userns=0` on the host (Sand does not: see
+  "AppArmor and user namespaces").
 - buildkitd refuses the entitlements `security.insecure` and `network.host` unless `insecure-entitlements` lists them
   (off by default).
 
@@ -1528,7 +1529,8 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
   rootless BuildKit needs for its user and mount namespaces (`mount`, `umount2`, `pivot_root`, `setns`,
   `sethostname`, the new mount API). `unshare` and `clone` are allowed only without `CLONE_NEWNET`: a step cannot make
   a network namespace (the kernel attack surface of nf_tables and of virtual network devices stays closed), and
-  steps share the network of buildkitd, the sandbox network. `apparmor=unconfined` only on an engine with AppArmor.
+  steps share the network of buildkitd, the sandbox network. On an engine with AppArmor: `apparmor=unconfined`, or
+  the profile `sand-builder` on a host that restricts user namespaces ("AppArmor and user namespaces").
   buildkitd runs `--oci-worker-no-process-sandbox --oci-worker-net=host`, with no insecure entitlements: buildkitd
   itself refuses `security.insecure` and `network.host`.
 - **The control is the container, not the gRPC.** The broker does not read the BuildKit requests; it does not need to.
@@ -1538,7 +1540,12 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
   `docker-container://sand-builder`, `default-load=true`) as the default. The broker maps the name `sand-builder` to
   `sand-builder-<id>` and allows on it only an inspect and an exec of exactly `buildctl dial-stdio` (and the start,
   resize and inspect of that exec). The connection is the exec stream that the broker already serves (on Azure through
-  the tunnel): no new port or route.
+  the tunnel): no new port or route. `/etc/sand-env` writes the two files of buildx (`buildx/instances/sand`, and
+  `buildx/current` as `docker buildx use --global sand` writes it) instead of running `docker buildx create`, which
+  connects to the builder (the broker would start one at each new sandbox) and waits up to 20 s for it. It also exports
+  `BUILDX_BUILDER=sand`: the Docker CLI hands `docker build` to buildx with the builder of the Docker context
+  (`default`, the BuildKit of the engine, refused) unless `BUILDX_BUILDER` is set; the global builder of `buildx use`
+  serves only `docker buildx build` (found by the CI job, Docker CLI 29.9.3 and buildx 0.39.1).
 - **Images.** `default-load` sends the image to `POST /images/load`. The broker now allows a load: it reads the tar
   stream, rewrites the names of `manifest.json` and `index.json` into the namespace of the sandbox (`sand.invalid/<id>/`,
   "Image names"), refuses a reserved name, links or odd entries at those names, `..` paths and a compressed archive,
@@ -1553,6 +1560,76 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
   the sandbox, removes the container with a placement and the volume with the sandbox. On Azure the Docker host goes
   with the sandbox; the idle count of the Docker host counts only the containers of the agent.
 - **The classic builder** stays for `DOCKER_BUILDKIT=0`, with its policy, until Docker removes it.
+
+### AppArmor and user namespaces
+
+Ubuntu 23.10 and later (the `ubuntu-24.04` runners of GitHub, and the Linux hosts of the Docker backend that run
+Ubuntu) set `kernel.apparmor_restrict_unprivileged_userns=1`: an unconfined program cannot make a user namespace. The
+builder then stops at once (`[rootlesskit:parent] error: failed to start the child: fork/exec /proc/self/exe:
+permission denied`), and buildx waits until "context deadline exceeded" (found by the CI job).
+
+Sand does not set the sysctl to 0: that opens user namespaces to every program of the host. It ships the AppArmor
+profile `infra/apparmor/sand-builder`: `flags=(unconfined)` (what the builder had: the default profile of the engine
+refuses the mounts of rootless BuildKit) plus the one permission `userns`. Only the builder container runs under it.
+The builder keeps the rest of its confinement: the seccomp profile of Sand (no network namespace), no privilege, no
+added capability, the sandbox network and the limits.
+
+- The host administrator loads it once per boot (`sudo apparmor_parser -r infra/apparmor/sand-builder`), or copies it
+  to `/etc/apparmor.d/` so that the boot loads it.
+- The broker reads `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` when the engine is on its host (a Unix
+  socket; a sysctl of the kernel, thus also right in the broker container). With `1` and an engine with AppArmor, the
+  builder gets `apparmor=sand-builder`; else `apparmor=unconfined` as before. `SAND_BROKER_BUILDKIT_APPARMOR` names
+  another profile.
+- A host that restricts user namespaces with no profile loaded: the start of the builder fails, and the build gets a
+  `sand:` message that names the profile and the command.
+- Docker Desktop (its own Linux VM) has no such restriction. The Azure Docker host is not checked yet (post-release
+  E2E).
+
+### The certificate authority of the sandbox
+
+The egress proxy of a sandbox reads the HTTPS requests to the hosts with rules (credentials: package feeds, registries
+with a credential) with its own authority; the egress proxy of the platform (Azure) can read all.
+
+- **buildkitd** (the pulls of `FROM` and of `# syntax=` frontends) trusts the authority: the broker puts it in the
+  builder container at `/etc/ssl/certs/sand-ca.crt` before its start (`PUT /containers/{id}/archive`; Go reads each
+  file of `/etc/ssl/certs`), and the hash of the builder settings includes it. The Docker backend gives the broker the
+  authority of the proxy of the sandbox (`SAND_BROKER_BUILDKIT_CA`); on the Azure Docker host `sand-docker-dial` gives
+  the authority of the platform proxy (`/etc/ssl/certs/adc-egress-proxy-ca.crt`) if the host has it. CI checks it: a
+  rule of the proxy on `auth.docker.io` makes each pull of the builder go through the authority.
+- **A `RUN` step** gets the proxy variables (buildx sends `proxies.default` of `~/.docker/config.json` as build
+  arguments), so `dotnet restore` or `npm ci` reach a feed through the proxy, and the proxy adds the credential of the
+  feed. The step does not trust the authority: BuildKit has no way to add a certificate to the steps, and buildx has
+  no default secret. A step to a host that the proxy reads needs one line in the Dockerfile and one flag. The secret is
+  the CA list of the sandbox, which has the authority (Sand adds it to the system list):
+
+  ```dockerfile
+  RUN --mount=type=secret,id=sand-ca \
+      if [ -f /run/secrets/sand-ca ]; then export SSL_CERT_FILE=/run/secrets/sand-ca NODE_EXTRA_CA_CERTS=/run/secrets/sand-ca; fi; \
+      dotnet restore
+  ```
+
+  ```sh
+  docker build --secret id=sand-ca,src=/etc/ssl/certs/ca-certificates.crt .
+  ```
+
+  With Compose: a top-level `secrets: { sand-ca: { file: /etc/ssl/certs/ca-certificates.crt } }` and
+  `build: { secrets: [sand-ca] }` in the service. The line changes nothing outside Sand (no secret: no file, no
+  variable), and nothing stays in the image (a secret mount is not in a layer). `SSL_CERT_FILE` serves OpenSSL (.NET on
+  Linux, curl, Python `ssl`); `NODE_EXTRA_CA_CERTS` serves Node (npm). CI checks the line with curl: the step fails
+  without the secret and works with it. .NET and npm are not run in CI.
+- A step to a host with no rule (a public feed) needs nothing: the proxy does not read it.
+
+### Tested on a real engine (CI)
+
+The job `buildkit` of `.github/workflows/ci.yml` (`test/buildkit-engine.test.ts`, `SAND_TEST_BUILDKIT=1`) runs the
+broker in front of the engine of the runner (`ubuntu-24.04`, AppArmor with the user namespace restriction), with the
+Docker client of the base image (its pinned docker, compose and buildx), the egress proxy of Sand in mode allow-list
+for sandbox A, and a second sandbox B with an open network. It checks `/etc/sand-env` (no output, no connection), a
+build with a cache mount, a heredoc, `COPY --link` and stages, `docker images` and `docker run` of the result, the
+builder container (no privilege, the network, seccomp, AppArmor, limits, proxy), `docker compose build` and `up` of 2
+services (one `FROM` the other through `additional_contexts`), the egress of the steps (allowed, refused with 403,
+no direct way), the authority (pulls and a step), the refusals, and that sandbox B cannot reach the builder or the
+images of sandbox A.
 
 ### Refused
 
@@ -1582,13 +1659,17 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
 ### Limits
 
 - `FROM <an image built in this sandbox>` does not resolve with a remote builder (buildkitd does not read the engine
-  images): use a multi-stage Dockerfile or a registry.
+  images). Use a multi-stage Dockerfile, or a named build context from the other build: with Compose,
+  `additional_contexts: { base: "service:base" }` in the service that has `FROM base` (checked in CI); with bake,
+  `contexts = { base = "target:base" }`. A registry works too.
 - A loaded image has no `sand.broker` label: `docker image prune` (label filter) does not remove it; `docker rmi`
-  does.
+  does. A label on load would change the config of the image, thus the digests of the config, the manifest and the
+  index, in the stream of the load: not a small change, left for later.
 - The builder image is pulled by the engine: on Azure in mode `deny` the pull fails, and the build gets a `sand:`
   message.
 - Azure needs a POC check after the release: unprivileged user namespaces and AppArmor in the kernel of the Docker
-  host sandbox.
+  host sandbox, and the authority of the platform proxy in the builder.
+- A `RUN` step to a host that the proxy reads needs the secret line above.
 
 ## Open items
 

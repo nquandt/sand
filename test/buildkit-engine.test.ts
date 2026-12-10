@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { brokerSettings } from "../src/backends/docker.ts";
+import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
 import { builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 
@@ -152,12 +152,15 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     proxyCa = `${authority.out}\n`;
     const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa);
     const hostB = await startBroker(sandboxB, networkB, {}, false);
+    // The IP of the proxy on the network of sandbox A, as the Docker backend reads it (networkAddress).
+    const proxyIp = (await engine(["inspect", "--format", `{{(index .NetworkSettings.Networks "${networkA}").IPAddress}}`, proxyName])).out;
+    expect(proxyIp).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
     for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}]] as ["a" | "b", string, Record<string, string>][]) {
       const home = join(dir, `home-${key}`);
       mkdirSync(join(home, ".docker"), { recursive: true });
       // ~/.docker/config.json as the Docker backend writes it (installBuildProxy): the proxy of the builds.
-      const proxies = env.HTTP_PROXY ? { default: { httpProxy: env.HTTP_PROXY, httpsProxy: env.HTTPS_PROXY, noProxy: env.NO_PROXY } } : undefined;
-      writeFileSync(join(home, ".docker", "config.json"), JSON.stringify(proxies ? { proxies } : {}));
+      const proxy = buildProxies(env, proxyIp);
+      writeFileSync(join(home, ".docker", "config.json"), JSON.stringify(proxy ? { proxies: { default: proxy } } : {}));
       client[key] = { HOME: home, DOCKER_HOST: host };
     }
 
@@ -202,6 +205,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       "egress-direct/Dockerfile": `FROM ${ALPINE}\nRUN env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY wget -q -T 20 -O- http://93.184.215.14/\n`,
       "insecure/Dockerfile": `FROM ${ALPINE}\nRUN --security=insecure true\n`,
       "plain/Dockerfile": `FROM ${ALPINE}\nRUN echo plain > /plain\n`,
+      "diag/Dockerfile": `FROM ${ALPINE}\nRUN cat /etc/resolv.conf /etc/hosts; env | sort; wget -q -T 5 -O- http://example.com/ 2>&1 | head -2 || true\n`,
       // A step to a host that the proxy reads (MITM_HOST): it trusts the authority of the sandbox only with the secret
       // sand-ca (the CA bundle of the sandbox), the line of docs/docker-design.md ("The certificate authority in a step").
       "ca-step/Dockerfile": [
@@ -260,6 +264,17 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
 
   test("docker build: a cache mount, a heredoc, COPY --link and stages; docker images shows the short name; docker run", async () => {
     const built = await docker("a", ["build", "--progress", "plain", "-t", `bk-features-${id}`, "."], join(dir, "features"));
+    if (built.code !== 0) {
+      // TEMPORARY diagnostics.
+      const tar = join(dir, "features.tar");
+      const exported = await docker("a", ["buildx", "build", "--progress", "plain", "-t", `bk-features-${id}`, "-o", `type=docker,dest=${tar}`, "."], join(dir, "features"));
+      console.log("DIAG export", exported.code, exported.err.slice(-1500));
+      console.log("DIAG tar", (await run(["tar", "-tvf", tar])).out);
+      const loaded = await run(["sh", "-c", `docker load -i ${tar}`], client.a);
+      console.log("DIAG load", loaded.code, loaded.out, loaded.err);
+      const diag = await docker("a", ["build", "--progress", "plain", "--no-cache", "."], join(dir, "diag"));
+      console.log("DIAG step", diag.code, diag.err.slice(-4000));
+    }
     expect(built.code, built.err).toBe(0);
     // The builder of the sandbox did the build (the buildx builder sand), not the BuildKit of the engine.
     expect(built.err).toContain('building with "sand" instance using remote driver');
@@ -300,7 +315,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(built.code, built.err).toBe(0);
     const up = await docker("a", ["compose", "-p", "bk", "up", "-d", "--wait"], compose);
     expect(up.code, up.err).toBe(0);
-    expect((await docker("a", ["compose", "-p", "bk", "exec", "-T", "app", "cat", "/app"], compose)).out).toBe("from-base");
+    const exec = await docker("a", ["compose", "-p", "bk", "exec", "-T", "app", "cat", "/app"], compose);
+    expect(exec.out, `${exec.code} ${exec.err}`).toBe("from-base");
     expect((await docker("a", ["compose", "-p", "bk", "ps", "--format", "{{.Service}}"], compose)).out.split("\n").sort()).toEqual(["app", "base"]);
     // With no named context, FROM an image of the engine does not resolve: the builder reads registries, not the engine.
     const local = await docker("a", ["build", "-t", `bk-local-${id}`, "."], join(dir, "local-from"));
