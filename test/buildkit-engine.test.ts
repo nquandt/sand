@@ -304,6 +304,12 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const up = await docker("a", ["compose", "-p", "bk", "up", "-d", "--wait"], compose);
     expect(up.code, up.err).toBe(0);
     const exec = await docker("a", ["compose", "-p", "bk", "exec", "-T", "app", "cat", "/app"], compose);
+    // TEMPORARY diagnostics.
+    console.log("DIAG run", JSON.stringify(await docker("a", ["run", "--rm", `bk-app-${id}`, "cat", "/app"])));
+    console.log("DIAG exec", JSON.stringify(await docker("a", ["exec", "bk-app-1", "cat", "/app"])));
+    console.log("DIAG exec-i", JSON.stringify(await docker("a", ["exec", "-i", "bk-app-1", "cat", "/app"])));
+    console.log("DIAG exec-echo", JSON.stringify(await docker("a", ["exec", "bk-app-1", "sh", "-c", "echo hi; ls -la /app /base"])));
+    console.log("DIAG engine exec", JSON.stringify(await engine(["exec", "bk-app-1", "cat", "/app"])));
     expect(exec.out, `${exec.code} ${exec.err}`).toBe("from-base");
     expect((await docker("a", ["compose", "-p", "bk", "ps", "--format", "{{.Service}}"], compose)).out.split("\n").sort()).toEqual(["app", "base"]);
     // With no named context, FROM an image of the engine does not resolve: the builder reads registries, not the engine.
