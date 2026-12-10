@@ -6,6 +6,7 @@ import {
   CircleAlert, Info, ListTodo, Loader2, Search, SquareTerminal, Timer, Wrench, X,
 } from "lucide-react";
 import { Markdown } from "../lib/markdown.tsx";
+import { CopyButton } from "./copy-button.tsx";
 import type { SessionStore } from "@sand/client-core/store.ts";
 import { attachFollow } from "../lib/follow.ts";
 import { estimateHeight } from "../lib/estimate.ts";
@@ -114,7 +115,7 @@ function ItemView({ it }: { it: Item }) {
       );
     case "assistant_message": {
       const draft = store.isDraft(it.id);
-      return <div className={cn("py-1.5 text-[14px]", draft && "draft-caret")}><Markdown text={store.text(it.id)} streaming={draft} /></div>;
+      return <AssistantMessage text={store.text(it.id)} draft={draft} />;
     }
     case "reasoning": return <Reasoning id={it.id} />;
     case "tool_call": return <ToolCall item={it} />;
@@ -144,6 +145,23 @@ function ItemView({ it }: { it: Item }) {
         </div>
       );
   }
+}
+
+/**
+ * An agent message. Under a finished message, a button copies its Markdown source (the text of the item, not the
+ * rendered text); it shows on hover and keyboard focus, and always on a touch screen.
+ */
+export function AssistantMessage({ text, draft }: { text: string; draft: boolean }) {
+  return (
+    <div className="group py-1.5 text-[14px]">
+      <div className={cn(draft && "draft-caret")}><Markdown text={text} streaming={draft} /></div>
+      {!draft && text.trim() !== "" && (
+        <div className="mt-0.5 -ml-1.5 flex opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+          <CopyButton text={text} label="Copy message" />
+        </div>
+      )}
+    </div>
+  );
 }
 
 function useOpen(id: string, initial = false) {
