@@ -53,6 +53,8 @@
  * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
  * - SAND_BROKER_BUILDKIT_APPARMOR: optional, the AppArmor profile of the builder (default: `sand-builder` on a host
  *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
+ * - SAND_BROKER_BUILDKIT_CA: optional, the certificate authority (PEM) of the egress proxy of the sandbox: the builder
+ *   trusts it for its pulls.
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -75,7 +77,7 @@ import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1199,12 +1201,14 @@ export function dechunk(data: Buffer): Buffer {
 export function engineRequest(address: EngineAddress, method: string, target: string, body?: unknown, headers: string[] = []): Promise<Response> {
   return new Promise((resolve, reject) => {
     const socket = openEngine(address);
-    const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
+    // A Buffer is a tar archive (PUT /containers/{id}/archive); any other body is JSON.
+    const archive = Buffer.isBuffer(body);
+    const payload = body === undefined ? Buffer.alloc(0) : archive ? body : Buffer.from(JSON.stringify(body));
     const head = [
       `${method} ${target} HTTP/1.1`,
       "Host: docker",
       ...headers.filter((header) => !/^(host|connection|content-length|content-type|transfer-encoding|accept-encoding):/i.test(header)),
-      ...(body === undefined ? [] : ["Content-Type: application/json"]),
+      ...(body === undefined ? [] : [archive ? "Content-Type: application/x-tar" : "Content-Type: application/json"]),
       `Content-Length: ${payload.length}`,
       "Connection: close",
     ];
@@ -1431,6 +1435,11 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
   if (volume.status >= 300) throw failed("the volume cannot be made", volume);
   const made = await engineRequest(engine, "POST", `/containers/create?name=${encodeURIComponent(name)}`, body);
   if (made.status >= 300) throw failed("the container cannot be made", made);
+  if (settings.ca) {
+    const target = `/containers/${encodeURIComponent(name)}/archive?path=${encodeURIComponent(BUILDER_CA_DIR)}`;
+    const copied = await engineRequest(engine, "PUT", target, certificateArchive(settings.ca));
+    if (copied.status >= 300) throw failed("the certificate authority of the sandbox cannot be put in it", copied);
+  }
   const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
   if (started.status >= 300 && started.status !== 304) {
     if (apparmor === BUILDER_APPARMOR_PROFILE && !settings.apparmor) {
@@ -1976,6 +1985,7 @@ export function scopeFromEnvironment(env: Record<string, string | undefined>): B
       image: env.SAND_BROKER_BUILDKIT_IMAGE || DEFAULT_BUILDER.image,
       keepMb: env.SAND_BROKER_BUILDKIT_KEEP_MB ? Number(env.SAND_BROKER_BUILDKIT_KEEP_MB) : DEFAULT_BUILDER.keepMb,
       ...(env.SAND_BROKER_BUILDKIT_APPARMOR ? { apparmor: env.SAND_BROKER_BUILDKIT_APPARMOR } : {}),
+      ...(env.SAND_BROKER_BUILDKIT_CA && isCertificate(env.SAND_BROKER_BUILDKIT_CA) ? { ca: env.SAND_BROKER_BUILDKIT_CA } : {}),
     },
     ...(env.SAND_BROKER_SOCKET_VOLUME
       ? {

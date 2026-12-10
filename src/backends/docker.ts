@@ -179,8 +179,11 @@ export function brokerSettings(
   };
 }
 
-/** The `docker run` arguments of a broker container (no "docker" and no "run"). */
-export function brokerRunArgs(sandboxId: string, generation: number, settings: BrokerSettings, image: string, socket: string): string[] {
+/**
+ * The `docker run` arguments of a broker container (no "docker" and no "run"). `ca`: the certificate authority of the
+ * proxy of the sandbox, which the BuildKit builder trusts (SAND_BROKER_BUILDKIT_CA).
+ */
+export function brokerRunArgs(sandboxId: string, generation: number, settings: BrokerSettings, image: string, socket: string, ca?: string): string[] {
   const socketVolume = socketVolumeName(sandboxId, generation);
   return [
     "--detach",
@@ -244,6 +247,7 @@ export function brokerRunArgs(sandboxId: string, generation: number, settings: B
     `SAND_BROKER_WORKSPACE_DIR=${WORKSPACE_DIR}`,
     "--env",
     `SAND_BROKER_EGRESS=${settings.closed ? "closed" : "open"}`,
+    ...(ca ? ["--env", `SAND_BROKER_BUILDKIT_CA=${ca}`] : []),
     // The broker resolves the alias of the sandbox at each connection: no old address from a cache.
     "--env",
     "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0",
@@ -383,7 +387,7 @@ export class DockerBackend implements Backend {
       if (this.broker && (await this.imageRecipe(spec.image)) >= DOCKER_RECIPE) {
         broker = brokerSettings(key, generation, spec, egress, proxy !== null);
         if (!proxy) await this.ensureNetwork(sandboxId, key, generation, false);
-        await this.createBroker(sandboxId, generation, broker, spec.image);
+        await this.createBroker(sandboxId, generation, broker, spec.image, proxy ? await this.proxyAuthority(proxy.container) : undefined);
       }
     } catch (error) {
       await this.removeProxies(sandboxId, generation);
@@ -539,7 +543,7 @@ export class DockerBackend implements Backend {
       // A repair: make the broker container again if it is gone.
       const sandboxId = container.Config.Labels?.[LABEL_SANDBOX] ?? "";
       if (!(await this.inspectContainer(broker.container))) {
-        await this.createBroker(sandboxId, placement.generation, broker, container.Config.Image ?? "");
+        await this.createBroker(sandboxId, placement.generation, broker, container.Config.Image ?? "", authority ?? undefined);
       } else await this.must(["start", broker.container]);
     }
     await this.must(["start", placement.ref]);
@@ -851,10 +855,10 @@ export class DockerBackend implements Backend {
    * Make the Docker broker container of a placement (src/docker-broker/broker.ts), on the network of the placement,
    * and wait until it answers. Only this container has the engine socket.
    */
-  private async createBroker(sandboxId: string, generation: number, settings: BrokerSettings, image: string): Promise<void> {
+  private async createBroker(sandboxId: string, generation: number, settings: BrokerSettings, image: string, ca?: string): Promise<void> {
     await this.run(["rm", "--force", settings.container]);
     await this.ensureSocketVolume(sandboxId, generation);
-    await this.must(["run", ...brokerRunArgs(sandboxId, generation, settings, image, this.engineSocket)], DOCKER_CREATE_TIMEOUT_MS);
+    await this.must(["run", ...brokerRunArgs(sandboxId, generation, settings, image, this.engineSocket, ca)], DOCKER_CREATE_TIMEOUT_MS);
     for (let attempt = 0; attempt < 40; attempt++) {
       const logs = await this.run(["logs", settings.container]);
       const text = `${decoder.decode(logs.stdout)}${decoder.decode(logs.stderr)}`;

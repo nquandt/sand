@@ -222,18 +222,16 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   }, 60_000);
 
   test("DEBUG", async () => {
-    for (const args of [
-      ["buildx", "ls"],
-      ["buildx", "build", "--progress", "plain", "."],
-      ["build", "--progress", "plain", "."],
-      ["builder", "build", "--progress", "plain", "."],
-    ]) {
-      const r = await run(["docker", "--debug", ...args], client.a, join(dir, "plain"));
-      console.log(`== docker ${args.join(" ")}: ${r.code}
-${r.out}
-${r.err.split("
-").filter((l) => !/unimplemented call|commandconn: starting/.test(l)).slice(0, 25).join("
-")}`);
+    const cases: [string[], Record<string, string>][] = [
+      [["buildx", "ls"], {}],
+      [["buildx", "build", "--progress", "plain", "."], {}],
+      [["build", "--progress", "plain", "."], {}],
+      [["build", "--progress", "plain", "."], { BUILDX_BUILDER: "sand" }],
+    ];
+    for (const [args, extra] of cases) {
+      const r = await run(["docker", "--debug", ...args], { ...client.a, ...extra }, join(dir, "plain"));
+      const err = r.err.split("\n").filter((l) => !/unimplemented call|commandconn: starting/.test(l)).slice(0, 25).join("\n");
+      console.log(`== docker ${args.join(" ")} ${JSON.stringify(extra)}: ${r.code}\n${r.out}\n${err}`);
     }
     console.log(await run(["sh", "-c", "docker version; cat $HOME/.docker/config.json; ls -la $HOME/.docker $HOME/.docker/buildx; cat $HOME/.docker/buildx/current"], client.a));
   }, 300_000);
