@@ -1590,8 +1590,10 @@ added capability, the sandbox network and the limits.
   another profile.
 - A host that restricts user namespaces with no profile loaded: the start of the builder fails, and the build gets a
   `sand:` message that names the profile and the command.
-- Docker Desktop (its own Linux VM) has no such restriction. The Azure Docker host is not checked yet (post-release
-  E2E).
+- Docker Desktop (its own Linux VM) has no such restriction. The Azure Docker host (checked in the POC with 0.26.0,
+  2026-12-10) has no AppArmor (kernel 6.12 of the platform, Ubuntu 24.04 in the container, the engine's seccomp
+  `builtin`) and allows user namespaces (`user.max_user_namespaces` 16620): the builder starts with
+  `apparmor` not set.
 
 ### The certificate authority of the sandbox
 
@@ -1697,11 +1699,23 @@ images of sandbox A.
 - A loaded image has no `sand.broker` label: `docker image prune` (label filter) does not remove it; `docker rmi`
   does. A label on load would change the config of the image, thus the digests of the config, the manifest and the
   index, in the stream of the load: not a small change, left for later.
-- The builder image is pulled by the engine: on Azure in mode `deny` the pull fails, and the build gets a `sand:`
-  message.
-- Azure needs a POC check after the release: unprivileged user namespaces and AppArmor in the kernel of the Docker
-  host sandbox, and the authority of the platform proxy in the builder.
-- A `RUN` step to a host that the proxy reads needs the secret line above.
+- The builder image is pulled by the engine: on Azure in mode `deny` the pull fails (Docker Hub answers 403 through
+  the egress), so no build works in a sandbox with the egress `deny`. The broker answers the exec of the builder with
+  a `sand:` message (502), but buildx (remote driver) does not show it: the build waits and ends with
+  `[internal] waiting for connection: context deadline exceeded` (seen in the POC with 0.26.0). The same holds for the
+  AppArmor message above.
+- `RUN --network=none`, and each `# syntax=` frontend (BuildKit runs a frontend container with the network `none`),
+  fail with `exit code: 1` and no message: the network `none` makes a new network namespace, and the seccomp profile
+  of the builder refuses `CLONE_NEWNET` by design. The built-in Dockerfile frontend (no `# syntax=` line) has the
+  heredocs, `COPY --link` and the `RUN --mount` kinds. Found in the POC with 0.26.0; the CI job does not build a
+  Dockerfile with `# syntax=`. A fix (allow a network namespace for the frontend only, or another network mode for
+  `none`) is open.
+- A `RUN` step to a host that the proxy reads needs the secret line above. On Azure that is not enough: a step goes
+  out through the egress of the Docker host sandbox, which has the egress mode of the sandbox but no credential rules
+  of its feeds, so the platform proxy does not read the request and adds no credential (the POC with 0.26.0: the
+  feed `sand-test` answers 401 to a step with or without `sand-ca`, and to `docker run`; 200 to the agent sandbox).
+  Package feeds with a credential work in a step on the Docker backend only. The authority of the platform proxy is
+  not needed in a step on Azure today.
 
 ## Open items
 
