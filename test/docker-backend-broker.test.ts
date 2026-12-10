@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
   BROKER_HOST,
+  BUILD_PROXY_SCRIPT,
   DockerBackend,
   LABEL_BROKER,
   PROXY_ENV,
@@ -164,5 +166,53 @@ describe("docker backend: create with the broker", () => {
     expect(filters).toEqual(["ps --all", "network ls", "volume ls"]);
     // The socket volumes of the broker go too.
     expect(calls().some((args) => args[0] === "volume" && args[1] === "ls" && args.includes("label=sand.socket.sandbox=sbx_3"))).toBe(true);
+    // The BuildKit builder and its cache volume (the label sand.builder), before the network of the placement.
+    const builder = calls().map((args, index) => ({ args, index })).filter(({ args }) => args.includes("label=sand.builder=sbx_3"));
+    expect(builder.map(({ args }) => `${args[0]} ${args[1]}`)).toEqual(["ps --all", "volume ls"]);
+    const networkRemoval = calls().findIndex((args) => args[0] === "network" && args[1] === "ls" && args.includes("label=sand.proxy.sandbox=sbx_3"));
+    expect(builder[0]!.index).toBeLessThan(networkRemoval);
+  });
+
+  test.skipIf(process.platform === "win32")("a move of the placement removes the builder, not its cache volume", async () => {
+    const { backend, calls } = fakeDocker("17");
+    await backend.remove({ backend: "docker", ref: "gone", generation: 1 }, { keepState: true, sandboxId: "sbx_4" });
+    const builder = calls().filter((args) => args.includes("label=sand.builder=sbx_4"));
+    expect(builder.map((args) => `${args[0]} ${args[1]}`)).toEqual(["ps --all"]);
+  });
+
+  test.skipIf(process.platform === "win32")("the create writes the proxy of the builds in the Docker config of the sandbox", async () => {
+    const { backend, calls } = fakeDocker("17");
+    await backend.create({ sandboxId: "sbx_5", generation: 1, spec: { name: "box", backend: "docker", image: "sand-base:17" } });
+    const exec = calls().filter((args) => args[0] === "exec" && args.includes(BUILD_PROXY_SCRIPT));
+    expect(exec).toEqual([["exec", "--interactive", "0123456789abcdef", "sh", "-c", BUILD_PROXY_SCRIPT]]);
+  });
+});
+
+describe("docker backend: the proxy of the builds", () => {
+  const hasJq = spawnSync("jq", ["--version"]).status === 0 && spawnSync("sh", ["-c", "true"]).status === 0;
+  const run = (config: string, input: string): string | null => {
+    const home = mkdtempSync(join(dir, "config-"));
+    if (config) writeFileSync(join(home, "config.json"), config);
+    const result = spawnSync("sh", ["-c", BUILD_PROXY_SCRIPT], { input, env: { ...process.env, DOCKER_CONFIG: home } });
+    expect(result.status).toBe(0);
+    try {
+      return readFileSync(join(home, "config.json"), "utf8");
+    } catch {
+      return null;
+    }
+  };
+  const proxies = { httpProxy: "http://sand-proxy:3128", httpsProxy: "http://sand-proxy:3128", noProxy: "localhost,sand-docker" };
+
+  test.skipIf(!hasJq)("proxies.default is set, the other keys stay; null removes it", () => {
+    expect(JSON.parse(run('{"auths":{"ghcr.io":{}},"proxies":{"other":{"httpProxy":"x"}}}', JSON.stringify(proxies))!)).toEqual({
+      auths: { "ghcr.io": {} },
+      proxies: { other: { httpProxy: "x" }, default: proxies },
+    });
+    expect(JSON.parse(run("", JSON.stringify(proxies))!)).toEqual({ proxies: { default: proxies } });
+    expect(JSON.parse(run(`{"auths":{},"proxies":{"default":${JSON.stringify(proxies)}}}`, "null")!)).toEqual({ auths: {} });
+  });
+
+  test.skipIf(!hasJq)("a config.json that is not JSON stays as it is", () => {
+    expect(run("not json", JSON.stringify(proxies))).toBe("not json");
   });
 });

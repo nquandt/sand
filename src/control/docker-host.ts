@@ -440,11 +440,14 @@ export class DockerHostManager {
     }
   }
 
-  /** The number of running containers in the Docker host. Null: the count failed. */
+  /**
+   * The number of running containers of the agent in the Docker host (the label sand.broker). Not the BuildKit builder
+   * of the sandbox (sand-builder, the label sand.builder): an idle builder does not keep the host. Null: the count failed.
+   */
   private async runningContainers(ref: string): Promise<number | null> {
     try {
       // The engine socket is for root: sudo first. No engine: no container.
-      const script = "{ sudo -n docker ps -q 2>/dev/null || docker ps -q 2>/dev/null; } | wc -l";
+      const script = "{ sudo -n docker ps -q --filter label=sand.broker 2>/dev/null || docker ps -q --filter label=sand.broker 2>/dev/null; } | wc -l";
       const result = await this.backend.exec(this.placement(ref), { argv: ["sh", "-c", script] });
       if (result.exitCode !== 0) return null;
       const count = Number(new TextDecoder().decode(result.stdout).trim());

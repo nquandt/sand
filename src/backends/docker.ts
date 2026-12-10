@@ -10,6 +10,7 @@ import type {
   RequestRules,
 } from "../contract/backend.ts";
 import { LOCAL_FORWARD_HEADERS } from "../contract/backend.ts";
+import { builderName, LABEL_BUILDER } from "../docker-broker/builder.ts";
 import {
   SandError,
   STATE_DIR,
@@ -90,6 +91,16 @@ export const PROXY_ADDRESS = "http://sand-proxy:3128";
 /** The certificate of the proxy authority in the sandbox. update-ca-certificates adds it to the system list. */
 export const PROXY_CA_PATH = "/usr/local/share/ca-certificates/sand-proxy.crt";
 const PROXY_SCRIPT = "/usr/local/lib/sand/proxy.ts";
+
+/**
+ * Write `proxies.default` (the JSON on stdin; null: remove it) in the Docker config of the user of the sandbox, keeping
+ * the other keys. Runs as the user of the sandbox (the file is in its home folder).
+ */
+export const BUILD_PROXY_SCRIPT =
+  'command -v jq >/dev/null || exit 0; d="${DOCKER_CONFIG:-$HOME/.docker}"; f="$d/config.json"; p=$(cat); ' +
+  'mkdir -p "$d" && { [ -s "$f" ] && cat "$f" || echo "{}"; } | ' +
+  "jq --argjson p \"$p\" 'if $p == null then (del(.proxies.default) | if .proxies == {} then del(.proxies) else . end) else .proxies.default = $p end' > \"$f.sand\" " +
+  '&& mv "$f.sand" "$f" || rm -f "$f.sand"';
 
 /** The variables of a sandbox with a proxy. The values are not secrets. */
 export const PROXY_ENV: Record<string, string> = {
@@ -437,6 +448,7 @@ export class DockerBackend implements Backend {
       if (result.exitCode !== 0) throw dockerError("docker run", result);
       if (proxy) await this.installAuthority(ref, await this.proxyAuthority(proxy.container));
       if (broker) await this.installNames(ref);
+      if (broker) await this.installBuildProxy(ref, broker.env);
     } catch (error) {
       if (ref) await this.run(["rm", "--force", "--volumes", ref]);
       if (proxy) await this.removeProxies(sandboxId, generation);
@@ -505,6 +517,8 @@ export class DockerBackend implements Backend {
       }
     }
     await this.must(["stop", "--time", "10", placement.ref]);
+    // The BuildKit builder of the sandbox (the broker makes it at the first build, and starts it again).
+    if (broker && sandboxId) await this.run(["stop", "--time", "5", builderName(sandboxId)]);
     const proxy = labels[LABEL_PROXY];
     if (proxy) await this.run(["stop", "--time", "5", proxy]);
     if (broker) await this.run(["stop", "--time", "5", broker.container]);
@@ -531,6 +545,7 @@ export class DockerBackend implements Backend {
     await this.must(["start", placement.ref]);
     if (authority !== null) await this.installAuthority(placement.ref, authority);
     if (container && broker) await this.installNames(placement.ref);
+    if (container && broker) await this.installBuildProxy(placement.ref, broker.env);
     if (container && broker) await this.restartAgentContainers(placement.ref, container.Config.Labels?.[LABEL_SANDBOX] ?? "");
   }
 
@@ -540,12 +555,15 @@ export class DockerBackend implements Backend {
     const sandboxId = await this.brokerSandbox(placement);
     const running = sandboxId ? await this.agentContainers(sandboxId, ["--filter", "status=running"]) : [];
     if (running.length > 0) await this.run(["pause", ...running]);
+    // The builder pauses too (a build stops with the sandbox). It may not be there, or not run: no error.
+    if (sandboxId) await this.run(["pause", builderName(sandboxId)]);
   }
 
   async resume(placement: Placement): Promise<void> {
     const sandboxId = await this.brokerSandbox(placement);
     const paused = sandboxId ? await this.agentContainers(sandboxId, ["--filter", "status=paused"]) : [];
     if (paused.length > 0) await this.run(["unpause", ...paused]);
+    if (sandboxId) await this.run(["unpause", builderName(sandboxId)]);
     await this.must(["unpause", placement.ref]);
   }
 
@@ -560,6 +578,9 @@ export class DockerBackend implements Backend {
     if (sandboxId) {
       // The containers of the agent on the network of the placement; with the state also all its objects.
       await this.removeAgentObjects(sandboxId, options.keepState ? placement.generation : undefined);
+      // The BuildKit builder is on the network of the placement: it goes with the placement (before the network). Its
+      // cache volume stays with the state.
+      await this.removeBuilder(sandboxId, !options.keepState);
       // The proxy, its rules (with the sandbox token), the broker and the network go with the placement.
       await this.removeProxies(sandboxId, options.keepState ? placement.generation : undefined);
     }
@@ -964,6 +985,38 @@ export class DockerBackend implements Backend {
     if (result.exitCode === 126 || result.exitCode === 127) return;
     if (result.exitCode !== 0 || !text.includes("BEGIN CERTIFICATE")) throw dockerError("the authority of the names", result);
     await this.installAuthority(ref, text, NAMES_CA_PATH);
+  }
+
+  /**
+   * The BuildKit builder of a sandbox (the broker makes it, src/docker-broker/builder.ts): its container, and with
+   * `volume` its cache volume (the label sand.builder). Neither has the label sand.broker: the agent cannot name them.
+   */
+  private async removeBuilder(sandboxId: string, volume: boolean): Promise<void> {
+    const containers = decoder
+      .decode(await this.must(["ps", "--all", "--quiet", "--no-trunc", "--filter", `label=${LABEL_BUILDER}=${sandboxId}`]))
+      .split(/\s+/)
+      .filter(Boolean);
+    if (containers.length > 0) await this.must(["rm", "--force", "--volumes", ...containers]);
+    if (!volume) return;
+    const volumes = decoder
+      .decode(await this.must(["volume", "ls", "--quiet", "--filter", `label=${LABEL_BUILDER}=${sandboxId}`]))
+      .split(/\s+/)
+      .filter(Boolean);
+    if (volumes.length > 0) await this.must(["volume", "rm", "--force", ...volumes]);
+  }
+
+  /**
+   * The proxy of the builds (docs/docker-design.md, "BuildKit in a sandbox"): buildx gives `proxies.default` of
+   * ~/.docker/config.json to each build as the build arguments HTTP_PROXY and others, thus the steps of a build use the
+   * proxy of the sandbox. Without a proxy (no variables), the key goes. An image with no jq, or a config.json that is
+   * not JSON: nothing changes (a build then has no proxy arguments, as with no config).
+   */
+  private async installBuildProxy(ref: string, env: Record<string, string>): Promise<void> {
+    const proxies = env.HTTP_PROXY ? { httpProxy: env.HTTP_PROXY, httpsProxy: env.HTTPS_PROXY ?? env.HTTP_PROXY, noProxy: env.NO_PROXY ?? "" } : null;
+    await this.run(["exec", "--interactive", ref, "sh", "-c", BUILD_PROXY_SCRIPT], {
+      stdin: new TextEncoder().encode(JSON.stringify(proxies)),
+      timeoutMs: 30_000,
+    });
   }
 
   /** Put the certificate of an authority (default: the proxy authority) in the system list of the sandbox. */
