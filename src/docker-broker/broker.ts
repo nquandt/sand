@@ -21,9 +21,13 @@
  * - A bind of the engine socket (for example `-v /var/run/docker.sock:/var/run/docker.sock`, as Ryuk of
  *   Testcontainers asks) becomes a read-only mount of the scoped socket: a Unix socket that this broker serves, with
  *   the same policy and scope. The real engine socket never goes into a container.
- * - Swarm, services, nodes, secrets, configs, plugins and `system df` are refused.
+ * - Swarm, services, nodes, secrets, configs, plugins, `system df`, `docker load`, the build cache prune and BuildKit
+ *   (`/grpc`, `/session`, `/build?version=2`: the broker cannot read its requests) are refused.
+ * - Images are of the whole engine. A name that the sandbox writes (build, tag, commit, import) goes into the namespace
+ *   of the sandbox, and a name that it reads is of its namespace first (images.ts): no sandbox can put an image under
+ *   a name that another sandbox runs.
  *
- * The file uses only Bun, the built-in modules and names.ts, thus it compiles with no other file of sand.
+ * The file uses only Bun, the built-in modules, names.ts and images.ts, thus it compiles with no other file of sand.
  *
  * Settings (environment):
  * - SAND_BROKER_SANDBOX: the sandbox ID (required).
@@ -37,8 +41,8 @@
  * - SAND_BROKER_WORKSPACE_VOLUME: optional, the workspace volume of the sandbox. A bind of a path in
  *   SAND_BROKER_WORKSPACE_DIR (default /workspace) becomes a mount of this volume, with the same subpath. Without it,
  *   each bind of a path is refused.
- * - SAND_BROKER_EGRESS: "open" (default) or "closed" (the egress of the sandbox is not open). A closed sandbox cannot
- *   use a BuildKit build: its steps run on the network of the engine, not on the sandbox network.
+ * - SAND_BROKER_EGRESS: "open" (default) or "closed" (the egress of the sandbox is not open). The policy no longer
+ *   reads it: BuildKit (whose steps run on the network of the engine) is refused in each sandbox.
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -60,6 +64,7 @@ import { lookup } from "node:dns/promises";
 import { chmodSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
+import { IMAGE_DOMAIN, isReserved, namespaceOf, parseImageName, sandboxImage, sandboxRepository, visibleImage, visibleImages } from "./images.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
 /** On each object that the broker makes. The broker sees only the objects with this label. */
@@ -261,6 +266,106 @@ export function planUpdate(scope: BrokerScope, spec: Record<string, unknown>): R
   if (present("MemorySwap")) body.MemorySwap = capped(spec.MemorySwap, 2 * scope.memoryBytes, true);
   if (present("PidsLimit")) body.PidsLimit = capped(spec.PidsLimit, scope.pidsLimit, false);
   return body;
+}
+
+/**
+ * The driver options of a new network that a sandbox may set: each acts only inside the network. The other bridge
+ * options reach the host: `com.docker.network.bridge.name` (an existing bridge of the host), the host binding address,
+ * IP masquerade, the gateway mode (`routed` opens the network to the host), the trusted host interfaces.
+ */
+export const NETWORK_OPTIONS = new Set(["com.docker.network.driver.mtu", "com.docker.network.bridge.enable_icc", "com.docker.network.container_iface_prefix"]);
+
+/**
+ * The policy of `POST /networks/create`: the bridge driver, the options of NETWORK_OPTIONS, no IPAM driver, options or
+ * fixed subnets (a subnet of the host network would take its route on the host), no swarm fields. The network is
+ * internal (`Internal: false` of the agent does not win): the only way out of a container is the sandbox network.
+ */
+export function planNetwork(scope: BrokerScope, spec: Record<string, unknown>): Record<string, unknown> {
+  if (spec.Driver !== undefined && spec.Driver !== null && spec.Driver !== "" && spec.Driver !== "bridge") {
+    throw new Refusal(403, `the network driver "${String(spec.Driver)}" is not allowed`);
+  }
+  if (spec.ConfigFrom || spec.ConfigOnly || spec.Ingress || spec.Attachable) throw new Refusal(403, "this network option is not allowed");
+  if (spec.Scope !== undefined && spec.Scope !== null && spec.Scope !== "" && spec.Scope !== "local") {
+    throw new Refusal(403, `the network scope "${String(spec.Scope)}" is not allowed`);
+  }
+  const options = spec.Options;
+  if (options !== undefined && options !== null && !isPlainObject(options)) throw new Refusal(400, "the network options must be an object");
+  for (const key of Object.keys(options ?? {})) {
+    if (!NETWORK_OPTIONS.has(key)) throw new Refusal(403, `the network option "${key}" is not allowed in a sandbox`);
+  }
+  const ipam = spec.IPAM;
+  if (ipam !== undefined && ipam !== null) {
+    if (!isPlainObject(ipam)) throw new Refusal(400, "the IPAM of a network must be an object");
+    if (ipam.Driver !== undefined && ipam.Driver !== null && ipam.Driver !== "" && ipam.Driver !== "default") {
+      throw new Refusal(403, `the IPAM driver "${String(ipam.Driver)}" is not allowed`);
+    }
+    if (hasEntries(ipam.Options)) throw new Refusal(403, "IPAM options are not allowed in a sandbox");
+    if (hasEntries(ipam.Config)) throw new Refusal(403, "a fixed subnet is not allowed in a sandbox (it can take a route of the host); the engine gives one");
+  }
+  return {
+    ...spec,
+    Name: engineName(scope, String(spec.Name ?? "")),
+    // The only way out of a container is the sandbox network.
+    Internal: true,
+    Labels: ownLabels(scope, spec.Labels),
+  };
+}
+
+// == Image names (images.ts)
+
+const LOAD_REFUSED = "docker load is not available in a sandbox: the engine is shared, and an archive names its own images; build the image, or pull it from a registry";
+
+function reservedName(name: string): Refusal {
+  return new Refusal(400, `the image name "${name}" is reserved: the names under ${IMAGE_DOMAIN} are the image names of the sandboxes`);
+}
+
+/** The engine name of a name that the sandbox writes (`docker build -t`): in the namespace of the sandbox. */
+export function writeImage(scope: BrokerScope, name: string): string {
+  const parsed = parseImageName(name);
+  if (!parsed || parsed.digest !== undefined) throw new Refusal(400, `"${name}" is not a valid image name with a tag`);
+  if (isReserved(parsed)) throw reservedName(name);
+  const engine = sandboxImage(scope.sandbox, parsed);
+  if (!engine) throw new Refusal(400, `the image name "${name}" is too long`);
+  return engine;
+}
+
+/** The `repo` and `tag` of a tag, a commit or an import: the repository in the namespace of the sandbox. */
+function writeRepository(scope: BrokerScope, query: URLSearchParams): void {
+  const repo = query.get("repo");
+  if (!repo) return;
+  const parsed = parseImageName(repo);
+  if (!parsed || parsed.digest !== undefined) throw new Refusal(400, `"${repo}" is not a valid repository name`);
+  if (isReserved(parsed)) throw reservedName(repo);
+  const repository = sandboxRepository(scope.sandbox, parsed);
+  if (!repository) throw new Refusal(400, `the image name "${repo}" is too long`);
+  query.set("repo", repository);
+  query.set("tag", query.get("tag") || parsed.tag || "latest");
+}
+
+/** A name that the sandbox reads: refused under IMAGE_DOMAIN (the namespace of another sandbox). */
+function readImage(name: string): string {
+  const parsed = parseImageName(name);
+  if ((parsed && isReserved(parsed)) || name.toLowerCase().startsWith(`${IMAGE_DOMAIN}/`)) throw reservedName(name);
+  return name;
+}
+
+/** The reference filters of an image list: each also matches the same name in the namespace of the sandbox. */
+function addReferenceFilter(scope: BrokerScope, query: URLSearchParams): void {
+  const raw = query.get("filters");
+  if (!raw) return;
+  const filters = JSON.parse(raw) as Record<string, string[] | Record<string, boolean>>;
+  const references = filters.reference;
+  if (!references) return;
+  const patterns = Array.isArray(references) ? references : Object.keys(references).filter((key) => references[key]);
+  const added = patterns.flatMap((pattern) => {
+    const parsed = parseImageName(pattern);
+    if (!parsed || parsed.digest !== undefined || isReserved(parsed)) return [];
+    const repository = sandboxRepository(scope.sandbox, parsed);
+    return repository ? [parsed.tag ? `${repository}:${parsed.tag}` : repository] : [];
+  });
+  if (Array.isArray(references)) references.push(...added);
+  else for (const name of added) references[name] = true;
+  query.set("filters", JSON.stringify(filters));
 }
 
 export interface ContainerPlan {
@@ -513,12 +618,26 @@ export interface RequestPlan {
   /** For a new container: the volumes to make (or check), the networks and containers to check. */
   container?: ContainerPlan;
   /** The answer is JSON with names to change back. */
-  answer?: "container" | "containers" | "volume" | "volumes" | "network" | "networks";
+  answer?: "container" | "containers" | "volume" | "volumes" | "network" | "networks" | "image" | "images" | "removed";
   /**
    * A change of the running containers (the ports of the forwarder). "start": a start, restart or unpause; the broker
    * checks the host ports first. "change": a stop, kill, pause or remove.
    */
   lifecycle?: "start" | "change";
+  /** The image names that the sandbox reads: the broker finds each in the engine before the request goes on. */
+  images?: ImageReads;
+}
+
+/**
+ * The image names of a request that the sandbox reads (images.ts). Each is the name in the namespace of the sandbox if
+ * the engine has it, else the name as it is. `use`: "run" (a new container: a shared image that another sandbox built
+ * is refused), "push" (an image of the namespace is refused), "remove" or "read".
+ */
+export interface ImageReads {
+  names: string[];
+  use: "read" | "run" | "push" | "remove";
+  /** Put the engine names (in the order of `names`) in the plan. */
+  apply: (engineNames: string[]) => void;
 }
 
 const START_ACTIONS = new Set(["start", "restart", "unpause"]);
@@ -563,7 +682,7 @@ const POLICY_FIELDS = [
   "ExposedPorts", "Env", "Image", "Labels", "NanoCpus", "Memory", "MemorySwap", "PidsLimit", "CpuQuota", "CpuPeriod",
   "CpuRealtimePeriod", "CpuRealtimeRuntime", "Driver", "DriverOpts", "ClusterVolumeSpec", "ConfigFrom", "ConfigOnly",
   "Ingress", "Attachable", "Internal", "Container", "User", "VolumeDriver", "Volumes", "StorageOpt", "Tmpfs",
-  "Annotations", "Config",
+  "Annotations", "Config", "IPAM", "Scope",
 ];
 const POLICY_NAMES = new Map(POLICY_FIELDS.map((field) => [field.toUpperCase(), field]));
 /** The fields whose value is a map: its keys are data (label names, network names, ports), not field names. */
@@ -610,8 +729,6 @@ function decodePath(pathname: string): { raw: string[]; decoded: string[] } {
   }
 }
 
-const BUILDKIT_CLOSED = "a BuildKit build is not available in a sandbox whose egress is not open; use the classic builder (no buildx, or DOCKER_BUILDKIT=0)";
-
 const REFUSED_PREFIXES = ["/swarm", "/services", "/nodes", "/secrets", "/configs", "/plugins", "/tasks", "/system/df"];
 
 /** The plan of one request. `body` is the parsed JSON body when the request has one (else undefined). */
@@ -647,6 +764,10 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     if (query.get("name")) query.set("name", engineName(scope, query.get("name")!));
     const container = planContainer(scope, body ?? {});
     const plan = out(path, { body: container.body, container, json: true });
+    // The image: the name of the sandbox first (images.ts).
+    if (typeof container.body.Image === "string" && container.body.Image !== "") {
+      plan.images = { names: [readImage(container.body.Image)], use: "run", apply: ([engineName]) => (container.body.Image = engineName!) };
+    }
     // A mount with a subpath (the workspace or the scoped socket) needs API 1.45: with an older version in the path
     // (Docker.DotNet of .NET Testcontainers sends 1.41), the engine refuses "VolumeOptions.Subpath".
     if (hasSubpath(container.body) && olderApi(version, SUBPATH_API)) plan.target = `/v${SUBPATH_API}${plan.target.slice(version.length)}`;
@@ -678,9 +799,11 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     const rest = parts.slice(3).map(segment).join("/");
     return out(`/exec/${segment(parts[2])}${rest ? `/${rest}` : ""}`, { owned: [{ kind: "exec", ref: parts[2] }] });
   }
-  if (path === "/commit" && query.get("container")) {
+  if (path === "/commit") {
+    if (!query.get("container")) throw new Refusal(400, "a commit needs a container");
     const ref = engineRef(scope, query.get("container")!);
     query.set("container", ref);
+    writeRepository(scope, query);
     return out(path, { owned: [{ kind: "container", ref }] });
   }
 
@@ -711,19 +834,7 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     return out(path, { answer: path === "/networks" ? "networks" : undefined });
   }
   if (path === "/networks/create" && method === "POST") {
-    const spec = body ?? {};
-    if (spec.Driver && spec.Driver !== "bridge") throw new Refusal(403, `the network driver "${String(spec.Driver)}" is not allowed`);
-    if (spec.ConfigFrom || spec.ConfigOnly || spec.Ingress || spec.Attachable) throw new Refusal(403, "this network option is not allowed");
-    return out(path, {
-      body: {
-        ...spec,
-        Name: engineName(scope, String(spec.Name ?? "")),
-        // The only way out of a container is the sandbox network.
-        Internal: true,
-        Labels: ownLabels(scope, spec.Labels),
-      },
-      json: true,
-    });
+    return out(path, { body: planNetwork(scope, body ?? {}), json: true });
   }
   if (parts[1] === "networks" && parts[2]) {
     const ref = engineRef(scope, parts[2]);
@@ -748,17 +859,25 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     addLabelFilter(scope, query);
     return out(path);
   }
-  // Build: no host network. The steps of a classic build run on the sandbox network (its egress) with the proxy
-  // variables. A BuildKit build (version=2) runs its steps on the network of the engine: a closed sandbox refuses it.
+  // Build: the classic builder only. Its steps run on the sandbox network (its egress) with the proxy variables, and
+  // no host network. BuildKit (version=2, /grpc, /session) is refused: its requests go through a gRPC session that the
+  // broker cannot read (the entitlements network.host and security.insecure, the cache, the outputs). The engine of the
+  // Docker host also denies the two entitlements (images/base/daemon.json).
+  if (path === "/build/prune") throw new Refusal(403, BUILD_PRUNE_REFUSED);
   if (path === "/build") {
+    if (query.get("version") === "2") throw new Refusal(403, BUILDKIT_REFUSED);
     const mode = query.get("networkmode") ?? "";
     if (/^host$/i.test(mode)) throw new Refusal(403, "a build with the host network is not allowed");
-    // The image gets the labels of the sandbox: the sandbox may remove it (DELETE /images/<name>).
-    query.set("labels", JSON.stringify(ownLabels(scope, JSON.parse(query.get("labels") || "{}"))));
-    if (query.get("version") === "2") {
-      if (scope.closed) throw new Refusal(403, BUILDKIT_CLOSED);
-      return out(path);
+    for (const entitlement of query.getAll("allow").flatMap((value) => value.split(","))) {
+      if (entitlement.trim() !== "") throw new Refusal(403, `the build entitlement "${entitlement.trim()}" is not allowed in a sandbox`);
     }
+    if (query.get("cgroupparent")) throw new Refusal(403, "a build with a cgroup parent is not allowed in a sandbox");
+    // The tags go into the namespace of the sandbox (images.ts).
+    const tags = query.getAll("t");
+    query.delete("t");
+    for (const tag of tags) query.append("t", writeImage(scope, tag));
+    // The image gets the labels of the sandbox.
+    query.set("labels", JSON.stringify(ownLabels(scope, JSON.parse(query.get("labels") || "{}"))));
     const owned: RequestPlan["owned"] = [];
     if (mode === "" || mode === "default" || mode === "bridge" || mode === scope.network) query.set("networkmode", scope.network);
     else if (mode !== "none") {
@@ -771,19 +890,97 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     if (Object.keys(buildArgs).length > 0) query.set("buildargs", JSON.stringify(buildArgs));
     return out(path, { owned });
   }
-  // buildx (and `docker build` with BuildKit) talks to BuildKit through /grpc and /session: as /build?version=2.
-  if ((path === "/grpc" || path === "/session") && scope.closed) throw new Refusal(403, BUILDKIT_CLOSED);
-  // Images are of the whole engine. Only an image with the label of the sandbox (built here) may be removed, and a
+  // buildx (and `docker build` with BuildKit) talks to BuildKit through /grpc and /session.
+  if (path === "/grpc" || path === "/session") throw new Refusal(403, BUILDKIT_REFUSED);
+
+  // Images are of the whole engine. A name that the sandbox writes goes into its namespace; a name that it reads is of
+  // its namespace first (images.ts). Only an image with the label of the sandbox (built here) may be removed, and a
   // prune removes only those.
+  if (parts[1] === "images") return planImages(scope, version, method, parts, query, out);
+  // Ping, version, info, auth, distribution, events: as they are.
+  return out(rawPath);
+}
+
+const BUILDKIT_REFUSED = "BuildKit (buildx, /grpc, /session) is not available in a sandbox: the broker cannot read its requests; use the classic builder (DOCKER_BUILDKIT=0 docker build)";
+const BUILD_PRUNE_REFUSED = "the build cache is of the whole engine and has no sandbox labels: docker builder prune is not available in a sandbox";
+
+/** A part of an image name in a path: ":" and "@" stay (the engine reads both forms). */
+function imagePathPart(part: string): string {
+  return encodeURIComponent(part).replace(/%3A/gi, ":").replace(/%40/g, "@");
+}
+
+/** The image routes (`/images/...`). `parts`: the decoded path, with "" first. */
+function planImages(
+  scope: BrokerScope,
+  version: string,
+  method: string,
+  parts: string[],
+  query: URLSearchParams,
+  out: (newPath: string, extra?: Partial<RequestPlan>) => RequestPlan,
+): RequestPlan {
+  const path = parts.join("/");
+  if (path === "/images/load") throw new Refusal(403, LOAD_REFUSED);
   if (path === "/images/prune" && method === "POST") {
     addLabelFilter(scope, query);
     return out(path);
   }
-  if (parts[1] === "images" && parts.length > 2 && method === "DELETE") {
-    return out(rawPath, { owned: [{ kind: "image", ref: parts.slice(2).join("/") }] });
+  if (path === "/images/json") {
+    addReferenceFilter(scope, query);
+    return out(path, { answer: "images" });
   }
-  // Images, ping, version, info, auth, distribution, session, grpc: as they are.
-  return out(rawPath);
+  if (path === "/images/search") return out(path);
+  if (path === "/images/create" && method === "POST") {
+    // A pull writes the shared name, with the content of the registry. An import (fromSrc) writes a name of the sandbox.
+    if (query.get("fromImage")) readImage(query.get("fromImage")!);
+    if (query.get("fromSrc") !== null) writeRepository(scope, query);
+    return out(path);
+  }
+  if (path === "/images/get") {
+    const names = query.getAll("names").filter(Boolean).map(readImage);
+    const plan = out(path);
+    plan.images = {
+      names,
+      use: "read",
+      apply: (engineNames) => {
+        query.delete("names");
+        for (const name of engineNames) query.append("names", name);
+        plan.target = out(path).target;
+      },
+    };
+    return plan;
+  }
+  // /images/<name>[/<action>]: a name can have slashes.
+  const action = method === "DELETE" ? "" : parts[parts.length - 1]!;
+  const name = (method === "DELETE" ? parts.slice(2) : parts.slice(2, -1)).join("/");
+  if (name === "") throw new Refusal(404, `page not found: ${method} ${path}`);
+  readImage(name);
+  const plan = (suffix: string, use: ImageReads["use"], extra: Partial<RequestPlan> = {}): RequestPlan => {
+    const target = (engineName: string) => {
+      const search = query.toString();
+      return `${version}/images/${engineName.split("/").map(imagePathPart).join("/")}${suffix}${search ? `?${search}` : ""}`;
+    };
+    const result: RequestPlan = { method, target: target(name), owned: [], ...extra };
+    result.images = {
+      names: [name],
+      use,
+      apply: ([engineName]) => {
+        result.target = target(engineName!);
+        // A remove: an image of the namespace is of the sandbox; a shared name must have the label of the sandbox.
+        if (use === "remove") result.owned = engineName!.startsWith(namespaceOf(scope.sandbox)) ? [] : [{ kind: "image", ref: engineName! }];
+      },
+    };
+    if (use === "remove") result.owned = [{ kind: "image", ref: name }];
+    return result;
+  };
+  if (method === "DELETE") return plan("", "remove", { answer: "removed" });
+  if (action === "tag" && method === "POST") {
+    writeRepository(scope, query);
+    return plan("/tag", "read");
+  }
+  if (action === "push" && method === "POST") return plan("/push", "push");
+  if (action === "json" && method === "GET") return plan("/json", "read", { answer: "image" });
+  if ((action === "history" || action === "get") && method === "GET") return plan(`/${action}`, "read");
+  throw new Refusal(404, `page not found: ${method} ${path}`);
 }
 
 // == Answers
@@ -832,6 +1029,10 @@ function publishedAnswer(copy: Json): void {
 function containerAnswer(scope: BrokerScope, container: Json): Json {
   const copy: Json = { ...container };
   publishedAnswer(copy);
+  // The image name of the container: the name that the sandbox gave (images.ts).
+  if (typeof copy.Image === "string") copy.Image = visibleImage(scope.sandbox, copy.Image) ?? copy.Image;
+  const config = copy.Config as Json | undefined;
+  if (config && typeof config.Image === "string") copy.Config = { ...config, Image: visibleImage(scope.sandbox, config.Image) ?? config.Image };
   if (typeof copy.Name === "string") copy.Name = sandboxName(scope, copy.Name);
   if (Array.isArray(copy.Names)) copy.Names = (copy.Names as string[]).map((name) => sandboxName(scope, name));
   if (Array.isArray(copy.Mounts)) {
@@ -871,6 +1072,24 @@ export function rewriteAnswer(scope: BrokerScope, kind: NonNullable<RequestPlan[
     }
     case "networks":
       return (answer as Json[]).map((network) => rewriteAnswer(scope, "network", network));
+    case "image": {
+      const image = answer as Json;
+      return { ...image, RepoTags: visibleImages(scope.sandbox, image.RepoTags), RepoDigests: visibleImages(scope.sandbox, image.RepoDigests) };
+    }
+    case "images":
+      // An image with only the names of other sandboxes is not in the list.
+      return (answer as Json[]).flatMap((image) => {
+        const changed = rewriteAnswer(scope, "image", image) as Json;
+        const had = Array.isArray(image.RepoTags) && image.RepoTags.length > 0;
+        return had && Array.isArray(changed.RepoTags) && changed.RepoTags.length === 0 ? [] : [changed];
+      });
+    case "removed":
+      // The answer of a remove: [{Untagged: "<name>"}, {Deleted: "<id>"}].
+      return (answer as Json[]).flatMap((entry) => {
+        if (typeof entry.Untagged !== "string") return [entry];
+        const visible = visibleImage(scope.sandbox, entry.Untagged);
+        return visible === null ? [] : [{ ...entry, Untagged: visible }];
+      });
   }
 }
 
@@ -1096,6 +1315,16 @@ function notFound(kind: string, ref: string, scope: BrokerScope): Refusal {
   return new Refusal(404, kind === "exec" ? `No such exec instance: ${name}` : `No such ${kind}: ${name}`);
 }
 
+/**
+ * An existing volume must be a plain local volume: a volume with driver options (a bind of a host path, an NFS or a
+ * CIFS share) can have been made by an older broker that let them in. A mount of it is refused (docs/upgrades).
+ */
+export function checkExistingVolume(scope: BrokerScope, volume: string, found: Json): void {
+  if (!isLocalDriver(found.Driver) || hasEntries(found.Options)) {
+    throw new Refusal(403, `the volume ${sandboxName(scope, volume)} has the driver "${String(found.Driver)}" or driver options: a sandbox mounts only plain local volumes; remove it (docker volume rm) and make it again`);
+  }
+}
+
 /** The checks of a new container: its volumes exist and are of the sandbox (else the broker makes them). */
 async function prepareContainer(options: BrokerOptions, plan: ContainerPlan): Promise<void> {
   const { engine, scope } = options;
@@ -1104,8 +1333,9 @@ async function prepareContainer(options: BrokerOptions, plan: ContainerPlan): Pr
     if (found.status === 404) {
       const made = await engineRequest(engine, "POST", "/volumes/create", { Name: volume, Labels: ownLabels(scope, {}) });
       if (made.status >= 300) throw new Refusal(made.status, `the volume ${sandboxName(scope, volume)} cannot be made`);
-    } else if (!(await isOwned(options, "volume", volume))) {
-      throw new Refusal(409, `the volume ${sandboxName(scope, volume)} is not of this sandbox`);
+    } else {
+      if (!(await isOwned(options, "volume", volume))) throw new Refusal(409, `the volume ${sandboxName(scope, volume)} is not of this sandbox`);
+      checkExistingVolume(scope, volume, JSON.parse(found.body.toString()) as Json);
     }
   }
   for (const network of new Set(plan.networks)) {
@@ -1305,6 +1535,40 @@ async function imageExposedPorts(engine: EngineAddress, image: unknown): Promise
   return Object.keys((((JSON.parse(found.body.toString()) as Json).Config as Json | undefined)?.ExposedPorts as Json | null) ?? {});
 }
 
+/** The labels of an image in the engine, or null: no such image. */
+async function imageLabels(engine: EngineAddress, name: string): Promise<Record<string, string> | null> {
+  const found = await engineRequest(engine, "GET", `/images/${encodeURIComponent(name)}/json`);
+  if (found.status !== 200) return null;
+  return ((((JSON.parse(found.body.toString()) as Json).Config as Json | undefined)?.Labels ?? {}) as Record<string, string> | null) ?? {};
+}
+
+/** The engine names of the image names that the sandbox reads: the name of its namespace if the engine has it. */
+export async function resolveImages(options: BrokerOptions, reads: ImageReads): Promise<void> {
+  const { engine, scope } = options;
+  const engineNames: string[] = [];
+  for (const name of reads.names) {
+    const parsed = parseImageName(name);
+    const own = parsed && parsed.digest === undefined ? sandboxImage(scope.sandbox, parsed) : null;
+    if (own && (await imageLabels(engine, own)) !== null) {
+      if (reads.use === "push") {
+        throw new Refusal(403, `the image ${name} was built in this sandbox: the engine is shared, and a sandbox pushes only the images that it pulled`);
+      }
+      engineNames.push(own);
+      continue;
+    }
+    if (reads.use === "run") {
+      // A shared name with the label of another sandbox: written by an older broker. The sandbox does not run it.
+      const labels = await imageLabels(engine, name);
+      const builder = labels?.[LABEL_BROKER];
+      if (builder !== undefined && builder !== scope.sandbox) {
+        throw new Refusal(403, `the image ${name} was built by another sandbox: pull it again (docker pull ${name}) or build it here`);
+      }
+    }
+    engineNames.push(name);
+  }
+  reads.apply(engineNames);
+}
+
 /** False for an attach or an exec start with no stdin. */
 async function readsStdin(options: BrokerOptions, url: URL): Promise<boolean> {
   const path = url.pathname.replace(/^\/v[\d.]+\//, "/");
@@ -1334,6 +1598,7 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
   if (plan.json && body === undefined && (incoming.chunked || incoming.length > 0)) {
     throw new Refusal(415, "the body of this request must be JSON (Content-Type: application/json)");
   }
+  if (plan.images) await resolveImages(options, plan.images);
   for (const { kind, ref } of plan.owned) {
     if (!(await isOwned(options, kind, ref))) throw notFound(kind, ref, scope);
   }

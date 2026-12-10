@@ -186,13 +186,11 @@ describe("docker broker: requests", () => {
       expect(refusal(() => planRequest(scope, "GET", path, undefined)).status).toBe(403);
     }
     expect(refusal(() => planRequest(scope, "POST", "/build?networkmode=host", undefined)).message).toContain("host network");
-    const buildkit = new URL(planRequest(scope, "POST", "/build?t=x&version=2", undefined).target, "http://x");
-    expect(buildkit.pathname).toBe("/build");
-    expect(buildkit.searchParams.get("t")).toBe("x");
-    expect(buildkit.searchParams.get("version")).toBe("2");
+    // BuildKit: refused in every sandbox (docker-broker-policy.test.ts).
+    expect(refusal(() => planRequest(scope, "POST", "/build?t=x&version=2", undefined)).message).toContain("BuildKit");
   });
 
-  test("a classic build runs on the sandbox network with the proxy variables; a closed sandbox refuses BuildKit", () => {
+  test("a classic build runs on the sandbox network with the proxy variables; BuildKit is refused", () => {
     const query = (target: string) => new URL(target, "http://x").searchParams;
     const classic = planRequest(scope, "POST", "/v1.47/build?t=x&buildargs=%7B%22A%22%3A%221%22%7D", undefined);
     expect(query(classic.target).get("networkmode")).toBe("sand-box-g1");
@@ -204,6 +202,7 @@ describe("docker broker: requests", () => {
     expect(query(planRequest(scope, "POST", "/build?networkmode=none", undefined).target).get("networkmode")).toBe("none");
     const closed = { ...scope, closed: true };
     expect(refusal(() => planRequest(closed, "POST", "/build?version=2", undefined)).message).toContain("BuildKit");
+    expect(refusal(() => planRequest(scope, "POST", "/build?version=2", undefined)).message).toContain("BuildKit");
     expect(query(planRequest(closed, "POST", "/build?version=1", undefined).target).get("networkmode")).toBe("sand-box-g1");
   });
 
@@ -878,6 +877,20 @@ if (engineSocketIsAvailable()) {
       const built = await docker(hostA, ["build", "-q", "-t", `sand-broker-build-${id}`, "."], join(dir, "pg"));
       expect(built.code, built.err).toBe(0);
       expect((await docker(hostA, ["run", "--rm", `sand-broker-build-${id}`, "cat", "/built"])).out).toBe("built-on-the-sandbox-network");
+      // The tag is in the namespace of sandbox A: the engine has no shared name, and sandbox B does not see it.
+      const repository = `sand.invalid/${id}a/sand-broker-build-${id}:latest`;
+      expect(Bun.spawnSync(["docker", "image", "inspect", "--format", "{{index .Config.Labels \"sand.broker\"}}", repository]).stdout.toString().trim()).toBe(`${id}a`);
+      expect(Bun.spawnSync(["docker", "image", "inspect", `sand-broker-build-${id}`]).exitCode).not.toBe(0);
+      expect((await docker(hostA, ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", `reference=sand-broker-build-${id}`])).out).toBe(`sand-broker-build-${id}:latest`);
+      expect((await docker(hostA, ["image", "inspect", "--format", "{{json .RepoTags}}", `sand-broker-build-${id}`])).out).toBe(`["sand-broker-build-${id}:latest"]`);
+      expect((await docker(hostB, ["image", "inspect", `sand-broker-build-${id}`])).code).not.toBe(0);
+      // A tag of sandbox A does not take a name of sandbox B.
+      expect((await docker(hostA, ["tag", `sand-broker-build-${id}`, `shadow-${id}:1`])).code).toBe(0);
+      expect((await docker(hostB, ["image", "inspect", `shadow-${id}:1`])).code).not.toBe(0);
+      expect((await docker(hostA, ["rmi", `shadow-${id}:1`])).out).toContain(`Untagged: shadow-${id}:1`);
+      // A load, and a network on a bridge of the host, are refused.
+      expect((await docker(hostA, ["load", "-i", "/dev/null"])).err).toContain("docker load is not available");
+      expect((await docker(hostA, ["network", "create", "-o", "com.docker.network.bridge.name=docker0", `n-${id}`])).err).toContain("not allowed");
     }, 300_000);
   });
 } else {

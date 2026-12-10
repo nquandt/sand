@@ -105,7 +105,7 @@ export interface DockerDialTarget {
   container?: string;
   /** The agent sandbox: the broker scope and the label of its objects. */
   sandboxId: SandboxId;
-  /** "deny": the egress of the sandbox is not open (the broker refuses a BuildKit build). */
+  /** "deny": the egress of the sandbox is not open. */
   egress: "open" | "deny";
   /** The limits of one container. */
   cpus?: number;

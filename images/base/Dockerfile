@@ -136,7 +136,7 @@ RUN curl --fail --location --retry 3 \
 
 # The Docker CLI and the Compose plugin, with fixed versions and checksums. DOCKER_HOST points to the Docker broker of
 # the sandbox (docs/docker-design.md). No buildx: a build uses the classic builder, whose steps the broker puts on the
-# sandbox network (the egress of the sandbox).
+# sandbox network (the egress of the sandbox); the broker refuses BuildKit.
 # The engine (dockerd, containerd, runc; and iptables above) is for the Docker host sandbox of a cloud sandbox
 # (docs/docker-design.md, section 4): the same image, thus one disk image. Nothing starts it in an agent sandbox.
 ARG DOCKER_CLI_VERSION=29.10.1
@@ -203,7 +203,11 @@ COPY src/proxy/proxy.ts /usr/local/lib/sand/proxy.ts
 # runs it). The client in the agent sandbox is sand-docker-tunnel (above).
 COPY src/docker-host/dial.ts /usr/local/lib/sand/docker-dial.ts
 COPY images/base/sand-docker-dial /usr/local/bin/sand-docker-dial
-RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts \
+# The engine of the Docker host sandbox: BuildKit grants no host network and no insecure (privileged) step, whatever a
+# client asks (docs/docker-design.md, "Builds"). dockerd 29 grants network.host when the key is not set. The broker
+# refuses BuildKit too; this is the control of the engine.
+COPY images/base/docker-daemon.json /etc/docker/daemon.json
+RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts /etc/docker/daemon.json \
     && chmod 0755 /usr/local/bin/sand-docker-dial
 
 # Each shell loads /etc/sand-env: a login shell, an interactive shell, and a
