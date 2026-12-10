@@ -1749,7 +1749,7 @@ the stage and the broker name the same digest, name and path.
   namespace of each sandbox (`sand.invalid/<id>/`), so an agent cannot tag, load or remove it.
 - With no archive, a failed load, or another image (`SAND_BROKER_BUILDKIT_IMAGE` with another digest), the broker
   pulls as before. The Docker backend has no archive: it pulls.
-- The archive is in the disk image of each sandbox (one disk image); an agent sandbox does not use it.
+- The archive is 123 MB (gzip) in the disk image of each sandbox (one disk image); an agent sandbox does not use it.
 - `docker images` in a sandbox does not list the builder image (the pinned image, its mirror or the local name).
 
 `# syntax=` frontends are pulled by buildkitd, not preloaded: with the egress `deny` they need the hosts of Docker
@@ -1778,8 +1778,10 @@ profile is missing, the start fails) with an exec of its own:
 CI checks it with a builder image that no registry has (a digest of zeros). buildx shows:
 
 ```
-ERROR: failed to build: Unavailable: ... sand: the BuildKit builder of the sandbox needs the image moby/buildkit@sha256:0000..., and the engine cannot pull it: ...
+ERROR: failed to build: FailedPrecondition: sand: the BuildKit builder of the sandbox needs the image moby/buildkit@sha256:0000000000000000000000000000000000000000000000000000000000000000, and the engine cannot pull it: manifest for moby/buildkit@sha256:0000000000000000000000000000000000000000000000000000000000000000 not found: manifest unknown: manifest unknown
 ```
+
+It shows at once (the step `[internal] waiting for connection` fails with the same text), not after 20 s.
 
 ### Tested on a real engine (CI)
 
