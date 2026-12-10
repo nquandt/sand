@@ -31,7 +31,7 @@ import { AZURE_LOGIN, CLAUDE_ENV_PREFIX, connectSandbox, connectsAtCreate, type 
 import { deviceEndpoint, deviceKeyPath, ensureLink, linkCopy, runLinkTerminal } from "../client/link.ts";
 import { fastForward } from "../client/git-update.ts";
 import { ensureClientKey, prepareSandboxSsh, rememberHostKey, sandCommand, sshHost, writeHostConfig } from "../client/code.ts";
-import { egressOpen, fileApiCopy } from "../client/file-copy.ts";
+import { egressOpen, fileApiCopy, withFileApiFallback } from "../client/file-copy.ts";
 import { linkProgram } from "../link/frames.ts";
 import { consoleTerminal, providerLogin } from "../client/login.ts";
 import { localMcpServers } from "../client/mcp.ts";
@@ -53,6 +53,7 @@ import {
   findLocalRepository,
   pullWorkspaces,
   pushWorkspace,
+  removeOnFailure,
   workspaceFolder,
 } from "../client/workspace.ts";
 import { isSettled, type LocalCommand } from "../contract/backend.ts";
@@ -1414,16 +1415,27 @@ export async function main(argv: string[]): Promise<number> {
           ...(feeds ? { feeds } : {}),
         });
         if (source && !values.json) console.error(`sand: a fresh sandbox ${shortId(record.id)}; the old sandbox ${shortId(source.id)} stays ("sand delete ${shortId(source.id)}" removes it)`);
-        const files = sources.length > 0 ? await bundleFiles(engine.get(record.id)) : null;
-        for (const source of sources) {
-          progress(`copying ${source}...`);
-          const origin = await pushWorkspace(engine, record.id, source, undefined, files);
-          if (!values.json) {
-            console.log(
-              `copied ${origin.hostPath} (${origin.branch ?? "detached HEAD"}) to ${origin.dir}`,
-            );
-          }
-        }
+        // A failed copy removes the new sandbox: it has no token and no settings yet (removeOnFailure).
+        await removeOnFailure(
+          record.name,
+          async () => {
+            const files = sources.length > 0 ? await bundleFiles(engine.get(record.id)) : null;
+            for (const source of sources) {
+              progress(`copying ${source}...`);
+              const origin = await pushWorkspace(engine, record.id, source, undefined, files);
+              if (!values.json) {
+                console.log(
+                  `copied ${origin.hostPath} (${origin.branch ?? "detached HEAD"}) to ${origin.dir}`,
+                );
+              }
+            }
+          },
+          async () => {
+            await engine.delete(record.id);
+            // The control plane may have made a token at the create (a cloud sandbox); it must not work.
+            await control?.revokeSandbox(record.id).catch(() => 0);
+          },
+        );
         // The control plane must have the record of the sandbox before the sandbox gets its settings.
         await register(engine.get(record.id));
         // The repository list of the deployment (docs/repository-approvals.md, section 4, Q4): the repositories that
@@ -1802,7 +1814,13 @@ export async function main(argv: string[]): Promise<number> {
       case "cp": {
         if (!copy) throw new SandError("invalid", '"sand cp" needs a source and a destination');
         const record = await running(engine.get(pick(copy.sandbox)), "cp");
-        const files = egressOpen(record) ? await streamFiles(record) : fileApiCopy(engine, record.id);
+        const stream = egressOpen(record) ? await streamFiles(record) : null;
+        // sand-link can come before the DNS record of a new sandbox: then the file API copies (no byte went).
+        const files = !egressOpen(record)
+          ? fileApiCopy(engine, record.id)
+          : stream && withFileApiFallback(stream, () => fileApiCopy(engine, record.id), (error) => {
+            if (!values.json) console.error(`sand: ${error.message}; the copy goes through the file API of the backend`);
+          });
         if (!files) {
           throw new SandError(
             "unsupported",

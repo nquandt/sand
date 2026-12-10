@@ -211,7 +211,9 @@ Names and IDs:
 
 Options:
   --from <path>     Copy this local Git checkout into /workspace/<folder name>.
-                    Use the option again for each more repository.
+                    Use the option again for each more repository. If a
+                    copy fails, sand removes the new sandbox (it has no token
+                    yet): run the same command again.
   --repo <key-or-URL>[@<ref>]
                     For "sand new": clone this repository in the sandbox into
                     /workspace/<name>, through the Git proxy of the control

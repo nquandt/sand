@@ -1416,6 +1416,31 @@ with GNU `tar` next to the target and moves it there with one rename; a copy out
 reads it. The rules of sand-link stay (`src/client/file-copy.ts`). The archive is in memory on the computer and in the
 control plane: the path for files of a moderate size.
 
+### The first copy of a new sandbox (the Azure E2E of 0.26.0)
+
+The finding: `sand new <name> --backend azure --from <dir>` (egress `open`) failed in the copy with "Service 'dns'
+failed ... Failed to resolve TXT record", and left a sandbox that ran with no `~/.sand/token`. The cause:
+`sand-link-start` prints the endpoint ID of the sandbox at once and starts `sand-link serve` in the background; the
+sandbox publishes the TXT record of its address (`presets::N0`, an HTTPS PUT to `dns.iroh.link`) only after it has a
+home relay, a few seconds later (more on Azure, where the first requests through the egress proxy can hang). The local
+`sand-link put` of the first bundle comes before that and finds no record. `sand new` copies the `--from` checkouts
+before it registers the sandbox and gives it its token (the control plane takes the remotes of the checkouts with the
+record), thus the error stopped `sand new` before the token step.
+
+The fix, in the CLI only (no image change):
+
+- A copy that sand-link could not start (no DNS record, or "cannot connect to the sandbox": no byte went) is a
+  `LinkUnreachableError` (`src/client/link.ts`). The workspace bundles of `sand new --from` and `sand pull` then go
+  through the file API of the backend (`putFile`, `getFile`), as for an image with no stream protocol; `sand cp` goes
+  through `fileApiCopy` and prints a note. Each other error of the copy stays an error.
+- A failed `--from` copy removes the new sandbox (`removeOnFailure` in `src/client/workspace.ts`; the control plane
+  revokes its tokens) and says so: the person runs the same `sand new` again. Removal rather than an early token step:
+  the token step needs the record with the remotes of the checkouts and the repository grants, and a sandbox with a
+  part of its checkouts is not what the person asked for. If the removal fails too, the error names `sand delete`.
+
+A later option (an image change, not done): `sand-link-start` could print the relay URL of the sandbox with its ID,
+and `sand-link put` could take `<endpoint ID>@relay=<URL>`, so the first dial needs no DNS lookup.
+
 ### 409 `SandboxNotRunning` at the end of a grant
 
 The removal of the relay rules of a sandbox that does not run (Azure: 409 `SandboxNotRunning`) is pending, not an

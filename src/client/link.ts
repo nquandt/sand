@@ -59,9 +59,30 @@ export interface LinkCopy {
   skipped: number;
 }
 
+/**
+ * The local sand-link did not reach the sandbox: the address lookup of iroh (the TXT record
+ * `_iroh.<endpoint>.dns.iroh.link`) has no record, or no path opened. A new sandbox publishes its record a few seconds
+ * after `sand-link-start` gave its endpoint ID (first the home relay, then an HTTPS PUT to `dns.iroh.link`, through the
+ * egress proxy on Azure), thus the first copy of "sand new --from" can come before the record. The bytes did not go:
+ * the caller can copy through the file API of the backend.
+ */
+export class LinkUnreachableError extends SandError {
+  constructor(message: string) {
+    super("backend", message);
+    this.name = "LinkUnreachableError";
+  }
+}
+
+/** True for the reason of a sand-link that did not reach the sandbox (see LinkUnreachableError). */
+export function linkUnreachable(reason: string): boolean {
+  // "cannot connect to the sandbox:" is the connect step of link/src/stream.rs (`open`): no byte went yet.
+  return /^cannot connect to the sandbox:|Service '?dns'? failed|Failed to resolve TXT record/i.test(reason.trim());
+}
+
 /** The error of a copy that failed, with a clear message for a local sand-link that has no copy. */
 export function copyFailure(reason: string, program: string): SandError {
   if (/image is too old/.test(reason)) return new SandError("unsupported", `the copy failed: ${reason}`);
+  if (linkUnreachable(reason)) return new LinkUnreachableError(`the copy failed: sand-link did not reach the sandbox: ${reason}`);
   if (/unknown command: (get|put)/.test(reason)) {
     return new SandError(
       "backend",
