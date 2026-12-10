@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { localBuildCommand, missingImageMessage, serviceImageTag } from "../scripts/images.ts";
+import { buildkitMirror, localBuildCommand, missingImageMessage, serviceImageTag } from "../scripts/images.ts";
+import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, builderImages } from "../src/docker-broker/builder.ts";
 
 test("serviceImageTag: the version for the release tag, else the commit", () => {
   const base = { version: "0.24.0", commit: "abc1234" };
@@ -21,4 +22,12 @@ test("missingImageMessage names both ways to get the image", () => {
   const text = missingImageMessage("r.azurecr.io/sand-control:1.0.0");
   expect(text).toContain("deploy-poc");
   expect(text).toContain("--build local");
+});
+
+test("buildkitMirror: the copy in the registry has the digest of Docker Hub, and the broker falls back to Docker Hub", () => {
+  const mirror = buildkitMirror("sandreg");
+  expect(mirror.tagged).toBe("sandreg.azurecr.io/moby/buildkit:v0.35.2-rootless");
+  expect(mirror.pinned).toBe(`sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`);
+  expect(mirror.source).toBe(`docker.io/${BUILDKIT_IMAGE}`);
+  expect(builderImages(mirror.pinned)).toEqual([mirror.pinned, BUILDKIT_IMAGE]);
 });

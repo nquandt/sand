@@ -110,6 +110,8 @@ export interface DockerDialTarget {
   /** The limits of one container. */
   cpus?: number;
   memoryMb?: number;
+  /** The image of the BuildKit builder, by digest: the mirror of the deployment (SAND_DOCKER_BUILDKIT_IMAGE). */
+  buildkitImage?: string;
 }
 
 export interface DockerHostInfo {

@@ -43,6 +43,8 @@ test("the relay of the Docker tunnel is off by default; the profile or the flag 
   expect(values["docker-relay"]).toBe(false);
   expect(values["relay-address-space"]).toBe("10.61.0.0/16");
   expect(parseDeploymentArgs([], profile({ dockerRelay: true, relayAddressSpace: "10.70.0.0/20" })).values).toMatchObject({ "docker-relay": true, "relay-address-space": "10.70.0.0/20" });
+  expect(parseDeploymentArgs([], profile({ buildkitMirror: true })).values["buildkit-mirror"]).toBe(true);
+  expect(parseDeploymentArgs([], profile({})).values["buildkit-mirror"]).toBe(false);
   expect(parseDeploymentArgs(["--docker-relay"], profile()).values["docker-relay"]).toBe(true);
   expect(() => parseDeploymentArgs([], profile({ dockerRelay: "yes" }))).toThrow();
 });

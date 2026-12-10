@@ -12,6 +12,7 @@
 
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BUILDKIT_DIGEST, BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { VERSION } from "../src/version.ts";
 import { RELAY_FILES, RELAY_VERSION } from "../tools/sand-iroh/fetch-relay.ts";
 import { parseDeploymentArgs, relayImageTag, RELAY_IMAGE_FILES } from "./deployment-config.ts";
@@ -94,6 +95,26 @@ export async function localBuildPush(input: { image: string; context: string; fi
   if ((await child.exited) !== 0) throw new Error(`the local build of ${input.image} failed (docker buildx)`);
 }
 
+/** The mirror of the pinned BuildKit image in a registry: the same digest as on Docker Hub (the broker checks it). */
+export function buildkitMirror(registry: string): { tagged: string; pinned: string; source: string } {
+  const repository = `${registry}.azurecr.io/${BUILDKIT_REPOSITORY}`;
+  return { tagged: `${repository}:${BUILDKIT_TAG}`, pinned: `${repository}@${BUILDKIT_DIGEST}`, source: `docker.io/${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}` };
+}
+
+/**
+ * Copy the pinned BuildKit image to the registry (docker buildx imagetools: a copy of the manifests and layers, no
+ * build, so the digest stays), then check the digest of the copy.
+ */
+export async function copyBuildkitImage(registry: string): Promise<void> {
+  const mirror = buildkitMirror(registry);
+  const copy = Bun.spawn(["docker", "buildx", "imagetools", "create", "--tag", mirror.tagged, mirror.source], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  if ((await copy.exited) !== 0) throw new Error(`the copy of ${mirror.source} to ${mirror.tagged} failed (docker buildx imagetools)`);
+  const raw = Bun.spawn(["docker", "buildx", "imagetools", "inspect", "--raw", mirror.tagged], { stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  const [bytes, code] = await Promise.all([new Response(raw.stdout).arrayBuffer(), raw.exited]);
+  const digest = `sha256:${new Bun.CryptoHasher("sha256").update(new Uint8Array(bytes)).digest("hex")}`;
+  if (code !== 0 || digest !== BUILDKIT_DIGEST) throw new Error(`${mirror.tagged} has the digest ${digest}, not ${BUILDKIT_DIGEST}`);
+}
+
 /** The text of a missing image: how to get it. */
 export function missingImageMessage(image: string): string {
   return (
@@ -119,6 +140,10 @@ if (import.meta.main) {
       control_tag: await checkoutServiceImageTag(),
       relay: values["docker-relay"] ? "true" : "false",
       relay_tag: checkoutRelayImageTag(),
+      buildkit_mirror: values["buildkit-mirror"] ? "true" : "false",
+      buildkit_repository: BUILDKIT_REPOSITORY,
+      buildkit_tag: BUILDKIT_TAG,
+      buildkit_digest: BUILDKIT_DIGEST,
     };
     for (const [key, value] of Object.entries(lines)) console.log(`${key}=${value}`);
   } else if (command === "relay-context" && rest[0]) {

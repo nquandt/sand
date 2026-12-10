@@ -94,7 +94,15 @@ export interface DialStart {
   /** The limits of one container (the broker settings). */
   cpus?: number;
   memoryMb?: number;
+  /** The image of the BuildKit builder, by digest (the mirror of the deployment, SAND_DOCKER_BUILDKIT_IMAGE). */
+  buildkitImage?: string;
 }
+
+/**
+ * An image by digest (the same check as isPinnedImage of src/docker-broker/builder.ts; this file imports only the
+ * built-in modules).
+ */
+const PINNED_IMAGE = /^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?\/)?[a-z0-9]+([._-][a-z0-9]+)*(\/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}$/;
 
 /** Read and check the start frame. A value that is not valid is an error: the program must not guess. */
 export function parseStart(data: Uint8Array): DialStart {
@@ -107,6 +115,9 @@ export function parseStart(data: Uint8Array): DialStart {
   if (value.container !== undefined && (typeof value.container !== "string" || !/^[0-9a-f]{12,64}$/.test(value.container))) {
     throw new Error("the start frame has no valid container ID");
   }
+  if (value.buildkitImage !== undefined && (typeof value.buildkitImage !== "string" || value.buildkitImage.length > 512 || !PINNED_IMAGE.test(value.buildkitImage))) {
+    throw new Error("the start frame has no valid BuildKit image (an image by digest)");
+  }
   const positive = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : undefined);
   return {
     port: value.port,
@@ -115,6 +126,7 @@ export function parseStart(data: Uint8Array): DialStart {
     cpus: positive(value.cpus),
     memoryMb: positive(value.memoryMb),
     ...(value.container ? { container: value.container } : {}),
+    ...(value.buildkitImage ? { buildkitImage: value.buildkitImage } : {}),
   };
 }
 
@@ -305,6 +317,8 @@ export function brokerEnvironment(settings: DialSettings, start: DialStart, sock
     ...(start.memoryMb ? { SAND_BROKER_MEMORY_MB: String(start.memoryMb) } : {}),
     // The BuildKit builder trusts the egress proxy of the platform (its pulls go through it).
     ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
+    // The mirror of the builder image (the broker falls back to Docker Hub when the engine cannot pull it).
+    ...(start.buildkitImage ? { SAND_BROKER_BUILDKIT_IMAGE: start.buildkitImage } : {}),
     ...(socketDir
       ? {
           SAND_BROKER_SOCKET_LISTEN: `${socketDir}/${SOCKET_FILE}`,
@@ -568,9 +582,10 @@ export interface ServeSettings {
   egress: "open" | "deny";
   cpus?: number;
   memoryMb?: number;
+  buildkitImage?: string;
 }
 
-/** `serve --sandbox <id> --egress open|deny [--listen 127.0.0.1:<port>] [--cpus N] [--memory-mb N]`. */
+/** `serve --sandbox <id> --egress open|deny [--listen 127.0.0.1:<port>] [--cpus N] [--memory-mb N] [--buildkit-image <image@digest>]`. */
 export function parseServeArgs(argv: string[]): ServeSettings {
   const values = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 2) {
@@ -580,7 +595,7 @@ export function parseServeArgs(argv: string[]): ServeSettings {
     values.set(name.slice(2), value);
   }
   for (const name of values.keys()) {
-    if (!["sandbox", "egress", "listen", "cpus", "memory-mb"].includes(name)) throw new Error(`sand-docker-dial serve: unknown option --${name}`);
+    if (!["sandbox", "egress", "listen", "cpus", "memory-mb", "buildkit-image"].includes(name)) throw new Error(`sand-docker-dial serve: unknown option --${name}`);
   }
   const [host = "127.0.0.1", port = String(RELAY_DIAL_PORT)] = (values.get("listen") ?? "").split(":").filter(Boolean);
   if (host !== "127.0.0.1" && host !== "localhost") throw new Error("sand-docker-dial serve listens only on 127.0.0.1");
@@ -591,10 +606,19 @@ export function parseServeArgs(argv: string[]): ServeSettings {
     egress: values.get("egress"),
     cpus: values.has("cpus") ? Number(values.get("cpus")) : undefined,
     memoryMb: values.has("memory-mb") ? Number(values.get("memory-mb")) : undefined,
+    buildkitImage: values.get("buildkit-image") || undefined,
   })));
   const portNumber = Number(port);
   if (!Number.isInteger(portNumber) || portNumber < 0 || portNumber > 65535) throw new Error("sand-docker-dial serve: the port is not valid");
-  return { host, port: portNumber, sandbox: start.sandbox, egress: start.egress, cpus: start.cpus, memoryMb: start.memoryMb };
+  return {
+    host,
+    port: portNumber,
+    sandbox: start.sandbox,
+    egress: start.egress,
+    cpus: start.cpus,
+    memoryMb: start.memoryMb,
+    ...(start.buildkitImage ? { buildkitImage: start.buildkitImage } : {}),
+  };
 }
 
 /**
@@ -611,6 +635,7 @@ export function serveStart(data: Uint8Array, serve: ServeSettings): DialStart & 
     egress: serve.egress,
     cpus: serve.cpus,
     memoryMb: serve.memoryMb,
+    buildkitImage: serve.buildkitImage,
   })));
   return { ...start, passive: value.passive === true };
 }

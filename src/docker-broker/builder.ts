@@ -25,11 +25,40 @@ export const BUILDER_NAME = "sand-builder";
 export const LABEL_BUILDER = "sand.builder";
 /** On the builder container: the hash of its settings. A change makes the container again (the volume stays). */
 export const LABEL_BUILDER_CONFIG = "sand.builder.config";
+/** The repository of the builder image on Docker Hub, and the path of its mirror in a registry of a deployment. */
+export const BUILDKIT_REPOSITORY = "moby/buildkit";
+/** The tag of the pinned image (the mirror gets the same tag, so that a registry cleanup by tag keeps it). */
+export const BUILDKIT_TAG = "v0.35.2-rootless";
+/** The digest of the index of BuildKit v0.35.2-rootless (2026-12-10). */
+export const BUILDKIT_DIGEST = "sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585";
 /**
  * BuildKit v0.35.2 (2026-12-10), the tag v0.35.2-rootless, by the digest of its index: the engine pulls and runs this
- * content only (a tag can move). SAND_BROKER_BUILDKIT_IMAGE can name another image.
+ * content only (a tag can move). SAND_BROKER_BUILDKIT_IMAGE can name another image, such as the mirror of a
+ * deployment (`<registry>/moby/buildkit@<the same digest>`); this image on Docker Hub is then the fallback.
  */
-export const BUILDKIT_IMAGE = "moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585";
+export const BUILDKIT_IMAGE = `${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}`;
+
+/** An image by digest: `<registry host>[:port]/<path>@sha256:<64 hex>`, or a Docker Hub path. */
+const PINNED_IMAGE = /^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?\/)?[a-z0-9]+([._-][a-z0-9]+)*(\/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}$/;
+
+/** True for an image by digest (the setting of a mirror must name the content, not a tag). */
+export function isPinnedImage(reference: string): boolean {
+  return reference.length <= 512 && PINNED_IMAGE.test(reference);
+}
+
+/** The digest of an image by digest, or null. */
+export function imageDigest(reference: string): string | null {
+  return /@(sha256:[0-9a-f]{64})$/.exec(reference)?.[1] ?? null;
+}
+
+/**
+ * The images to try for the builder, in order: the image of the settings, then the pinned Docker Hub image when the
+ * first is a mirror of it (the same digest at another name: the content is the same). One image when there is no
+ * mirror.
+ */
+export function builderImages(image: string): string[] {
+  return image !== BUILDKIT_IMAGE && imageDigest(image) === BUILDKIT_DIGEST ? [image, BUILDKIT_IMAGE] : [image];
+}
 /** The cap of the build cache (MB): buildkitd collects the old records above it. */
 export const BUILDKIT_KEEP_MB = 10240;
 /** The only command of an exec in the builder: the buildx remote driver runs it through `docker exec -i`. */
@@ -180,7 +209,9 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
     },
   };
   // The certificate authority goes in a file of the container (ensureBuilder), not in the body: its hash is here.
-  const config = createHash("sha256").update(JSON.stringify(body)).update(settings.ca ?? "").digest("hex").slice(0, 32);
+  // The image counts by its content: a mirror and its Docker Hub source (the same digest) are the same settings.
+  const content = { ...body, Image: imageDigest(settings.image) ?? settings.image };
+  const config = createHash("sha256").update(JSON.stringify(content)).update(settings.ca ?? "").digest("hex").slice(0, 32);
   body.Labels = { [LABEL_BUILDER]: scope.sandbox, [LABEL_BUILDER_CONFIG]: config };
   return body;
 }

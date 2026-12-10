@@ -28,7 +28,10 @@ the control plane makes it again. Until then a sandbox has the classic builder o
 
 ## The deploy
 
-The usual command.
+The usual command. Optional: `"buildkitMirror": true` in the profile copies the BuildKit image (by digest) into the
+registry of the deployment (the job `image` of `deploy-poc.yml`, or `--build local`) and gives its name to the Docker
+hosts; a Docker host that cannot pull it uses Docker Hub, as before (docs/docker-design.md, "The mirror of the builder
+image"). Rollback: remove the option; the service then has no `SAND_DOCKER_BUILDKIT_IMAGE`.
 
 ## After the deploy
 
