@@ -208,6 +208,24 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     rmSync(dir, { recursive: true, force: true });
   }, 120_000);
 
+  test("DEBUG", async () => {
+    const home = mkdtempSync(join(dir, "dbg-"));
+    const env = { ...client.a, HOME: home };
+    for (const args of [
+      ["buildx", "version"],
+      ["buildx", "create", "--name", "sand", "--driver", "remote", "--driver-opt", "default-load=true", "docker-container://sand-builder"],
+      ["buildx", "use", "--global", "sand"],
+      ["buildx", "ls"],
+      ["buildx", "inspect", "--bootstrap"],
+    ]) {
+      const r = await run(["docker", "--debug", ...args], env);
+      console.log(`== docker ${args.join(" ")}: ${r.code}\n${r.out}\n${r.err}`);
+    }
+    console.log((await engine(["logs", builderName(sandboxA)])).err);
+    console.log((await engine(["container", "inspect", "--format", "{{json .State}}", builderName(sandboxA)])).out);
+    console.log(await run(["find", join(home, ".docker"), "-type", "f", "-exec", "sh", "-c", 'echo "== $1"; cat "$1"', "sh", "{}", ";"]));
+  }, 120_000);
+
   test("/etc/sand-env makes the builder sand and uses it: no output, and no connection to the builder", async () => {
     const env = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.a);
     expect(env).toEqual({ code: 0, out: "", err: "" });
