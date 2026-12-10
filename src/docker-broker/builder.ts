@@ -10,7 +10,8 @@
  * - on the sandbox network, with the proxy variables of the sandbox: the steps (`--oci-worker-net=host` is the network
  *   of the container) and the pulls of buildkitd go through the egress of the sandbox;
  * - the limits of the sandbox, no privilege, no added capability, and a seccomp profile of Sand: the default of the
- *   engine and the calls of the user and mount namespaces of rootless BuildKit, but no new network namespace;
+ *   engine and the calls of the user, mount and network namespaces of rootless BuildKit (a new network namespace is
+ *   empty: `RUN --network=none` and the `# syntax=` frontends);
  * - buildkitd with no insecure entitlements (it refuses `security.insecure` and `network.host`), and a garbage
  *   collection cap for its cache, in the volume `sand-builder-<sandbox>`.
  *
@@ -37,6 +38,15 @@ export const BUILDKIT_DIGEST = "sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520
  * deployment (`<registry>/moby/buildkit@<the same digest>`); this image on Docker Hub is then the fallback.
  */
 export const BUILDKIT_IMAGE = `${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}`;
+/**
+ * The name of the preloaded builder image in the engine of an Azure Docker host (docs/docker-design.md, "The
+ * preloaded builder image"). The base image has BUILDKIT_IMAGE (linux/amd64) as a `docker load` archive with this
+ * name (the stage `buildkit-image` of images/base/Dockerfile; skopeo checks the digest). A `.invalid` registry: no
+ * engine can pull a name there, and an agent cannot write it (its names go into the namespace of its sandbox).
+ */
+export const BUILDKIT_LOCAL_IMAGE = `sand-builder.invalid/${BUILDKIT_REPOSITORY}:${BUILDKIT_TAG}`;
+/** The archive of the preloaded builder image in the base image (sand-docker-dial gives it to the broker). */
+export const BUILDKIT_ARCHIVE = "/usr/local/lib/sand/buildkit-image.tar.gz";
 
 /** An image by digest: `<registry host>[:port]/<path>@sha256:<64 hex>`, or a Docker Hub path. */
 const PINNED_IMAGE = /^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?\/)?[a-z0-9]+([._-][a-z0-9]+)*(\/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}$/;
@@ -58,6 +68,35 @@ export function imageDigest(reference: string): string | null {
  */
 export function builderImages(image: string): string[] {
   return image !== BUILDKIT_IMAGE && imageDigest(image) === BUILDKIT_DIGEST ? [image, BUILDKIT_IMAGE] : [image];
+}
+
+/** A name as the engine lists it: no `docker.io/` and no `library/`. */
+function shortName(name: string): string {
+  const short = name.replace(/^docker\.io\//, "");
+  return /^library\/[^/]+$/.test(short.replace(/[@:].*$/, "")) ? short.slice("library/".length) : short;
+}
+
+/** The repository of a name: no tag, no digest. */
+function repositoryOf(name: string): string {
+  return name.replace(/@.*$/, "").replace(/:[^/:]*$/, "");
+}
+
+/**
+ * True for an image of the engine that is only the builder image of Sand: each of its names (RepoTags and
+ * RepoDigests) is the preloaded repository (`sand-builder.invalid/...`, any tag or digest: no one else can write it), or
+ * a digest name of the repository of the builder image or of its mirror (the engine records the digest of a pull; an
+ * image of the agent always has a tag in the namespace of its sandbox). The list of images of the sandbox leaves it
+ * out: it is Sand's, not the agent's. An image with another name (the agent pulled `moby/buildkit` by a tag) stays.
+ */
+export function isBuilderImage(settings: BuilderSettings, names: string[]): boolean {
+  const local = repositoryOf(BUILDKIT_LOCAL_IMAGE);
+  const pulled = new Set(builderImages(settings.image).map((image) => repositoryOf(shortName(image))));
+  const own = (name: string) => {
+    const short = shortName(name);
+    return repositoryOf(short) === local || (short.includes("@") && pulled.has(repositoryOf(short)));
+  };
+  const real = names.filter((name) => name !== "<none>:<none>" && name !== "<none>@<none>");
+  return real.length > 0 && real.every(own);
 }
 /** The cap of the build cache (MB): buildkitd collects the old records above it. */
 export const BUILDKIT_KEEP_MB = 10240;
@@ -81,6 +120,12 @@ export interface BuilderSettings {
    * picks it (builderAppArmor).
    */
   apparmor?: string;
+  /**
+   * The archive of the preloaded builder image (SAND_BROKER_BUILDKIT_ARCHIVE; BUILDKIT_ARCHIVE on an Azure Docker
+   * host): for the pinned content (`image` with BUILDKIT_DIGEST), the broker loads it into the engine and runs
+   * BUILDKIT_LOCAL_IMAGE, with no pull. Not set (the Docker backend): the engine pulls the image.
+   */
+  archive?: string;
   /**
    * The certificate authority of the egress proxy of the sandbox (PEM; SAND_BROKER_BUILDKIT_CA): the proxy reads the
    * HTTPS requests of the hosts with rules, and a platform egress proxy can read all. buildkitd trusts it for its pulls
@@ -144,15 +189,20 @@ export function builderAppArmor(settings: BuilderSettings, engineHasAppArmor: bo
   return restricted ? BUILDER_APPARMOR_PROFILE : "unconfined";
 }
 
-/** CLONE_NEWNET: a new network namespace. */
-const CLONE_NEWNET = 0x40000000;
-
 /**
  * The seccomp profile of the builder: the default profile of the engine, and the calls that rootless BuildKit needs
  * without CAP_SYS_ADMIN of the engine (its user namespace gives it the capability inside): the mounts, pivot_root,
- * setns, the host and domain name of a step. `unshare` and `clone` only without CLONE_NEWNET: a step cannot make a
- * network namespace, so it has the network of the builder (the sandbox network), and the kernel code of new network
- * devices and nf_tables stays out of reach. clone3 stays ENOSYS (the C library then uses clone).
+ * setns, the host and domain name of a step, and `unshare` and `clone` with any namespace, also a network namespace.
+ * clone3 stays ENOSYS (the C library then uses clone).
+ *
+ * A new network namespace (BuildKit makes one for `RUN --network=none` and for the container of a `# syntax=`
+ * frontend) can only take network away (docs/docker-design.md, "Network namespaces in the builder"): it is made in the
+ * user namespace of rootlesskit and has only a loopback device; a route out of it needs a device in the network
+ * namespace of the container, which belongs to the user namespace of the host, where the builder has no
+ * CAP_NET_ADMIN. buildkitd runs `--oci-worker-net=host` and rootlesskit `--net=host --port-driver=none` (no
+ * slirp4netns, no port driver, no CNI bridge): each step that has a network has the network of the container, the
+ * sandbox network and its egress. A program that a step brings to relay a new namespace (slirp4netns) relays through
+ * that same network.
  */
 export function builderSeccomp(): Record<string, unknown> {
   const profile = structuredClone(SECCOMP_DEFAULT) as unknown as { syscalls: Record<string, unknown>[] };
@@ -165,19 +215,24 @@ export function builderSeccomp(): Record<string, unknown> {
     {
       names: ["unshare"],
       action: "SCMP_ACT_ALLOW",
-      args: [{ index: 0, value: CLONE_NEWNET, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }],
-      comment: "sand: namespaces, but no network namespace",
+      comment: "sand: rootless BuildKit (namespaces; a new network namespace is empty)",
     },
     {
       names: ["clone"],
       action: "SCMP_ACT_ALLOW",
-      args: [{ index: 0, value: CLONE_NEWNET, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }],
       excludes: { arches: ["s390", "s390x"] },
-      comment: "sand: namespaces, but no network namespace",
+      comment: "sand: rootless BuildKit (namespaces; a new network namespace is empty)",
     },
   );
   return profile as unknown as Record<string, unknown>;
 }
+
+/**
+ * The command of the builder: rootlesskit with the network of the container (`--net=host`: no new network namespace,
+ * no slirp4netns) and no port driver, then buildkitd with the steps on that network (`--oci-worker-net=host`; `none`
+ * stays possible: an empty namespace).
+ */
+export const BUILDER_ENTRYPOINT = ["rootlesskit", "--net=host", "--port-driver=none", "buildkitd"];
 
 export interface BuilderScope {
   sandbox: string;
@@ -196,6 +251,7 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
   const reserved = Math.floor(settings.keepMb / 2);
   const body: Record<string, unknown> = {
     Image: settings.image,
+    Entrypoint: BUILDER_ENTRYPOINT,
     Cmd: ["--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", `--oci-worker-gc-keepstorage=${reserved},0,${settings.keepMb}`],
     Env: Object.entries(scope.env).map(([name, value]) => `${name}=${value}`),
     HostConfig: {

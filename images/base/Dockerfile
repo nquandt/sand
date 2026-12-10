@@ -51,6 +51,25 @@ RUN apt-get update \
 COPY images/base/sand-session.c /src/sand-session.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/sand-session /src/sand-session.c
 
+# The BuildKit image of the builders, preloaded for the Azure Docker host (docs/docker-design.md, "The preloaded builder
+# image"): moby/buildkit v0.35.2-rootless by the digest of its index (BUILDKIT_IMAGE of src/docker-broker/builder.ts;
+# test/dockerfiles.test.ts checks that both are the same), linux/amd64, as a `docker load` archive with the name
+# BUILDKIT_LOCAL_IMAGE. skopeo checks the index, the manifest and each layer against their digests (the signature
+# policy is not used: the digest is the pin). The broker loads it into the engine of the Docker host, so the builder
+# needs no pull, also with the egress deny. Agent sandboxes do not use it (one disk image for both).
+FROM ubuntu:24.04 AS buildkit-image
+ARG BUILDKIT_IMAGE=docker.io/moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
+ARG BUILDKIT_LOCAL_IMAGE=sand-builder.invalid/moby/buildkit:v0.35.2-rootless
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends skopeo ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# By digest: skopeo checks the index, the amd64 manifest and each layer against it (the policy accepts any signature).
+RUN echo '{"default":[{"type":"insecureAcceptAnything"}]}' > /tmp/policy.json \
+    && skopeo --policy /tmp/policy.json --override-os linux --override-arch amd64 copy --quiet \
+        "docker://${BUILDKIT_IMAGE}" "docker-archive:/buildkit-image.tar:${BUILDKIT_LOCAL_IMAGE}" \
+    && gzip -9 /buildkit-image.tar \
+    && ls -l /buildkit-image.tar.gz
+
 FROM ubuntu:24.04
 
 ARG OMP_VERSION=18.22.2
@@ -216,7 +235,9 @@ COPY images/base/sand-docker-dial /usr/local/bin/sand-docker-dial
 # client asks (docs/docker-design.md, "Builds"). dockerd 29 grants network.host when the key is not set. The broker
 # refuses the BuildKit of the engine too (builds go to the builder of the sandbox); this is the control of the engine.
 COPY images/base/docker-daemon.json /etc/docker/daemon.json
-RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts /etc/docker/daemon.json \
+# The preloaded BuildKit image (the stage buildkit-image above; BUILDKIT_ARCHIVE of src/docker-broker/builder.ts).
+COPY --from=buildkit-image /buildkit-image.tar.gz /usr/local/lib/sand/buildkit-image.tar.gz
+RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts /etc/docker/daemon.json /usr/local/lib/sand/buildkit-image.tar.gz \
     && chmod 0755 /usr/local/bin/sand-docker-dial
 
 # Each shell loads /etc/sand-env: a login shell, an interactive shell, and a

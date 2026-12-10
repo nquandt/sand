@@ -26,6 +26,8 @@
  * - SAND_DIAL_DOCKERD: the dockerd command (default "dockerd").
  * - SAND_DIAL_BROKER: the broker command (default "/usr/local/bin/sand-docker-broker"). Words split at spaces.
  * - SAND_DIAL_STATE: the folder for the start lock and the logs (default /run/sand-docker).
+ * - SAND_DIAL_BUILDKIT_ARCHIVE: the archive of the preloaded BuildKit image for the broker (default BUILDKIT_ARCHIVE;
+ *   "" for none).
  */
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -202,7 +204,15 @@ export interface DialSettings {
   state: string;
   /** Prepare the cgroups before dockerd starts (prepareCgroups). SAND_DIAL_CGROUPS=0: no. */
   cgroups: boolean;
+  /** The archive of the preloaded BuildKit image (the broker loads it; no pull of the builder image). */
+  buildkitArchive: string;
 }
+
+/**
+ * The archive of the preloaded BuildKit image in the base image (BUILDKIT_ARCHIVE of src/docker-broker/builder.ts; this
+ * file imports only the built-in modules, and a test checks that both are the same).
+ */
+export const BUILDKIT_ARCHIVE = "/usr/local/lib/sand/buildkit-image.tar.gz";
 
 export function settingsFrom(env: Record<string, string | undefined>): DialSettings {
   return {
@@ -212,6 +222,7 @@ export function settingsFrom(env: Record<string, string | undefined>): DialSetti
     broker: (env.SAND_DIAL_BROKER || "/usr/local/bin/sand-docker-broker").split(" ").filter(Boolean),
     state: env.SAND_DIAL_STATE || "/run/sand-docker",
     cgroups: env.SAND_DIAL_CGROUPS !== "0",
+    buildkitArchive: env.SAND_DIAL_BUILDKIT_ARCHIVE ?? BUILDKIT_ARCHIVE,
   };
 }
 
@@ -319,6 +330,8 @@ export function brokerEnvironment(settings: DialSettings, start: DialStart, sock
     ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
     // The mirror of the builder image (the broker falls back to Docker Hub when the engine cannot pull it).
     ...(start.buildkitImage ? { SAND_BROKER_BUILDKIT_IMAGE: start.buildkitImage } : {}),
+    // The preloaded builder image (the base image has it): the builder needs no pull, also with the egress deny.
+    ...(settings.buildkitArchive ? { SAND_BROKER_BUILDKIT_ARCHIVE: settings.buildkitArchive } : {}),
     ...(socketDir
       ? {
           SAND_BROKER_SOCKET_LISTEN: `${socketDir}/${SOCKET_FILE}`,

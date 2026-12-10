@@ -4,11 +4,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Readable } from "node:stream";
-import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, startBroker, streamError } from "../src/docker-broker/broker.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_REPOSITORY, BUILDKIT_TAG, builderImages, imageDigest, isPinnedImage, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
-import { readFileSync } from "node:fs";
+import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, rewriteAnswer, startBroker, streamError } from "../src/docker-broker/broker.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, isBuilderImage, BUILDKIT_TAG, builderImages, imageDigest, isPinnedImage, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
+import { GRPC_FAILED_PRECONDITION, grpcErrorBlock, h2Frame } from "../src/docker-broker/dial-error.ts";
 import { ChunkedBody, ChunkEncoder, entryPath, LengthBody, LoadRefusal, LoadRewriter, rewriteIndex, rewriteManifest } from "../src/docker-broker/load.ts";
 
 const scope: BrokerScope = {
@@ -166,6 +168,8 @@ describe("BuildKit: the builder container", () => {
     const host = body.HostConfig as Record<string, unknown>;
     expect(body.Image).toBe(BUILDKIT_IMAGE);
     expect(BUILDKIT_IMAGE).toMatch(/^moby\/buildkit@sha256:[0-9a-f]{64}$/);
+    // The network of the container for rootlesskit and the steps: no slirp4netns, no port driver, no CNI bridge.
+    expect(body.Entrypoint).toEqual(["rootlesskit", "--net=host", "--port-driver=none", "buildkitd"]);
     expect(body.Cmd).toEqual(["--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", "--oci-worker-gc-keepstorage=5120,0,10240"]);
     expect(body.Env).toEqual(["HTTP_PROXY=http://sand-proxy:3128", "HTTPS_PROXY=http://sand-proxy:3128"]);
     expect(host).toMatchObject({ NetworkMode: "sand-box-g1", NanoCpus: 2e9, Memory: scope.memoryBytes, MemorySwap: scope.memoryBytes, PidsLimit: 2048 });
@@ -258,18 +262,16 @@ describe("BuildKit: the builder container", () => {
     expect(archive.subarray(archive.length - 1024).every((byte) => byte === 0)).toBe(true);
   });
 
-  test("the seccomp profile: the default of the engine, mounts, and namespaces but no network namespace", () => {
+  test("the seccomp profile: the default of the engine, mounts, and the namespaces of rootless BuildKit with a network namespace", () => {
     const profile = builderSeccomp() as { defaultAction: string; syscalls: { names: string[]; action: string; args?: unknown[]; includes?: unknown; excludes?: unknown }[] };
     expect(profile.defaultAction).toBe("SCMP_ACT_ERRNO");
     const allowedAlways = (name: string) => profile.syscalls.some((rule) => rule.names.includes(name) && rule.action === "SCMP_ACT_ALLOW" && !rule.args?.length && !rule.includes);
-    for (const name of ["mount", "umount2", "pivot_root", "setns", "sethostname", "fsopen", "open_tree"]) expect(allowedAlways(name)).toBe(true);
-    // unshare and clone: never with no condition; the Sand rules mask CLONE_NEWNET.
-    for (const name of ["unshare", "clone", "clone3", "bpf", "perf_event_open", "keyctl", "ptrace_attach_unknown"]) expect(allowedAlways(name)).toBe(false);
-    const sand = profile.syscalls.filter((rule) => (rule.names.includes("unshare") || rule.names.includes("clone")) && !rule.includes);
-    for (const rule of sand.filter((rule) => !rule.excludes || !(rule.excludes as { caps?: unknown }).caps)) {
-      expect(rule.args).toEqual([{ index: 0, value: 0x40000000, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }]);
-    }
-    expect(sand.filter((rule) => rule.names.includes("unshare") && rule.action === "SCMP_ACT_ALLOW")).toHaveLength(1);
+    // unshare and clone with any namespace (RUN --network=none and the # syntax= frontends need a network namespace).
+    for (const name of ["mount", "umount2", "pivot_root", "setns", "sethostname", "fsopen", "open_tree", "unshare", "clone"]) expect(allowedAlways(name)).toBe(true);
+    for (const name of ["clone3", "bpf", "perf_event_open", "keyctl", "ptrace_attach_unknown"]) expect(allowedAlways(name)).toBe(false);
+    const sand = profile.syscalls.filter((rule) => String((rule as { comment?: string }).comment ?? "").startsWith("sand:"));
+    expect(sand.map((rule) => rule.names.join(",")).sort()).toEqual(["clone", "mount,umount,umount2,pivot_root,setns,sethostname,setdomainname,mount_setattr,move_mount,open_tree,fsopen,fsconfig,fsmount,fspick", "unshare"]);
+    for (const rule of sand) expect(rule.args).toBeUndefined();
     // The vendored default is not changed by a call.
     expect((builderSeccomp() as { syscalls: unknown[] }).syscalls.length).toBe(profile.syscalls.length);
   });
@@ -333,6 +335,29 @@ describe("BuildKit: the routes of the builder", () => {
     const error = refusal(() => planRequest(scope, "POST", "/containers/create?name=buildx_buildkit_x0", { Image: "moby/buildkit:buildx-stable-1", HostConfig: { Privileged: true } }));
     expect(error.status).toBe(403);
     expect(error.message).toContain('builder "sand"');
+  });
+});
+
+describe("BuildKit: the image of the builder is not in the image list of the sandbox", () => {
+  test("the digests of the builder repository and its mirror, and the preloaded repository, are left out; an image with another name stays", () => {
+    const list = [
+      { Id: "pulled", RepoTags: [], RepoDigests: [`moby/buildkit@${BUILDKIT_DIGEST}`] },
+      { Id: "pulled-containerd", RepoTags: null, RepoDigests: [`docker.io/moby/buildkit@${BUILDKIT_DIGEST}`] },
+      { Id: "preloaded", RepoTags: [BUILDKIT_LOCAL_IMAGE], RepoDigests: [] },
+      { Id: "agent-tag", RepoTags: ["moby/buildkit:latest"], RepoDigests: [`moby/buildkit@${BUILDKIT_DIGEST}`] },
+      { Id: "platform-digest", RepoTags: [], RepoDigests: [`moby/buildkit@sha256:${"1".repeat(64)}`] },
+      { Id: "loaded", RepoTags: [BUILDKIT_LOCAL_IMAGE], RepoDigests: [`sand-builder.invalid/moby/buildkit@sha256:${"2".repeat(64)}`] },
+      { Id: "agent-pull", RepoTags: ["sand.invalid/s1/moby/buildkit:latest"], RepoDigests: [`moby/buildkit@sha256:${"3".repeat(64)}`] },
+      { Id: "other-repository", RepoTags: [], RepoDigests: [`moby/buildkit-fork@${BUILDKIT_DIGEST}`] },
+      { Id: "alpine", RepoTags: ["alpine:3.22"], RepoDigests: [] },
+      { Id: "dangling", RepoTags: ["<none>:<none>"], RepoDigests: ["<none>@<none>"] },
+    ];
+    const ids = (answer: unknown) => (answer as { Id: string }[]).map((image) => image.Id);
+    expect(ids(rewriteAnswer(scope, "images", list))).toEqual(["agent-tag", "agent-pull", "other-repository", "alpine", "dangling"]);
+    const mirror = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
+    const mirrored = { ...scope, builder: { ...DEFAULT_BUILDER, image: mirror } };
+    expect(ids(rewriteAnswer(mirrored, "images", [{ Id: "mirror", RepoTags: [], RepoDigests: [mirror] }, ...list]))).toEqual(["agent-tag", "agent-pull", "other-repository", "alpine", "dangling"]);
+    expect(isBuilderImage(DEFAULT_BUILDER, [])).toBe(false);
   });
 });
 
@@ -488,8 +513,12 @@ describe("BuildKit: the request handler with a fake engine", () => {
   /** The builder container of the fake engine (null: none). */
   let builder: { labels: Record<string, string>; running: boolean } | null = null;
   let hasImage = false;
+  /** The engine has the preloaded image (BUILDKIT_LOCAL_IMAGE). */
+  let hasLocal = false;
   let pullError: string | null = null;
   const MIRROR = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
+  /** The content of the archive of the preloaded image in the tests. */
+  const PRELOAD = "preload-archive";
   let engine: ReturnType<typeof Bun.serve>;
   let broker: { close: () => void };
   let port = 0;
@@ -525,6 +554,9 @@ describe("BuildKit: the request handler with a fake engine", () => {
           record();
           return new Response(`{"errorDetail":{"message":"unauthorized"},"error":"unauthorized"}\n`, { status: 200 });
         }
+        if (request.method === "GET" && path === `/images/${BUILDKIT_LOCAL_IMAGE}/json`) {
+          return hasLocal ? Response.json({ Id: "sha256:local" }) : Response.json({ message: "No such image" }, { status: 404 });
+        }
         if (request.method === "GET" && path === `/images/${BUILDKIT_IMAGE}/json`) {
           return hasImage ? Response.json({ Id: "sha256:bk" }) : Response.json({ message: "No such image" }, { status: 404 });
         }
@@ -553,6 +585,10 @@ describe("BuildKit: the request handler with a fake engine", () => {
         }
         if (path === "/containers/sand-builder-s1/exec") return Response.json({ Id: "x1" }, { status: 201 });
         if (path.startsWith("/exec/")) return new Response("dial", { status: 200 });
+        if (path === "/images/load" && body.toString() === PRELOAD) {
+          hasLocal = true;
+          return new Response(`{"stream":"Loaded image: ${BUILDKIT_LOCAL_IMAGE}\\n"}\n`, { status: 200 });
+        }
         if (path === "/images/load") return new Response(`{"stream":"Loaded image: sand.invalid/s1/app:1\\n"}\n`, { status: 200 });
         return Response.json({});
       },
@@ -582,6 +618,47 @@ describe("BuildKit: the request handler with a fake engine", () => {
       });
       socket.on("error", reject);
     });
+  }
+  /** A hijacked stream: the request, then `input` after the answer head; the answer head and the exec frames. */
+  function hijack(path: string, body: string, input: Buffer): Promise<{ head: string; stdout: Buffer; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const socket = connect({ host: "127.0.0.1", port }, () => {
+        socket.write(`POST ${path} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n${body}`);
+      });
+      let all = Buffer.alloc(0);
+      let sent = false;
+      socket.on("data", (chunk) => {
+        all = Buffer.concat([all, Buffer.from(chunk)]);
+        if (!sent && all.includes("\r\n\r\n")) {
+          sent = true;
+          socket.write(input);
+        }
+      });
+      socket.on("end", () => {
+        const end = all.indexOf("\r\n\r\n");
+        let rest = all.subarray(end + 4);
+        const out: Buffer[] = [];
+        let err = "";
+        while (rest.length >= 8) {
+          const size = rest.readUInt32BE(4);
+          const data = rest.subarray(8, 8 + size);
+          if (rest[0] === 1) out.push(data);
+          else err += data.toString();
+          rest = rest.subarray(8 + size);
+        }
+        resolve({ head: all.subarray(0, end).toString(), stdout: Buffer.concat(out), stderr: err });
+      });
+      socket.on("error", reject);
+    });
+  }
+  function h2Frames(bytes: Buffer): { type: number; flags: number; stream: number; payload: Buffer }[] {
+    const frames: { type: number; flags: number; stream: number; payload: Buffer }[] = [];
+    for (let rest = bytes; rest.length >= 9; ) {
+      const length = rest.readUIntBE(0, 3);
+      frames.push({ type: rest[3]!, flags: rest[4]!, stream: rest.readUInt32BE(5), payload: rest.subarray(9, 9 + length) });
+      rest = rest.subarray(9 + length);
+    }
+    return frames;
   }
   const json = ["Content-Type: application/json"];
   const take = () => seen.splice(0, seen.length).map((entry) => `${entry.method} ${entry.path}${entry.search}`);
@@ -628,15 +705,42 @@ describe("BuildKit: the request handler with a fake engine", () => {
     expect(take()).toEqual([]);
   });
 
-  test("an image that the engine cannot pull: a clear message", async () => {
+  test("an image that the engine cannot pull: the sand: message reaches buildx (the inspect, an exec of the broker, gRPC)", async () => {
     take();
     builder = null;
     hasImage = false;
     pullError = "connection refused";
+    const message = `sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`;
+    // docker exec inspects the container first: 200, with the message.
     const answer = await send("GET", "/containers/sand-builder/json", []);
-    expect(answer.status).toBe(502);
-    expect(JSON.parse(answer.body).message).toBe(`sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`);
+    expect(answer.status).toBe(200);
+    expect(JSON.parse(answer.body)).toMatchObject({ Name: "/sand-builder", State: { Running: false, Error: message } });
     expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
+    // The exec create: an exec of the broker (the engine gets nothing but the pull).
+    const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+    expect(made.status).toBe(201);
+    const id = JSON.parse(made.body).Id as string;
+    expect(id).toMatch(/^sand-builder-failed-[0-9a-f]{12}$/);
+    expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
+    // Its start: the message on stderr, and an HTTP/2 server on stdout that answers each request with the gRPC error.
+    const stream = await hijack(`/v1.47/exec/${id}/start`, JSON.stringify({ Detach: false, Tty: false }), Buffer.concat([
+      Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+      h2Frame(0x4, 0, 0),
+      h2Frame(0x1, 0x5, 1, Buffer.from([0x83, 0x86])),
+      h2Frame(0x6, 0, 0, Buffer.from("12345678")),
+      h2Frame(0x7, 0, 0, Buffer.alloc(8)),
+    ]));
+    expect(stream.head).toContain("HTTP/1.1 101 UPGRADED");
+    expect(stream.stderr).toBe(`${message}\n`);
+    const frames = h2Frames(stream.stdout);
+    expect(frames.map((frame) => [frame.type, frame.flags, frame.stream])).toEqual([[0x4, 0, 0], [0x4, 0x1, 0], [0x1, 0x5, 1], [0x6, 0x1, 0]]);
+    expect(frames[2]!.payload.equals(grpcErrorBlock(GRPC_FAILED_PRECONDITION, message))).toBe(true);
+    expect(frames[3]!.payload.toString()).toBe("12345678");
+    // The inspect of the exec: ended with the code 1; then the broker forgets it.
+    const inspected = await send("GET", `/exec/${id}/json`, []);
+    expect(JSON.parse(inspected.body)).toMatchObject({ ID: id, Running: false, ExitCode: 1 });
+    expect((await send("GET", `/exec/${id}/json`, [])).status).toBe(404);
+    expect(take()).toEqual([]);
     pullError = null;
   });
 
@@ -666,8 +770,8 @@ describe("BuildKit: the request handler with a fake engine", () => {
       hasImage = false;
       pullError = "connection refused";
       const answer = await send("GET", "/containers/sand-builder/json", []);
-      expect(answer.status).toBe(502);
-      expect(JSON.parse(answer.body).message).toBe(
+      expect(answer.status).toBe(200);
+      expect(JSON.parse(answer.body).State.Error).toBe(
         `sand: the BuildKit builder of the sandbox needs the image ${MIRROR}, and the engine cannot pull it: ${MIRROR}: unauthorized; ${BUILDKIT_IMAGE}: connection refused`,
       );
       take();
@@ -675,6 +779,77 @@ describe("BuildKit: the request handler with a fake engine", () => {
       pullError = null;
       port = own;
       mirrored.close();
+    }
+  });
+
+  test("the preloaded builder image (an Azure Docker host): loaded from its archive once, no pull; the builder runs it", async () => {
+    take();
+    builder = null;
+    hasImage = false;
+    hasLocal = false;
+    const dir = mkdtempSync(join(tmpdir(), "sand-preload-"));
+    const archive = join(dir, "buildkit-image.tar.gz");
+    writeFileSync(archive, PRELOAD);
+    const own = port;
+    const withArchive = async (settings: typeof DEFAULT_BUILDER, run: () => Promise<void>) => {
+      const other = startBroker({ scope: { ...scope, builder: settings }, engine: { host: "127.0.0.1", port: engine.port } }, "127.0.0.1:0");
+      port = (await other.ready).port!;
+      try {
+        await run();
+      } finally {
+        port = own;
+        other.close();
+      }
+    };
+    try {
+      await withArchive({ ...DEFAULT_BUILDER, archive }, async () => {
+        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        const calls = seen.splice(0, seen.length);
+        expect(calls.map((entry) => `${entry.method} ${entry.path}${entry.search}`)).toEqual([
+          "POST /images/load?quiet=1",
+          "POST /volumes/create",
+          "POST /containers/create?name=sand-builder-s1",
+          "POST /containers/sand-builder-s1/start",
+        ]);
+        expect(JSON.parse(calls[2]!.body.toString()).Image).toBe(BUILDKIT_LOCAL_IMAGE);
+        // The settings hash counts the digest: the same builder as with a pull, no new builder.
+        expect(builder!.labels[LABEL_BUILDER_CONFIG]).toBe((builderContainer(scope, DEFAULT_BUILDER, null).Labels as Record<string, string>)[LABEL_BUILDER_CONFIG]);
+        // A new builder: the engine has the image, no load and no pull.
+        builder = null;
+        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        expect(take()).toEqual(["POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
+      });
+      // The mirror of a deployment (the same digest): the archive too.
+      builder = null;
+      hasLocal = false;
+      await withArchive({ ...DEFAULT_BUILDER, image: MIRROR, archive }, async () => {
+        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        expect(take()[0]).toBe("POST /images/load?quiet=1");
+      });
+      // The archive is missing: the pull, as before.
+      builder = null;
+      hasLocal = false;
+      await withArchive({ ...DEFAULT_BUILDER, archive: join(dir, "none.tar.gz") }, async () => {
+        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        expect(take()[0]).toBe(`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`);
+      });
+      // Another image (another digest): the archive is not of it; the engine looks for that image (no load).
+      builder = null;
+      hasLocal = false;
+      const other = `moby/buildkit@sha256:${"1".repeat(64)}`;
+      await withArchive({ ...DEFAULT_BUILDER, image: other, archive }, async () => {
+        await send("GET", "/containers/sand-builder/json", []);
+        const calls = take();
+        expect(calls[0]).toBe(`GET /images/${other}/json`);
+        expect(calls).not.toContain("POST /images/load?quiet=1");
+        expect(hasLocal).toBe(false);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      builder = null;
+      hasImage = false;
+      hasLocal = false;
+      take();
     }
   });
 

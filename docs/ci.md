@@ -41,7 +41,10 @@ runner (`ubuntu-24.04`), the broker as a process in front of it, and `test/build
 - "engine host": the kernel, the security options of the engine and the user namespace sysctls, in the log.
 - "AppArmor profile of the builder": `sudo apparmor_parser -r infra/apparmor/sand-builder`, the step of a host
   administrator (the runner restricts user namespaces). The sysctl stays 1.
+- "preloaded builder image": builds the stage `buildkit-image` of `images/base/Dockerfile` (skopeo copies the pinned
+  `moby/buildkit` by digest into a `docker load` archive) and gives its path to the test
+  (`SAND_TEST_BUILDKIT_ARCHIVE`), which loads it as the base image of an Azure Docker host does.
 
 The test waits on signals (the log lines of the proxy and the brokers, the exit of each command), with no sleep and no
-retry. It pulls pinned images (alpine, oven/bun, moby/buildkit, all by digest) from Docker Hub and the Alpine packages.
+retry. It pulls pinned images (alpine, oven/bun, moby/buildkit, docker/dockerfile, all by digest) from Docker Hub and the Alpine packages.
 It runs in about 2 minutes.

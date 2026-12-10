@@ -1534,7 +1534,7 @@ Facts (checked 2026-12-10):
 - Rootless buildkitd (moby/buildkit `docs/rootless.md`, v0.35.2): it needs the seccomp, AppArmor and system paths
   confinement off, or `--oci-worker-no-process-sandbox` instead of the system paths (then a step can kill or ptrace
   the buildkitd of its container); the network mode of the steps is always the network namespace of buildkitd
-  ("host"); Ubuntu 24.04 needs `kernel.apparmor_restrict_unprivileged_userns=0` on the host (Sand does not: see
+  ("host") unless the step asks for `none`; Ubuntu 24.04 needs `kernel.apparmor_restrict_unprivileged_userns=0` on the host (Sand does not: see
   "AppArmor and user namespaces").
 - buildkitd refuses the entitlements `security.insecure` and `network.host` unless `insecure-entitlements` lists them
   (off by default).
@@ -1558,12 +1558,12 @@ uses. The code is the broker, so the Docker backend and Azure (the broker on the
   an open egress and no proxy, a step uses the public name servers.
 - **The confinement.** A seccomp profile of Sand: the default profile of moby (docker-v29.10.1) and the calls that
   rootless BuildKit needs for its user and mount namespaces (`mount`, `umount2`, `pivot_root`, `setns`,
-  `sethostname`, the new mount API). `unshare` and `clone` are allowed only without `CLONE_NEWNET`: a step cannot make
-  a network namespace (the kernel attack surface of nf_tables and of virtual network devices stays closed), and
-  steps share the network of buildkitd, the sandbox network. On an engine with AppArmor: `apparmor=unconfined`, or
-  the profile `sand-builder` on a host that restricts user namespaces ("AppArmor and user namespaces").
-  buildkitd runs `--oci-worker-no-process-sandbox --oci-worker-net=host`, with no insecure entitlements: buildkitd
-  itself refuses `security.insecure` and `network.host`.
+  `sethostname`, the new mount API), and `unshare` and `clone` with any namespace, a network namespace included
+  ("Network namespaces in the builder"). On an engine with AppArmor: `apparmor=unconfined`, or the profile
+  `sand-builder` on a host that restricts user namespaces ("AppArmor and user namespaces"). The entrypoint is
+  `rootlesskit --net=host --port-driver=none buildkitd`, and buildkitd runs
+  `--oci-worker-no-process-sandbox --oci-worker-net=host`, with no insecure entitlements: buildkitd itself refuses
+  `security.insecure` and `network.host`.
 - **The control is the container, not the gRPC.** The broker does not read the BuildKit requests; it does not need to.
   Each request is served by the buildkitd of the sandbox, in a container that has only what the sandbox has. A step
   that escapes into buildkitd (kill, ptrace) is in the same container: the same network, limits, egress and cache.
@@ -1604,8 +1604,8 @@ permission denied`), and buildx waits until "context deadline exceeded" (found b
 Sand does not set the sysctl to 0: that opens user namespaces to every program of the host. It ships the AppArmor
 profile `infra/apparmor/sand-builder`: `flags=(unconfined)` (what the builder had: the default profile of the engine
 refuses the mounts of rootless BuildKit) plus the one permission `userns`. Only the builder container runs under it.
-The builder keeps the rest of its confinement: the seccomp profile of Sand (no network namespace), no privilege, no
-added capability, the sandbox network and the limits.
+The builder keeps the rest of its confinement: the seccomp profile of Sand, no privilege, no added capability, the
+sandbox network and the limits.
 
 - The host administrator loads it once per boot (`sudo apparmor_parser -r infra/apparmor/sand-builder`), or copies it
   to `/etc/apparmor.d/` so that the boot loads it.
@@ -1613,8 +1613,8 @@ added capability, the sandbox network and the limits.
   socket; a sysctl of the kernel, thus also right in the broker container). With `1` and an engine with AppArmor, the
   builder gets `apparmor=sand-builder`; else `apparmor=unconfined` as before. `SAND_BROKER_BUILDKIT_APPARMOR` names
   another profile.
-- A host that restricts user namespaces with no profile loaded: the start of the builder fails, and the build gets a
-  `sand:` message that names the profile and the command.
+- A host that restricts user namespaces with no profile loaded: the start of the builder fails, and the build shows a
+  `sand:` message that names the profile and the command ("Errors of the builder").
 - Docker Desktop (its own Linux VM) has no such restriction. The Azure Docker host (checked in the POC with 0.26.0,
   2026-12-10) has no AppArmor (kernel 6.12 of the platform, Ubuntu 24.04 in the container, the engine's seccomp
   `builtin`) and allows user namespaces (`user.max_user_namespaces` 16620): the builder starts with
@@ -1697,6 +1697,92 @@ the hosts of its rules. So today the pull of the mirror can fail on Azure (an AC
 for `<registry>.azurecr.io`) and the builder comes from Docker Hub, as without the mirror. The mirror helps when the
 engine can read the registry (anonymous pull, or a Docker host with a pull identity: not built).
 
+### Network namespaces in the builder
+
+BuildKit runs a step with `RUN --network=none`, and each `# syntax=` frontend (a frontend container has the network
+`none`), in a new network namespace with only a loopback device. 0.26.0 refused that (`unshare` and `clone` with
+`CLONE_NEWNET`), so both failed with `exit code: 1` and no message (the POC with 0.26.0). Since recipe 29 the seccomp
+profile of the builder allows `unshare` and `clone` with any namespace flag (`clone3` stays refused, as in the default
+profile of the engine: glibc then falls back to `clone`).
+
+Why a network namespace does not open a way out:
+
+- The namespace is made by a process in the user namespace of rootlesskit, so it belongs to that user namespace. In it
+  the process has `CAP_NET_ADMIN` over the new namespace only. A new network namespace has a loopback device and
+  nothing else: no route, no interface to another namespace.
+- To link it to the outside a process needs a device in the network namespace of the container (a veth pair, a
+  macvlan), and that needs `CAP_NET_ADMIN` in the container's network namespace, which belongs to the user namespace
+  of the engine (not of rootlesskit). The builder has no capability there (no `CapAdd`, no privilege).
+- A step can also bring its own user-mode network (slirp4netns or pasta, as rootlesskit can): that relays through a
+  socket in the namespace of the container, so its packets leave on the sandbox network, to the same egress as any
+  other step (the proxy, or the internal network with no route out).
+- The network modes are pinned. buildkitd runs `--oci-worker-net=host`: the default network of a step is the network
+  of buildkitd (the container, on the sandbox network), and `none` is the new empty namespace. No CNI bridge (the
+  image has the CNI plugins; only `--oci-worker-net=cni` or `bridge` uses them). rootlesskit runs `--net=host
+  --port-driver=none` (its defaults, set in the entrypoint so a later image cannot change them): no slirp4netns or
+  lxc-user-nic of its own, no port forward. `RUN --network=host` needs the entitlement `network.host`, which
+  buildkitd refuses.
+- What it costs: a step can reach the kernel's network code for a namespace it owns (nf_tables, virtual devices such
+  as veth, bridge or tun inside that namespace). That is kernel attack surface that the profile closed before: a
+  kernel bug there could be a way out of the container. The same holds for any rootless container engine and for
+  `unshare -rn` on a desktop. The builder runs with no privilege, in its own container, with the limits of the sandbox,
+  on the Azure Docker host in a sandbox of its own.
+
+CI checks it (`test/buildkit-engine.test.ts`): a Dockerfile with `# syntax=docker/dockerfile:1.29.0@sha256:...` and a
+step `RUN --network=none` that sees one network device and where `curl` to Docker Hub fails.
+
+### The preloaded builder image
+
+The Azure Docker host uses the base image, so the base image has the builder image as an archive
+(`/usr/local/lib/sand/buildkit-image.tar.gz`, recipe 29): the stage `buildkit-image` of `images/base/Dockerfile`
+copies `moby/buildkit@sha256:0d706fe3...` (the digest of `BUILDKIT_IMAGE`) for linux/amd64 with skopeo, which checks
+the index, the manifest and each layer against the digests, and writes a `docker load` archive with the name
+`sand-builder.invalid/moby/buildkit:v0.35.2-rootless` (`BUILDKIT_LOCAL_IMAGE`). `test/dockerfiles.test.ts` checks that
+the stage and the broker name the same digest, name and path.
+
+- `sand-docker-dial` gives the broker the path (`SAND_BROKER_BUILDKIT_ARCHIVE`; `SAND_DIAL_BUILDKIT_ARCHIVE` changes
+  it, empty for none). When the builder image has the pinned digest (from Docker Hub or the mirror), the broker looks
+  for the local name; when the engine does not have it, it loads the archive (`POST /images/load`), once per engine.
+  The builder then runs the local name, and the engine does not contact a registry. The settings hash counts the
+  digest, so a builder made from a pull is not made again.
+- The name is in the domain `.invalid`: no registry has it, so no pull can replace it, and it is outside the
+  namespace of each sandbox (`sand.invalid/<id>/`), so an agent cannot tag, load or remove it.
+- With no archive, a failed load, or another image (`SAND_BROKER_BUILDKIT_IMAGE` with another digest), the broker
+  pulls as before. The Docker backend has no archive: it pulls.
+- The archive is 123 MB (gzip) in the disk image of each sandbox (one disk image); an agent sandbox does not use it.
+- `docker images` in a sandbox does not list the builder image (the pinned image, its mirror or the local name).
+
+`# syntax=` frontends are pulled by buildkitd, not preloaded: with the egress `deny` they need the hosts of Docker
+Hub. A public Docker Hub feed with `default: true` opens them (docs/package-feeds.md); with no such feed, use a
+Dockerfile with no `# syntax=` line (the built-in frontend has the heredocs, `COPY --link` and the `RUN --mount`
+kinds).
+
+### Errors of the builder
+
+buildx (remote driver, `docker-container://sand-builder`) reaches the builder with
+`docker exec -i sand-builder buildctl dial-stdio`. When that exec fails, the docker CLI writes the error on its stderr,
+which buildx keeps only in its debug log, and the BuildKit client retries a broken connection until its 20 s deadline:
+0.26.0 showed `[internal] waiting for connection: context deadline exceeded` and no reason.
+
+Since recipe 29 the broker answers a builder that cannot run (the image cannot be pulled or loaded, the AppArmor
+profile is missing, the start fails) with an exec of its own:
+
+- The inspect of `sand-builder` answers 200 with the message in `State.Error`; the exec create answers an exec ID of
+  the broker (`sand-builder-failed-...`), and the engine gets nothing.
+- Its start writes the message on stderr. For an exec with stdin (buildx), stdout is a small HTTP/2 server
+  (`src/docker-broker/dial-error.ts`) that answers each gRPC request with the status `FAILED_PRECONDITION` and the
+  message. The BuildKit client does not retry that status, so buildx shows the message at once. A `docker exec`
+  with no stdin gets the message only.
+- The inspect of the exec answers the exit code 1.
+
+CI checks it with a builder image that no registry has (a digest of zeros). buildx shows:
+
+```
+ERROR: failed to build: FailedPrecondition: sand: the BuildKit builder of the sandbox needs the image moby/buildkit@sha256:0000000000000000000000000000000000000000000000000000000000000000, and the engine cannot pull it: manifest for moby/buildkit@sha256:0000000000000000000000000000000000000000000000000000000000000000 not found: manifest unknown: manifest unknown
+```
+
+It shows at once (the step `[internal] waiting for connection` fails with the same text), not after 20 s.
+
 ### Tested on a real engine (CI)
 
 The job `buildkit` of `.github/workflows/ci.yml` (`test/buildkit-engine.test.ts`, `SAND_TEST_BUILDKIT=1`) runs the
@@ -1707,7 +1793,9 @@ build with a cache mount, a heredoc, `COPY --link` and stages, `docker images` a
 builder container (no privilege, the network, seccomp, AppArmor, limits, proxy), `docker compose build` and `up` of 2
 services (one `FROM` the other through `additional_contexts`), the egress of the steps (allowed, refused with 403,
 no direct way), the authority (pulls and a step), the refusals, and that sandbox B cannot reach the builder or the
-images of sandbox A.
+images of sandbox A. Since recipe 29 also a `# syntax=` frontend with `RUN --network=none`, the `sand:` message of a
+builder that cannot run (sandbox C), and the preloaded image (sandbox D: the archive of the stage `buildkit-image`,
+loaded and run with no pull; `docker images` does not list it).
 
 ### Refused
 
@@ -1743,17 +1831,12 @@ images of sandbox A.
 - A loaded image has no `sand.broker` label: `docker image prune` (label filter) does not remove it; `docker rmi`
   does. A label on load would change the config of the image, thus the digests of the config, the manifest and the
   index, in the stream of the load: not a small change, left for later.
-- The builder image is pulled by the engine: on Azure in mode `deny` the pull fails (Docker Hub answers 403 through
-  the egress), so no build works in a sandbox with the egress `deny`. The broker answers the exec of the builder with
-  a `sand:` message (502), but buildx (remote driver) does not show it: the build waits and ends with
-  `[internal] waiting for connection: context deadline exceeded` (seen in the POC with 0.26.0). The same holds for the
-  AppArmor message above.
-- `RUN --network=none`, and each `# syntax=` frontend (BuildKit runs a frontend container with the network `none`),
-  fail with `exit code: 1` and no message: the network `none` makes a new network namespace, and the seccomp profile
-  of the builder refuses `CLONE_NEWNET` by design. The built-in Dockerfile frontend (no `# syntax=` line) has the
-  heredocs, `COPY --link` and the `RUN --mount` kinds. Found in the POC with 0.26.0; the CI job does not build a
-  Dockerfile with `# syntax=`. A fix (allow a network namespace for the frontend only, or another network mode for
-  `none`) is open.
+- `# syntax=` frontends are pulled from Docker Hub: with the egress `deny` they need a public Docker Hub feed with
+  `default: true` ("The preloaded builder image"). `FROM` images too, as for `docker pull`.
+- The preloaded image is linux/amd64 only (the Azure Docker host). The Docker backend pulls the builder image.
+- In 0.26.0 (recipe 28), `RUN --network=none` and `# syntax=` frontends failed with `exit code: 1`, the builder image
+  could not be pulled in mode `deny`, and a builder error showed as `context deadline exceeded`. Recipe 29 fixes the
+  three; a Docker host with an older disk image keeps them until it is rebuilt.
 - A `RUN` step or a container to a host that the proxy reads needs the secret line or the copy above (the authority).
   Before the version after 0.26.0 the Docker host on Azure had no feed rules, and a feed answered 401 to a step and
   to `docker run` (the POC with 0.26.0); now it has the rules of its sandbox. Not verified yet on Azure: that the

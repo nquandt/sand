@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
-import { builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
+import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
@@ -24,6 +24,15 @@ const root = join(import.meta.dir, "..");
 /** The images of the test, by digest (alpine 3.22, and oven/bun 1.3.14 alpine for the egress proxy). */
 const ALPINE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
 const BUN = "oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0";
+/** A `# syntax=` frontend, by digest (docker/dockerfile 1.29.0). */
+const FRONTEND = "docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183";
+/** A builder image that no registry has: the builder cannot run. */
+const MISSING_IMAGE = `moby/buildkit@sha256:${"0".repeat(64)}`;
+/**
+ * The archive of the preloaded builder image, as the base image has it (the CI step builds the stage buildkit-image of
+ * images/base/Dockerfile). Required in CI.
+ */
+const ARCHIVE = process.env.SAND_TEST_BUILDKIT_ARCHIVE ?? "";
 /**
  * The egress allow list of sandbox A: Docker Hub (the content hosts of src/control/feeds.ts, and the other blob hosts
  * of the Docker allow list: Docker Hub picks one) and the Alpine packages.
@@ -77,6 +86,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   const id = `bk${Date.now().toString(36)}`;
   const sandboxA = `${id}a`;
   const sandboxB = `${id}b`;
+  /** Sandbox C: a builder image that cannot be pulled. Sandbox D: the preloaded builder image. Both on network B. */
+  const sandboxC = `${id}c`;
+  const sandboxD = `${id}d`;
   const networkA = `sand-${id}-a`;
   const networkB = `sand-${id}-b`;
   const proxyName = `sand-${id}-proxy`;
@@ -84,8 +96,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   let proxyCa = "";
   const brokers: Bun.Subprocess[] = [];
   /** The environment of the docker CLI of each sandbox: its HOME (with ~/.docker) and DOCKER_HOST. */
-  const client: Record<"a" | "b", Record<string, string>> = { a: {}, b: {} };
-  const docker = (sandbox: "a" | "b", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
+  const client: Record<"a" | "b" | "c" | "d", Record<string, string>> = { a: {}, b: {}, c: {}, d: {} };
+  const docker = (sandbox: "a" | "b" | "c" | "d", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
     run(["docker", ...args], { ...client[sandbox], ...extra }, cwd);
 
   /**
@@ -94,7 +106,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
    * of Bun closes a connection at the half-close of the client (src/docker-broker/half-open.ts), so `docker exec -i`
    * with no more input would lose its output there.
    */
-  async function startBroker(sandbox: string, network: string, env: Record<string, string>, closed: boolean, ca?: string): Promise<string> {
+  async function startBroker(sandbox: string, network: string, env: Record<string, string>, closed: boolean, ca?: string, more: Record<string, string> = {}): Promise<string> {
     const child = Bun.spawn(["bun", join(root, "src/docker-broker/broker.ts")], {
       env: {
         PATH: process.env.PATH ?? "",
@@ -107,6 +119,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         SAND_BROKER_CPUS: "2",
         SAND_BROKER_MEMORY_MB: "2048",
         ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
+        ...more,
       },
       stdout: "pipe",
       stderr: "inherit",
@@ -159,10 +172,14 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     proxyCa = `${authority.out}\n`;
     const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa);
     const hostB = await startBroker(sandboxB, networkB, {}, false);
+    const hostC = await startBroker(sandboxC, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_IMAGE: MISSING_IMAGE });
+    const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
+    // The engine has no preloaded image yet: sandbox D loads it from the archive.
+    await engine(["rmi", BUILDKIT_LOCAL_IMAGE]);
     // The IP of the proxy on the network of sandbox A, as the Docker backend reads it (networkAddress).
     const proxyIp = (await engine(["inspect", "--format", `{{(index .NetworkSettings.Networks "${networkA}").IPAddress}}`, proxyName])).out;
     expect(proxyIp).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
-    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}]] as ["a" | "b", string, Record<string, string>][]) {
+    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}], ["c", hostC, {}], ["d", hostD, {}]] as ["a" | "b" | "c" | "d", string, Record<string, string>][]) {
       const home = join(dir, `home-${key}`);
       mkdirSync(join(home, ".docker"), { recursive: true });
       // ~/.docker/config.json as the Docker backend writes it (installBuildProxy): the proxy of the builds.
@@ -212,6 +229,17 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       "egress-direct/Dockerfile": `FROM ${ALPINE}\nRUN env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY wget -q -T 20 -O- http://93.184.215.14/\n`,
       "insecure/Dockerfile": `FROM ${ALPINE}\nRUN --security=insecure true\n`,
       "plain/Dockerfile": `FROM ${ALPINE}\nRUN echo plain > /plain\n`,
+      // A frontend of a registry (# syntax=), and a step with no network: BuildKit runs both in a new network namespace,
+      // which has only its loopback device. The result goes to a folder (--output type=local).
+      "no-network/Dockerfile": [
+        `# syntax=${FRONTEND}`,
+        `FROM ${ALPINE} AS base`,
+        "RUN apk add --no-cache curl >/dev/null",
+        "RUN --network=none sh -c 'grep -c : /proc/net/dev > /devices; if curl -fsS -o /dev/null --max-time 10 https://registry-1.docker.io/v2/ 2>/curl; then echo network; else echo no-network; fi > /result'",
+        "FROM scratch",
+        "COPY --from=base /devices /result /curl /",
+        "",
+      ].join("\n"),
       // A step to a host that the proxy reads (MITM_HOST): it trusts the authority of the sandbox only with the secret
       // sand-ca (the CA bundle of the sandbox), the line of docs/docker-design.md ("The certificate authority in a step").
       "ca-step/Dockerfile": [
@@ -233,7 +261,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     await docker("a", ["compose", "-p", "bk", "down", "-t", "1"], join(dir, "compose"));
     for (const child of brokers) child.kill();
     await Promise.all(brokers.map((child) => child.exited));
-    for (const sandbox of [sandboxA, sandboxB]) {
+    for (const sandbox of [sandboxA, sandboxB, sandboxC, sandboxD]) {
       const all = [
         ...(await engine(["ps", "-aq", "--filter", `label=sand.broker=${sandbox}`])).out.split(/\s+/),
         ...(await engine(["ps", "-aq", "--filter", `label=${LABEL_BUILDER}=${sandbox}`])).out.split(/\s+/),
@@ -244,6 +272,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       const volumes = (await engine(["volume", "ls", "-q", "--filter", `label=${LABEL_BUILDER}=${sandbox}`])).out.split(/\s+/).filter(Boolean);
       if (volumes.length > 0) await engine(["volume", "rm", "-f", ...volumes]);
     }
+    await engine(["rmi", BUILDKIT_LOCAL_IMAGE]);
     await engine(["rm", "-f", proxyName]);
     await engine(["network", "rm", networkA, networkB]);
     rmSync(dir, { recursive: true, force: true });
@@ -254,7 +283,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(env).toEqual({ code: 0, out: "", err: "" });
     // The shell gets BUILDX_BUILDER=sand: `docker build` (the Docker CLI hands it to buildx) uses the builder named by
     // BUILDX_BUILDER, else the builder of the Docker context ("default"), not the global builder of `buildx use`.
-    for (const key of ["a", "b"] as const) {
+    for (const key of ["a", "b", "c", "d"] as const) {
       const shell = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")} && printf %s "$BUILDX_BUILDER"`], client[key]);
       expect(shell).toEqual({ code: 0, out: "sand", err: "" });
       client[key].BUILDX_BUILDER = shell.out;
@@ -264,8 +293,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(readFileSync(instance, "utf8")).toContain("docker-container://sand-builder");
     // The create did not reach the builder: the broker makes the builder at the first request for it.
     expect((await engine(["container", "inspect", builderName(sandboxA)])).code).not.toBe(0);
-    // Sandbox B gets the same.
-    expect(await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.b)).toEqual({ code: 0, out: "", err: "" });
   }, 60_000);
 
   test("docker build: a cache mount, a heredoc, COPY --link and stages; docker images shows the short name; docker run", async () => {
@@ -275,6 +302,13 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(built.err).toContain('building with "sand" instance using remote driver');
     const images = await docker("a", ["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     expect(images.out.split("\n")).toContain(`bk-features-${id}:latest`);
+    // The image of the builder is Sand's: the engine has it, the image list of the sandbox does not (other images of
+    // the repository, as moby/buildkit:buildx-stable-1 of the runner, can be there).
+    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE])).out;
+    expect(builderId).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const listed = (await docker("a", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
+    expect(listed).not.toContain(builderId);
+    expect(listed).not.toContain(BUILDKIT_DIGEST);
     const ran = await docker("a", ["run", "--rm", `bk-features-${id}`]);
     expect(ran.out, ran.err).toBe("heredoc\ncopied-with-link\ncached");
     // In the engine, the image is in the namespace of the sandbox.
@@ -385,5 +419,45 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(ids[0]).not.toBe(ids[1]);
     // Sandbox A does not see the image of sandbox B.
     expect((await docker("a", ["image", "inspect", `bk-plain-${id}`])).code).not.toBe(0);
+  }, 600_000);
+
+  test("a # syntax= frontend and RUN --network=none: a new network namespace with only the loopback device", async () => {
+    const out = join(dir, "no-network-out");
+    const built = await docker("a", ["build", "--progress", "plain", "--output", `type=local,dest=${out}`, "."], join(dir, "no-network"));
+    expect(built.code, built.err).toBe(0);
+    // The frontend of the syntax line did the build.
+    expect(built.err).toContain("docker/dockerfile:1.29.0");
+    // One device (lo), and curl cannot connect (no route, no name server, no proxy).
+    expect(readFileSync(join(out, "devices"), "utf8").trim()).toBe("1");
+    expect(readFileSync(join(out, "result"), "utf8").trim()).toBe("no-network");
+    expect(readFileSync(join(out, "curl"), "utf8")).toMatch(/curl: \(\d+\)/);
+  }, 600_000);
+
+  test("a builder that cannot run: docker build shows the sand: message at once, not a timeout", async () => {
+    const built = await docker("c", ["build", "--progress", "plain", "."], join(dir, "plain"));
+    console.log(`the answer of buildx (sandbox C):\n${built.err}`);
+    expect(built.code).not.toBe(0);
+    expect(built.err).toContain(`sand: the BuildKit builder of the sandbox needs the image ${MISSING_IMAGE}, and the engine cannot pull it`);
+    expect(built.err).not.toContain("context deadline exceeded");
+    // docker exec of the builder by hand: the message on stderr.
+    const exec = await docker("c", ["exec", "sand-builder", "buildctl", "dial-stdio"]);
+    expect(exec.code).not.toBe(0);
+    expect(exec.err).toContain("sand: the BuildKit builder of the sandbox needs the image");
+  }, 600_000);
+
+  test("the preloaded builder image (the archive of the base image): loaded into the engine and run, with no pull", async () => {
+    expect(ARCHIVE, "SAND_TEST_BUILDKIT_ARCHIVE: the archive of the stage buildkit-image").not.toBe("");
+    const built = await docker("d", ["build", "-t", `bk-preloaded-${id}`, "."], join(dir, "plain"));
+    expect(built.code, built.err).toBe(0);
+    // The builder runs the loaded name, not an image of a registry.
+    expect((await engine(["container", "inspect", "--format", "{{.Config.Image}}", builderName(sandboxD)])).out).toBe(BUILDKIT_LOCAL_IMAGE);
+    expect((await engine(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", BUILDKIT_LOCAL_IMAGE])).out).toBe("linux/amd64");
+    // The names of the builder images in the engine, for the log.
+    const names = await engine(["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Tag}} {{.Digest}} {{.ID}}"]);
+    console.log(`the builder images of the engine:\n${names.out.split("\n").filter((line) => line.includes("buildkit")).join("\n")}`);
+    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_LOCAL_IMAGE])).out;
+    const listed = (await docker("d", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
+    expect(listed).not.toContain(builderId);
+    expect(listed).not.toContain("sand-builder.invalid");
   }, 600_000);
 });
