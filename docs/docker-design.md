@@ -1455,7 +1455,12 @@ builds `FROM` it, because a run and a classic build use a local image before the
   (RFC 6761): no pull, push or login can reach it, and a name under it from the agent is refused.
 - A name that the sandbox reads is the name of its namespace if the engine has it, else the shared name. The answers
   (list, inspect, remove, a container) show the names without the namespace, and leave out the names of other
-  sandboxes.
+  sandboxes. The streamed answers (the JSON messages of a classic build, a pull, an import, a push and a commit, the
+  events, `docker history`, `docker system df`) lose the exact prefix `sand.invalid/<this sandbox>/`
+  (`NamespaceStream`, images.ts): `Successfully tagged app:1`. A chunked body is decoded and coded again (a chunk can
+  end in the middle of the name); a body with a `Content-Length` gets its new length. A name with a port keeps the
+  engine form of its domain there (`localhost__5000/app`). Not changed: an archive (`docker save`; its sizes would
+  change) and the hijacked streams (attach, exec, logs).
 - Only a pull writes a shared name, with the content of the registry for that name. A run of a shared name with the
   label of another sandbox is refused: an older broker (recipe 24 or older, on the same engine) wrote it.
 - `docker load` is refused (an archive names its own images); a push of an image of the namespace is refused (its

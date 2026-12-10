@@ -7,7 +7,7 @@ import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane } from "../src/control/service.ts";
 import { SqliteStore } from "../src/control/store.ts";
-import { addFeedIdPaths } from "../scripts/deployment-config.ts";
+import { addFeedIdPaths, feedIdGapMessages } from "../scripts/deployment-config.ts";
 import { findRule, outgoing } from "../src/proxy/proxy.ts";
 
 /**
@@ -371,6 +371,35 @@ describe("the ID paths in the deploy script", () => {
     // "work" has its ID path already.
     expect(added).toEqual([`work-npm: /contoso/${PROJECT_ID}/_packaging/${FEED_ID}/npm/`, `org: /contoso/_packaging/${FEED_ID}/nuget/`]);
     expect(parseFeedCatalog(text).get("work-npm")!.prefixes).toEqual(["/contoso/build/_packaging/internal/npm/", `/contoso/${PROJECT_ID}/_packaging/${FEED_ID}/npm/`]);
-    await expect(addFeedIdPaths(catalog, async () => ({ id: "not-an-id" }))).rejects.toThrow("gave no feed or project ID");
+    const bad = await addFeedIdPaths(catalog, async () => ({ id: "not-an-id" }));
+    expect(bad.added).toEqual([]);
+    expect(bad.unread.map((gap) => gap.reason)).toContain("/contoso/build/_apis/packaging/feeds/internal gave no feed or project ID");
+  });
+
+  test("a read that fails (401 in GitHub Actions): a warning with the path to add, or info if the profile has it", async () => {
+    const catalog = JSON.stringify({ work: CATALOG.work, "work-npm": CATALOG["work-npm"], nuget: CATALOG.nuget, org: { kind: "nuget", url: "https://pkgs.dev.azure.com/contoso/_packaging/orgfeed/nuget/v3/index.json", credential: { person: "azure-devops" } } });
+    const { text, added, unread } = await addFeedIdPaths(catalog, async (url) => {
+      throw new Error(`${new URL(url).pathname} gave HTTP 401`);
+    });
+    expect(added).toEqual([]);
+    expect(JSON.parse(text)).toEqual(JSON.parse(catalog));
+    expect(unread).toEqual([
+      { name: "work", reason: "/contoso/build/_apis/packaging/feeds/internal gave HTTP 401", url: "https://feeds.dev.azure.com/contoso/build/_apis/packaging/feeds/internal?api-version=7.1", template: "/contoso/<project ID>/_packaging/<feed ID>/nuget/", idPath: BY_ID },
+      { name: "work-npm", reason: "/contoso/build/_apis/packaging/feeds/internal gave HTTP 401", url: "https://feeds.dev.azure.com/contoso/build/_apis/packaging/feeds/internal?api-version=7.1", template: "/contoso/<project ID>/_packaging/<feed ID>/npm/" },
+      { name: "org", reason: "/contoso/_apis/packaging/feeds/orgfeed gave HTTP 401", url: "https://feeds.dev.azure.com/contoso/_apis/packaging/feeds/orgfeed?api-version=7.1", template: "/contoso/_packaging/<feed ID>/nuget/" },
+    ]);
+    const messages = feedIdGapMessages(unread);
+    expect(messages.map((message) => message.level)).toEqual(["info", "warn", "warn"]);
+    expect(messages[0]!.text).toBe(`feed "work": its IDs were not read (/contoso/build/_apis/packaging/feeds/internal gave HTTP 401); "paths" has the ID path ${BY_ID}, so nothing is missing.`);
+    expect(messages[1]!.text).toContain('feed "work-npm"');
+    expect(messages[1]!.text).toContain('Add to "paths" of "work-npm": "/contoso/<project ID>/_packaging/<feed ID>/npm/"');
+    expect(messages[1]!.text).toContain("GET https://feeds.dev.azure.com/contoso/build/_apis/packaging/feeds/internal?api-version=7.1");
+    expect(messages[1]!.text).toContain("project.id is <project ID>, id is <feed ID>");
+    expect(messages[1]!.text).toContain("401");
+    expect(messages[2]!.text).toContain('"/contoso/_packaging/<feed ID>/nuget/"');
+    expect(messages[2]!.text).toContain("(id is <feed ID>;");
+    // An ID path of another organization, or a name path, is not the ID path of the feed.
+    const wrong = JSON.stringify({ work: { ...CATALOG.work, paths: [`/fabrikam/${PROJECT_ID}/_packaging/${FEED_ID}/nuget/`] } });
+    expect((await addFeedIdPaths(wrong, async () => { throw new Error("x"); })).unread[0]!.idPath).toBeUndefined();
   });
 });

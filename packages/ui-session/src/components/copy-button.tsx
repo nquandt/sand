@@ -28,13 +28,12 @@ export function CopyButton({ text, label, className }: { text: string; label: st
     realSchedule.clear(timer.current);
     void copyWithFeedback(text, setCopied).then((t) => { realSchedule.clear(timer.current); timer.current = t; });
   };
+  // `relative`: the sr-only status (position: absolute) stays in the button, so it never adds scroll height to the page.
   return (
-    <>
-      <button type="button" onClick={onClick} aria-label={copied ? "Copied" : label} title={label} data-copied={copied ? "" : undefined}
-        className={cn("flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100", className)}>
-        {copied ? <Check className="size-3.5 text-ok" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
-      </button>
+    <button type="button" onClick={onClick} aria-label={copied ? "Copied" : label} title={label} data-copied={copied ? "" : undefined}
+      className={cn("relative flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100", className)}>
+      {copied ? <Check className="size-3.5 text-ok" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
       <span className="sr-only" role="status">{copied ? "Copied" : ""}</span>
-    </>
+    </button>
   );
 }
