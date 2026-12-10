@@ -5,6 +5,7 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Fix (CLI): `sand new <name> --from <dir>` on Azure failed in the copy with "Service 'dns' failed ... Failed to resolve TXT record" and left a running sandbox with no `~/.sand/token`. A new sandbox publishes the DNS record of its sand-link address a few seconds after its endpoint ID is known, and the first copy came before it. When the local `sand-link` cannot reach the sandbox (no byte went), the workspace bundles of `sand new --from` and `sand pull` now go through the file API of the backend, and `sand cp` does the same with a note. A failed `--from` copy now removes the new sandbox and says to run the same command again (if the removal fails, the error names `sand delete`). Docs: `docs/docker-design.md`, "The first copy of a new sandbox". No image change.
 - Docs (BuildKit, the POC check of 0.26.0 on Azure, `docs/docker-design.md` "Limits" and "AppArmor and user namespaces"): the builder starts on the Azure Docker host (no AppArmor, user namespaces allowed). Known limits found there: `# syntax=` frontends and `RUN --network=none` fail with `exit code: 1` (the seccomp profile of the builder refuses a network namespace; the built-in Dockerfile frontend works); in the egress `deny` no build works (the builder image cannot be pulled) and the `sand:` message of the broker does not reach buildx (`context deadline exceeded`); a `RUN` step on Azure gets no feed credential (the Docker host egress has no feed rules), with or without `sand-ca`.
 
 ## 0.26.0

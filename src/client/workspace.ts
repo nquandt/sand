@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { SandError, WORKSPACE_DIR, type WorkspaceOrigin } from "../contract/types.ts";
 import type { Engine } from "../engine/engine.ts";
+import { LinkUnreachableError } from "./link.ts";
 
 /**
  * Workspace transfer between local Git checkouts and a sandbox.
@@ -207,30 +208,36 @@ export interface StreamFiles {
   get(remote: string, folder: string): Promise<unknown>;
 }
 
-/** True: the sandbox does not have the stream protocol (an old image). Then the backend copies the file. */
-const unsupported = (error: unknown) => error instanceof SandError && error.code === "unsupported";
+/**
+ * True: the stream copy did not start, thus the backend copies the file. The sandbox does not have the stream protocol
+ * (an old image), or the local sand-link did not reach it (LinkUnreachableError: a new sandbox has no DNS record of
+ * its address yet).
+ */
+const useBackend = (error: unknown) =>
+  error instanceof LinkUnreachableError || (error instanceof SandError && error.code === "unsupported");
 
-async function upload(engine: Engine, name: string, local: string, remote: string, files?: StreamFiles | null): Promise<void> {
+/** Copy the local file `local` to `remote` in the sandbox: through `files`, else through the backend. Exported for the tests. */
+export async function upload(engine: Engine, name: string, local: string, remote: string, files?: StreamFiles | null): Promise<void> {
   if (files) {
     try {
       await files.put(local, remote);
       return;
     } catch (error) {
-      if (!unsupported(error)) throw error;
+      if (!useBackend(error)) throw error;
     }
   }
   await engine.putFile(name, remote, new Uint8Array(readFileSync(local)), 0o600);
 }
 
-/** Copy the file `remote` of the sandbox into `folder`. Return the local path. */
-async function download(engine: Engine, name: string, remote: string, folder: string, files?: StreamFiles | null): Promise<string> {
+/** Copy the file `remote` of the sandbox into `folder`. Return the local path. Exported for the tests. */
+export async function download(engine: Engine, name: string, remote: string, folder: string, files?: StreamFiles | null): Promise<string> {
   const local = join(folder, basename(remote));
   if (files) {
     try {
       await files.get(remote, folder);
       return local;
     } catch (error) {
-      if (!unsupported(error)) throw error;
+      if (!useBackend(error)) throw error;
     }
   }
   writeFileSync(local, await engine.getFile(name, remote));
@@ -339,3 +346,30 @@ else
 fi
 echo "$commit $dirty $(git rev-parse --abbrev-ref HEAD)"
 `;
+
+/**
+ * The copies of the --from checkouts of "sand new": they come before the sandbox gets its token and settings (the
+ * control plane takes the repositories of the record, the remotes of the checkouts, with the token). A failure there
+ * would leave a sandbox that runs with no token and no checkout, thus `remove` removes the new sandbox and the error
+ * says so; the person runs the same command again. If the removal fails too, the error says how to remove it.
+ */
+export async function removeOnFailure(name: string, copy: () => Promise<void>, remove: () => Promise<void>): Promise<void> {
+  try {
+    await copy();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const code = error instanceof SandError ? error.code : "backend";
+    try {
+      await remove();
+    } catch (removal) {
+      const why = removal instanceof Error ? removal.message : String(removal);
+      throw new SandError(
+        code,
+        `${reason}. The new sandbox "${name}" has no token and no settings, and sand could not remove it (${why}): ` +
+          `run "sand delete ${name}", then "sand new" again`,
+        { cause: error },
+      );
+    }
+    throw new SandError(code, `${reason}. sand removed the new sandbox "${name}"; run the same "sand new" again`, { cause: error });
+  }
+}

@@ -75,15 +75,17 @@ test("sand code --new makes the sandbox, then continues with it; a second --new 
   expect((await names()).filter((name) => name === "work")).toHaveLength(1);
 }, 60_000);
 
-test("sand agent --new takes the name of the --from folder and makes an omp sandbox", async () => {
+test("sand agent --new takes the name of the --from folder; a failed copy removes the new sandbox", async () => {
   const folder = join(home, "Orders-API");
   mkdirSync(folder);
   const git = (...args: string[]) => Bun.spawnSync(["git", "-C", folder, ...args], { stdout: "ignore", stderr: "ignore" }).exitCode;
   expect(git("init", "-q", "-b", "main")).toBe(0);
   expect(git("-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "first")).toBe(0);
   const made = await sand("agent", "--new", "--from", folder);
-  // The fake backend cannot copy a workspace; the sandbox exists before the copy.
+  // The fake backend cannot copy a workspace: the copy fails after the create, and sand removes the new sandbox
+  // (no half-made sandbox with no token).
+  expect(made.exitCode).not.toBe(0);
   expect(made.stderr).toContain("the workspace copy failed");
-  const show = JSON.parse((await sand("show", "orders-api", "--json")).stdout) as { spec: { harness?: string } };
-  expect(show.spec.harness).toBe("omp");
+  expect(made.stderr).toContain('sand removed the new sandbox "orders-api"; run the same "sand new" again');
+  expect(await names()).not.toContain("orders-api");
 }, 60_000);

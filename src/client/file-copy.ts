@@ -20,7 +20,7 @@ import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { EgressPolicy, ExecRequest, ExecResult } from "../contract/types.ts";
 import { SandError } from "../contract/types.ts";
-import type { LinkCopy } from "./link.ts";
+import { type LinkCopy, LinkUnreachableError } from "./link.ts";
 
 /**
  * True: the egress of the sandbox is open (no egress in the spec is open). sand-link needs it: it finds the sandbox
@@ -449,5 +449,32 @@ export function fileApiCopy(engine: CopyEngine, sandbox: string, platform: strin
       const { entries, skipped } = unpackLocal(renameTop(archive, realName, name), name, kind, target, platform);
       return { kind, path: target, bytes: archive.length, entries, skipped };
     },
+  };
+}
+
+/** A copy in both directions: the stream protocol of sand-link (main.ts, streamFiles) or the file API (fileApiCopy). */
+export interface FileCopy {
+  put(local: string, remote: string): Promise<LinkCopy>;
+  get(remote: string, local: string): Promise<LinkCopy>;
+}
+
+/**
+ * The stream copy, and the file API when sand-link did not reach the sandbox (LinkUnreachableError: no byte went). A
+ * new sandbox publishes the DNS record of its address a few seconds after its sand-link started, thus a copy right
+ * after "sand new" can come before it. Each other error stays an error.
+ */
+export function withFileApiFallback(stream: FileCopy, files: () => FileCopy, onFallback: (error: LinkUnreachableError) => void = () => {}): FileCopy {
+  const run = async (copy: (via: FileCopy) => Promise<LinkCopy>): Promise<LinkCopy> => {
+    try {
+      return await copy(stream);
+    } catch (error) {
+      if (!(error instanceof LinkUnreachableError)) throw error;
+      onFallback(error);
+      return copy(files());
+    }
+  };
+  return {
+    put: (local, remote) => run((via) => via.put(local, remote)),
+    get: (remote, local) => run((via) => via.get(remote, local)),
   };
 }
