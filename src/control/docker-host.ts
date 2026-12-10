@@ -195,6 +195,13 @@ export class DockerHostManager {
    * not running: their grants end. Only with `tunnel: "relay"`.
    */
   onHostEnd?: (host: { userId: string; sandboxId: string; ref: string; state: "running" | "stopped" | "gone" }) => Promise<void>;
+  /**
+   * The service hears of each Docker host that `ensure` made, started or found running (not one that was ready a short
+   * time ago): it sets the feed rules of the agent sandbox on the Docker host if they changed (docs/package-feeds.md,
+   * "The Docker host"). `ensure` waits for it, so a new Docker host has its rules before the first build. A failure is
+   * in the log: the next `ensure` tries again.
+   */
+  onReady?: (entry: SandboxEntry, placement: Placement) => Promise<void>;
 
   constructor(options: DockerHostOptions) {
     this.backend = options.backend;
@@ -236,6 +243,7 @@ export class DockerHostManager {
       });
       if (info && info.state !== "failed") {
         if (info.state !== "running") await this.backend.start(this.placement(ref));
+        await this.ready(entry, this.placement(ref));
         this.mark(userId, sandboxId, ref).readyAt = this.now().getTime();
         return this.placement(ref);
       }
@@ -259,9 +267,21 @@ export class DockerHostManager {
     }
     const network = networkOf(placement);
     const dockerHost = { ref: placement.ref, createdAt: this.now().toISOString(), ...(network ? { network } : {}) };
-    await this.store.putSandbox({ ...fresh, cloud: { ...fresh.cloud, dockerHost } });
+    const made = { ...fresh, cloud: { ...fresh.cloud, dockerHost } };
+    await this.store.putSandbox(made);
+    await this.ready(made, placement);
     this.mark(userId, sandboxId, placement.ref).readyAt = this.now().getTime();
     return placement;
+  }
+
+  /** The hook `onReady`; its failure does not stop the Docker request. */
+  private async ready(entry: SandboxEntry, placement: Placement): Promise<void> {
+    if (!this.onReady) return;
+    try {
+      await this.onReady(entry, placement);
+    } catch (error) {
+      console.error(`docker hosts: the rules of the Docker host of the sandbox ${entry.sandboxId} were not set: ${error instanceof Error ? error.message : error}`);
+    }
   }
 
   private mark(userId: string, sandboxId: string, ref: string): Known {

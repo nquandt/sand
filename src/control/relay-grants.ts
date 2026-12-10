@@ -34,8 +34,11 @@ export type SideState = "running" | "stopped" | "gone";
 export interface RelayGrantOptions {
   store: Store;
   hosts: DockerHostManager;
-  /** Replace the egress rules of a placement (the `requestRules` of the cloud backend). */
-  setRules(placement: Placement, rules: RequestRule[]): Promise<void>;
+  /**
+   * Replace the relay rules of a Docker host (`owner`: its agent sandbox). The service adds the feed rules of the agent
+   * sandbox (docs/package-feeds.md, "The Docker host"), so the relay rules are not the only rules of the Docker host.
+   */
+  setRules(placement: Placement, rules: RequestRule[], owner: { userId: string; sandboxId: string }): Promise<void>;
   /**
    * Set the token rules of a sandbox again (the service: a token request of its owner). The rules then have the relay
    * rules if `wants` is true for it, and not if false.
@@ -94,6 +97,11 @@ export class RelayGrants {
   /** True: the sandbox has a live grant, thus its egress policy needs the relay rules. */
   async wants(userId: string, sandboxId: string): Promise<boolean> {
     return (await this.live(userId, sandboxId)).length > 0;
+  }
+
+  /** The relay rules that the Docker host `ref` needs now: those of a Docker host with a live grant, else none. */
+  async hostRelayRules(userId: string, sandboxId: string, ref: string): Promise<RequestRule[]> {
+    return (await this.ofHost(userId, sandboxId, ref)).length > 0 ? this.rules : [];
   }
 
   /** The live grants whose source is the Docker host `ref`. */
@@ -188,7 +196,7 @@ export class RelayGrants {
     try {
       // The rules first: the listener goes online at the relay through the egress proxy of the Docker host.
       if (!this.hostRules.has(placement.ref)) {
-        await this.options.setRules(placement, this.rules);
+        await this.options.setRules(placement, this.rules, { userId, sandboxId });
         this.hostRules.add(placement.ref);
       }
       await this.options.refreshRules(userId, sandboxId);
@@ -302,7 +310,7 @@ export class RelayGrants {
         );
       }
       if (remaining.length === 0 && sides.host !== "gone" && !options.keepRules) {
-        await this.options.setRules(placement, []).then(
+        await this.options.setRules(placement, [], owner).then(
           () => this.hostRules.delete(ref),
           (error: unknown) => {
             if (!notRunning(error)) {

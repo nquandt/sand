@@ -178,6 +178,12 @@ export class DockerCloud extends FakeBackend {
   readonly relayStarts: { ref: string; url: string; sandbox: string; egress: string; allow: string }[] = [];
   /** The writes of the allow file at a revocation (RELAY_ALLOW_SET): the ref and the allow list. */
   readonly allowWrites: { ref: string; allow: string }[] = [];
+  /** The platform authority of each Docker host (the read of the control plane, `sand-host-ca-read`). Null: none. */
+  hostCa: string | null = null;
+  /** The authority checks in the agent sandboxes (HOST_CA_SCRIPT): the ref and the PEM. */
+  readonly caChecks: { ref: string; pem: string }[] = [];
+  /** The answer of the authority check in the agent sandbox. */
+  caAnswer = "same";
   private hostCounter = 0;
   readonly dockerHosts: DockerHosts;
   /** The VNet connection of new compute (SAND_AZURE_VNET_CONNECTION; slice 3 of the relay). Not there: none. */
@@ -215,6 +221,7 @@ export class DockerCloud extends FakeBackend {
     if (host) {
       if (host.state !== "running") throw new SandError("bad_state", "the Docker host is stopped");
       if (request.argv[0] === "true") return ok("");
+      if (request.argv[0] === "sh" && request.argv[3] === "sand-host-ca-read") return ok(this.hostCa ?? "");
       // Only the containers of the agent count (the label sand.broker), not the BuildKit builder of the sandbox.
       if (request.argv[0] === "sh" && request.argv[2]?.includes("docker ps -q --filter label=sand.broker")) return ok(`${this.containers}\n`);
       if (request.argv[0] === "bash" && request.argv[3] === "sand-relay-listen") {
@@ -231,6 +238,10 @@ export class DockerCloud extends FakeBackend {
     if (request.argv[0] === "bash" && request.argv[2]?.includes("sand-docker-tunnel")) {
       this.tunnelStarts += 1;
       return ok("started\n");
+    }
+    if (request.argv[0] === "sh" && request.argv[3] === "sand-host-ca") {
+      this.caChecks.push({ ref: placement.ref, pem: request.env?.SAND_HOST_CA ?? "" });
+      return ok(`${this.caAnswer}\n`);
     }
     if (request.argv[0] === "sh" && request.argv[2]?.includes("sand-link")) return ok(`${"ab".repeat(32)}\n`);
     if (request.argv[0] === "sh") return ok("");
