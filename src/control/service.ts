@@ -91,6 +91,7 @@ import { isEndpointId } from "../link/frames.ts";
 import { execInSandbox, lastLine } from "./sandbox-exec.ts";
 import type { Link } from "./link.ts";
 import { DOCKER_TUNNEL_START, DockerHostManager, ENDPOINT_ID, networkOf, type DockerConnectAnswer, type DockerHostSettings } from "./docker-host.ts";
+import { PLATFORM_CA } from "../docker-host/dial.ts";
 import { RelayGrants } from "./relay-grants.ts";
 import { RelayLife, type RelayGroup, type RelayLifeOptions } from "./relay-life.ts";
 import { AZURE_AGENT_DEFAULT_LIMITS } from "../backends/azure.ts";
@@ -391,6 +392,28 @@ const TOKEN_PREFIX = "sbt_";
 const NO_INPUT: TokenInput = { fresh: false, proxy: null, held: null };
 /** The placement reference in the rules record of a local proxy. */
 const LOCAL_RULES_REF = "local";
+/**
+ * The forward path of the feed rules of a Docker host (docs/package-feeds.md, "The Docker host"). Only those rules send
+ * a request here; the rules of the agent sandbox use `/feeds/forward`. So the agent sandbox cannot claim to be its
+ * Docker host.
+ */
+const DOCKER_HOST_FEED_PATH = "/feeds/forward/docker-host";
+/** The context of the sealed ticket in the feed rules of a Docker host. */
+const DOCKER_HOST_TICKET = "docker-host-feeds";
+/**
+ * Make the agent sandbox trust the authority of the egress proxy of its Docker host (docs/docker-design.md, "The
+ * certificate authority of the sandbox"): `sh -c <script> sand-host-ca`, with SAND_HOST_CA (the PEM of the Docker
+ * host). The CA list of the sandbox is the `sand-ca` secret of a build, and a step in the Docker host must trust that
+ * authority. If the list has it already (the same platform authority), nothing changes ("same"); else the script adds
+ * it with `sudo -n` ("added"; no sudo: "no-sudo").
+ */
+export const HOST_CA_SCRIPT = `c="$SAND_HOST_CA"
+b=$(printf '%s\\n' "$c" | sed '/-----/d' | tr -d '\\r\\n ')
+if [ -z "$b" ]; then echo none; exit 0; fi
+if tr -d '\\r\\n ' </etc/ssl/certs/ca-certificates.crt 2>/dev/null | grep -qF -- "$b"; then echo same; exit 0; fi
+n=/usr/local/share/ca-certificates/sand-docker-host.crt
+if printf '%s\\n' "$c" | sudo -n tee "$n" >/dev/null 2>&1 && sudo -n update-ca-certificates >/dev/null 2>&1; then echo added; else echo no-sudo; fi
+`;
 /** A login that an engineer started and did not complete is removed after this time. */
 const LOGIN_TTL_MS = 15 * 60 * 1000;
 /** If a refresh fails for a different reason than an expired login, try again after this time. */
@@ -556,6 +579,10 @@ export class ControlPlane {
   private readonly feedTokens: FeedTokens | undefined;
   /** The time of the last audit row of a feed refusal, by sandbox, feed and action (feedAudit). */
   private readonly feedAudits = new Map<string, number>();
+  /** The shape of the rules that this process set on each Docker host (by ref); a restart sets them again once. */
+  private readonly hostRuleShapes = new Map<string, string>();
+  /** One change of the rules of a Docker host at a time (by ref). */
+  private readonly hostRuleChanges = new Map<string, Promise<unknown>>();
   private readonly forwardFetch: typeof fetch;
   private readonly relayTokens: RelayTokenSource | undefined;
   private readonly relayFetch: typeof fetch;
@@ -649,12 +676,13 @@ export class ControlPlane {
       ? new RelayGrants({
           store: this.store,
           hosts: this.dockerHosts,
-          setRules: (placement, rules) => ruleSetter.setRules(placement, rules),
+          setRules: (placement, rules, owner) => this.setDockerHostRules(owner, placement, { relay: rules }).then(() => undefined),
           refreshRules: (userId, sandboxId) => this.refreshRules(userId, sandboxId),
           now: () => this.now(),
           ...(this.relayLife ? { relay: this.relayLife } : {}),
         })
       : undefined;
+    if (this.dockerHosts && ruleSetter) this.dockerHosts.onReady = (entry, placement) => this.dockerHostReady(entry, placement);
     this.verifier = options.verifier;
     this.services = new Map((options.services ?? []).map((service) => [service.appId.toLowerCase(), { ...service, appId: service.appId.toLowerCase() }]));
     this.personClients = options.personClients ? new Set(Array.from(options.personClients, (id) => id.toLowerCase())) : null;
@@ -1691,14 +1719,25 @@ export class ControlPlane {
    * gets it, and fetches a signed content URL with no Sand credential. A refusal is a `sand:` text with no token detail.
    */
   private async feedForward(request: Request, url: URL): Promise<Response> {
-    if (url.pathname !== "/feeds/forward") throw new HttpError(404, "not_found", "no such path");
-    const caller = await this.authenticate(request);
-    if (caller.kind !== "sandbox") throw new HttpError(403, "forbidden", "only a sandbox can use the feed path");
-    const entry = await this.store.getSandbox(caller.user.id, caller.token.sandboxId);
+    const fromHost = url.pathname === DOCKER_HOST_FEED_PATH;
+    if (!fromHost && url.pathname !== "/feeds/forward") throw new HttpError(404, "not_found", "no such path");
+    let caller: Extract<Caller, { kind: "sandbox" }>;
+    let entry: SandboxEntry | null;
+    if (fromHost) {
+      // The feed rules of a Docker host (docs/package-feeds.md, "The Docker host"): the agent sandbox, with its feeds.
+      ({ caller, entry } = await this.dockerHostFeedCaller(request));
+    } else {
+      const authenticated = await this.authenticate(request);
+      if (authenticated.kind !== "sandbox") throw new HttpError(403, "forbidden", "only a sandbox can use the feed path");
+      caller = authenticated;
+      entry = await this.store.getSandbox(caller.user.id, caller.token.sandboxId);
+    }
     // Only the egress layer has the sandbox token of a sandbox with the credentials outside, thus the service trusts
     // the forward headers of that sandbox (as on /azure/forward).
     const mode = entry ? this.proxyMode(entry) : null;
     if (!entry || !mode) throw new HttpError(403, "forbidden", "only a sandbox with the credentials outside can use the feed path");
+    // The audit rows of a request of the Docker host name the agent sandbox, and say where the request came from.
+    const via = fromHost ? { from: "docker-host", dockerHost: entry.cloud?.dockerHost?.ref ?? null } : {};
     const names = mode === "cloud" ? this.cloud!.requestRules!.forwardHeaders : LOCAL_FORWARD_HEADERS;
     const original = (request.headers.get(names.host) ?? "").trim().toLowerCase().replace(/:443$/, "").replace(/\.$/, "");
     const rawTarget = request.headers.get(names.target);
@@ -1713,7 +1752,7 @@ export class ControlPlane {
       // A feed of the catalog that this sandbox does not get (a refusal route), or no feed at all.
       const known = catalogFeedFor(this.feeds, target.hostname, target.pathname);
       const why = known ? leftOut.find((item) => item.name === known.name)?.reason : undefined;
-      await this.feedAudit(caller, entry, known?.name ?? target.hostname, "feed.refused", { reason: "not in the feeds of the sandbox", host: target.hostname, path: target.pathname, method });
+      await this.feedAudit(caller, entry, known?.name ?? target.hostname, "feed.refused", { reason: "not in the feeds of the sandbox", host: target.hostname, path: target.pathname, method, ...via });
       return feedRefusal(403, [
         known
           ? `sand: This sandbox does not get the package feed "${known.name}"${why ? ` (${why})` : ""}.`
@@ -1726,12 +1765,12 @@ export class ControlPlane {
     const methods = feedMethods(feed.entry);
     if (!methods.includes(method)) {
       // Every method on the paths of the feed comes here (the egress rule matches all), so Sand answers, not the feed.
-      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "method", method, path: target.pathname }, method);
+      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "method", method, path: target.pathname, ...via }, method);
       return feedRefusal(405, [`sand: The feed "${name}" is read only in Sand: ${method} is not permitted. Publish is not supported yet.`, FEED_GO_AROUND], { allow: methods.join(", ") });
     }
     const credential = await this.feedCredential(entry, feed);
     if ("lines" in credential) {
-      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "no credential", credential: feed.credential });
+      await this.feedAudit(caller, entry, name, "feed.refused", { reason: "no credential", credential: feed.credential, ...via });
       return feedRefusal(credential.status, credential.lines);
     }
     const headers = forwardRequestHeaders(request.headers, credential.token, [names.host, names.target, ...FEED_DROP_HEADERS]);
@@ -1752,13 +1791,13 @@ export class ControlPlane {
       }
       if (!location || location.protocol !== "https:" || !feedRedirectAllowed(feed.entry, location.hostname)) {
         await answer.body?.cancel().catch(() => {});
-        await this.feedAudit(caller, entry, name, "feed.refused", { reason: "redirect", host: location?.hostname ?? null });
+        await this.feedAudit(caller, entry, name, "feed.refused", { reason: "redirect", host: location?.hostname ?? null, ...via });
         return feedRefusal(502, [`sand: The feed "${name}" sent a redirect to a host that Sand does not permit for it (${location?.hostname ?? "no valid address"}).`, FEED_GO_AROUND]);
       }
     }
     if (answer.status === 401 || answer.status === 403) {
       await answer.body?.cancel().catch(() => {});
-      await this.feedAudit(caller, entry, name, "feed.credential_failed", { status: answer.status, credential: feed.credential });
+      await this.feedAudit(caller, entry, name, "feed.credential_failed", { status: answer.status, credential: feed.credential, ...via });
       return feedRefusal(403, credentialFailedLines(name, feed.credential));
     }
     const out = forwardResponseHeaders(answer.headers);
@@ -1802,14 +1841,42 @@ export class ControlPlane {
 
   /** A feed refusal in the audit: at most one row an hour for each sandbox, feed and action (section 4.1). */
   private async feedAudit(caller: Caller, entry: SandboxEntry, feed: string, action: "feed.refused" | "feed.credential_failed", detail: Record<string, unknown>, method = ""): Promise<void> {
-    // A refused method has its own row (an hour for each method), so that a publish try is seen.
-    const key = `${entry.userId}/${entry.sandboxId} ${feed} ${action} ${method}`;
+    // A refused method has its own row (an hour for each method), so that a publish try is seen. The Docker host has
+    // its own rows.
+    const key = `${entry.userId}/${entry.sandboxId} ${feed} ${action} ${method} ${typeof detail.from === "string" ? detail.from : ""}`;
     const now = this.now().getTime();
     const last = this.feedAudits.get(key);
     if (last !== undefined && now - last < FEED_AUDIT_EVERY_MS) return;
     if (this.feedAudits.size >= 10_000) this.feedAudits.clear();
     this.feedAudits.set(key, now);
     await this.audit(caller, action, { sandboxId: entry.sandboxId, owner: entry.userId, ...(entry.identity ? { identity: entry.identity } : {}), feed, ...detail });
+  }
+
+  /**
+   * The caller of a feed request of a Docker host (docs/package-feeds.md, "The Docker host"). The feed rules of the
+   * Docker host hold a ticket that the service sealed: the owner, the agent sandbox and the Docker host. It holds while
+   * that Docker host is the current one of the sandbox, the sandbox has the credentials outside on the cloud backend,
+   * and the token of the rules of the sandbox is valid (a revoke of the sandbox stops its Docker host too). The ticket
+   * is no sandbox token: it serves no other path.
+   */
+  private async dockerHostFeedCaller(request: Request): Promise<{ caller: Extract<Caller, { kind: "sandbox" }>; entry: SandboxEntry }> {
+    const header = request.headers.get("authorization") ?? "";
+    const ticket = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    let facts: { u?: unknown; s?: unknown; r?: unknown };
+    try {
+      facts = JSON.parse(await this.sealer.open(ticket, DOCKER_HOST_TICKET)) as typeof facts;
+    } catch {
+      throw new HttpError(401, "unauthenticated", "the ticket of the Docker host is not valid");
+    }
+    const refused = () => new HttpError(403, "forbidden", "only the current Docker host of a sandbox with the credentials outside can use this path");
+    if (typeof facts.u !== "string" || typeof facts.s !== "string" || typeof facts.r !== "string") throw refused();
+    const entry = await this.store.getSandbox(facts.u, facts.s);
+    if (!entry || entry.cloud?.dockerHost?.ref !== facts.r || this.proxyMode(entry) !== "cloud" || !entry.rules) throw refused();
+    const token = await this.store.getSandboxToken(entry.rules.hash);
+    const user = token && !token.revokedAt ? await this.store.getUser(entry.userId) : null;
+    if (!token || !user) throw refused();
+    await this.requireAllowedUser(user.id);
+    return { caller: { kind: "sandbox", user, token }, entry };
   }
 
   /**
@@ -4988,10 +5055,113 @@ export class ControlPlane {
     // every method, to /feeds/forward. The control plane forwards GET and HEAD and answers the other methods itself. A
     // feed of the catalog that the sandbox does not get has the same route, and the control plane refuses it: the client
     // never gets the uncredentialed answer of the feed service.
-    for (const route of [...feedRoutes(feeds), ...feedRefusalRoutes(this.feeds, feeds)]) {
-      rules.push({ host: route.host, path: route.path, headers: bearer, forward: { host: control.host, scheme, path: "/feeds/forward" } });
-    }
+    rules.push(...this.feedRules(control, bearer, feeds, "/feeds/forward"));
     return rules;
+  }
+
+  /**
+   * The feed rules of an effective set (docs/package-feeds.md, section 4.1): a route for each prefix of each feed with a
+   * credential, and a refusal route for each prefix of each other feed with a credential in the catalog. The same set
+   * goes to the agent sandbox (`/feeds/forward`) and to its Docker host (DOCKER_HOST_FEED_PATH).
+   */
+  private feedRules(control: URL, headers: Record<string, string>, feeds: EffectiveFeed[], path: string): RequestRule[] {
+    const scheme = control.protocol === "http:" ? "http" : "https";
+    return [...feedRoutes(feeds), ...feedRefusalRoutes(this.feeds, feeds)].map((route) => ({ host: route.host, path: route.path, headers, forward: { host: control.host, scheme, path } }));
+  }
+
+  /**
+   * The rules of a Docker host (docs/package-feeds.md, "The Docker host"): the relay rules while it has a live relay
+   * grant, and the feed rules of its agent sandbox, with a sealed ticket in place of the sandbox token (`ticket` empty:
+   * the shape). The same feeds, refusal routes and allow hosts as the agent sandbox: no more access than the agent has.
+   * Only for the current Docker host of a sandbox whose rules the control plane sets.
+   */
+  private async dockerHostRules(entry: SandboxEntry | null, ref: string, relay: RequestRule[], ticket: string): Promise<{ rules: RequestRule[]; allowHosts: string[]; feeds: number }> {
+    const origin = this.publicUrl ?? this.lastOrigin;
+    if (!entry || entry.cloud?.dockerHost?.ref !== ref || this.proxyMode(entry) !== "cloud" || !origin) return { rules: relay, allowHosts: [], feeds: 0 };
+    const control = new URL(origin);
+    if (control.protocol !== "https:" && !this.plainRules) return { rules: relay, allowHosts: [], feeds: 0 };
+    const { feeds } = await this.feedsOf(entry);
+    const routes = this.feedRules(control, { authorization: `Bearer ${ticket}` }, feeds, DOCKER_HOST_FEED_PATH);
+    return { rules: [...relay, ...routes], allowHosts: feedEgressHosts(feeds), feeds: routes.length };
+  }
+
+  /**
+   * Set the rules of a Docker host (one change at a time for each Docker host). `relay`: the relay rules that the relay
+   * grants want now; not there: read from the live grants. `ifChanged`: only if the shape differs from the rules that
+   * this process set (a Docker host with no rule wanted and none known is left as it is). The answer: whether the rules
+   * were set, and the number of feed rules.
+   */
+  private setDockerHostRules(owner: { userId: string; sandboxId: string }, placement: Placement, options: { relay?: RequestRule[]; ifChanged?: boolean } = {}): Promise<{ set: boolean; feeds: number }> {
+    const ref = placement.ref;
+    const run = (this.hostRuleChanges.get(ref) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        const entry = await this.store.getSandbox(owner.userId, owner.sandboxId);
+        const relay = options.relay ?? (await this.relayGrants?.hostRelayRules(owner.userId, owner.sandboxId, ref)) ?? [];
+        const shapeOf = async () => {
+          const blank = await this.dockerHostRules(entry, ref, relay, "");
+          return { blank, shape: await hashToken(JSON.stringify(ruleShape(blank.rules, blank.allowHosts))) };
+        };
+        const { blank, shape } = await shapeOf();
+        if (options.ifChanged) {
+          const known = this.hostRuleShapes.get(ref);
+          if (known === shape) return { set: false, feeds: blank.feeds };
+          if (known === undefined && blank.rules.length === 0 && blank.allowHosts.length === 0) {
+            this.hostRuleShapes.set(ref, shape);
+            return { set: false, feeds: 0 };
+          }
+        }
+        const ticket = blank.feeds > 0 ? await this.sealer.seal(JSON.stringify({ u: owner.userId, s: owner.sandboxId, r: ref }), DOCKER_HOST_TICKET) : "";
+        const { rules, allowHosts, feeds } = await this.dockerHostRules(entry, ref, relay, ticket);
+        try {
+          await this.cloud!.requestRules!.setRules(placement, rules, allowHosts);
+        } catch (error) {
+          this.hostRuleShapes.delete(ref);
+          throw error;
+        }
+        this.hostRuleShapes.set(ref, shape);
+        return { set: true, feeds };
+      });
+    this.hostRuleChanges.set(ref, run);
+    void run.catch(() => undefined).finally(() => {
+      if (this.hostRuleChanges.get(ref) === run) this.hostRuleChanges.delete(ref);
+    });
+    return run;
+  }
+
+  /**
+   * The hook of the Docker hosts (DockerHostManager.onReady): a Docker host was made, started or found running. Set
+   * its rules if they changed (a new Docker host, new feeds of the sandbox, a restart of the service, a Docker host of
+   * a version before these rules). After new feed rules, the agent sandbox trusts the authority of the Docker host
+   * (`syncHostCa`).
+   */
+  private async dockerHostReady(entry: SandboxEntry, placement: Placement): Promise<void> {
+    const result = await this.setDockerHostRules({ userId: entry.userId, sandboxId: entry.sandboxId }, placement, { ifChanged: true });
+    if (!result.set) return;
+    console.log(`docker hosts: the Docker host of the sandbox ${entry.sandboxId} has the rules of its sandbox (${result.feeds} feed rules)`);
+    if (result.feeds > 0) await this.syncHostCa(entry, placement);
+  }
+
+  /**
+   * The authority of the egress proxy of the Docker host (the platform authority, PLATFORM_CA of src/docker-host/dial.ts)
+   * must be in the CA list of the agent sandbox, which a build gets as the `sand-ca` secret (docs/docker-design.md).
+   * The log line says "same" when the agent sandbox has it already. Never fatal.
+   */
+  private async syncHostCa(entry: SandboxEntry, placement: Placement): Promise<void> {
+    if (!entry.cloud) return;
+    try {
+      const read = await this.cloud!.exec(placement, { argv: ["sh", "-c", `cat ${PLATFORM_CA} 2>/dev/null || true`, "sand-host-ca-read"], timeoutMs: 30_000 });
+      const pem = read.exitCode === 0 ? new TextDecoder().decode(read.stdout).trim() : "";
+      if (!pem.includes("-----BEGIN CERTIFICATE-----")) {
+        console.log(`docker hosts: the Docker host of the sandbox ${entry.sandboxId} has no platform authority (${PLATFORM_CA}); nothing to trust`);
+        return;
+      }
+      const result = await this.cloud!.exec(this.placementOf(entry), { argv: ["sh", "-c", HOST_CA_SCRIPT, "sand-host-ca"], env: { SAND_HOST_CA: pem }, timeoutMs: 30_000 });
+      const answer = new TextDecoder().decode(result.stdout).trim().split(/\r?\n/).pop() ?? "";
+      console.log(`docker hosts: the authority of the Docker host of the sandbox ${entry.sandboxId}: ${answer || `exit code ${result.exitCode}`} (same: the sandbox trusts it already; added: now it does)`);
+    } catch (error) {
+      console.error(`docker hosts: the authority of the Docker host of the sandbox ${entry.sandboxId} was not checked: ${error instanceof Error ? error.message : error}`);
+    }
   }
 
   /** A feed selection of a request: checked, and each name must be in the catalog. Not there: undefined. */

@@ -228,7 +228,7 @@ Where the pull runs:
 | Who pulls | Egress | Token route (ACR) | Full route (GHCR) |
 |---|---|---|---|
 | A tool in the sandbox (`crane`, `skopeo`, `oras`, `helm`) | The sandbox | The realm rule of the sandbox. | The registry rules of the sandbox. |
-| `dockerd` in the Azure Docker host sandbox | The Docker host sandbox (Azure egress) | The realm rule in the policy of the Docker host. The Docker host holds no token today; it gets a **host token**: a child of the sandbox token that is valid only on `/feeds/oci-token` and `/feeds/forward` for the OCI feeds of the sandbox, and only in the egress policy of the Docker host. **Not verified:** that `dockerd` in the Docker host trusts the platform CA. | The registry rules in the policy of the Docker host, with the host token. Same CA question. |
+| `dockerd` in the Azure Docker host sandbox | The Docker host sandbox (Azure egress) | The realm rule in the policy of the Docker host. The Docker host has the feed rules of its sandbox with a sealed ticket (4.5), valid only on `/feeds/forward/docker-host`; the realm route (`/feeds/oci-token`) is not in it yet and would use the same ticket. **Not verified:** that `dockerd` in the Docker host trusts the platform CA. | The registry rules in the policy of the Docker host, with the host token. Same CA question. |
 | `dockerd` of the person's computer (Docker backend) | None of Sand | The broker. For `POST /images/create`, and for the `FROM` images of `POST /build`, it calls the realm URL through the proxy of the sandbox (`sand-proxy`, which adds the sandbox token on the control path), and puts the pull token in `X-Registry-Auth` as `registrytoken` (`X-Registry-Config` for a build). **Verified 2026-12-09:** `dockerd` sends `registrytoken` with no realm call (section 1). | **Not possible.** `dockerd` is not behind Sand's egress, and any token that Sand could give it is the credential. The broker refuses the pull with a `sand:` message. Use an ACR artifact cache rule for the GHCR image (section 7), then the ACR token route applies. |
 
 `docker login` in the sandbox is not needed and stores nothing of value.
@@ -254,6 +254,49 @@ credential:
 | `pypi` | `~/.config/pip/pip.conf` | `index-url` or `extra-index-url` |
 | `maven` | `~/.m2/settings.xml` | a mirror or a repository; the CA for the JVM |
 | `oci` | none | — |
+
+### 4.5 The Docker host (Azure): build steps and containers
+
+On Azure each sandbox with Docker has a paired Docker host sandbox (docs/docker-design.md, section 4): the containers
+and the `RUN` steps of a build run there, behind the egress proxy of the Docker host, not of the agent sandbox. The
+Docker host gets the feed rules of its agent sandbox (decision of 2026-12-10). It belongs to the same sandbox (the same
+owner, the same life cycle) and runs the code of the agent anyway, so this gives no access that the agent does not
+have already:
+
+- **The same set.** The rules of the Docker host are the feed routes and the refusal routes of the effective set of the
+  agent sandbox (5.2), and the same allow hosts (the content hosts, the public feeds in `deny`). A person's sandbox: the
+  person's feeds. An agent sandbox: the feeds of its identity. A sandbox with no feed: no rule. Nothing else: the
+  Docker host gets no rule of the control plane paths (`/gateway`, `/git`, ...). With a live relay grant it also keeps
+  its relay rules (both in one policy).
+- **No token in the rules.** The rules of the Docker host forward to `/feeds/forward/docker-host` with a ticket that
+  the control plane sealed (the owner, the sandbox and the ref of the Docker host), not the sandbox token. The ticket
+  is not a sandbox token: it works on no other path. It holds while that Docker host is the current one of the
+  sandbox, the sandbox keeps the credentials outside on the cloud backend, and the token of the rules of the sandbox
+  is valid (a revoke of the sandbox stops the Docker host too). The agent sandbox cannot send a request to that path
+  (its rules forward only to `/feeds/forward`), so it cannot claim to be its Docker host.
+- **The same checks.** `/feeds/forward/docker-host` runs the checks of `/feeds/forward` for the agent sandbox: the
+  effective set computed now, the credential of the owner of the work (the person's Azure DevOps login, or the agent
+  or shared credential), Sand's `405` for a write method, the `403` of a refusal route, the redirect check.
+- **The audit.** A refusal row (`feed.refused`, `feed.credential_failed`) names the agent sandbox (actor
+  `sandbox:<id>`, `sandboxId`, owner, identity) and has `from: "docker-host"` and `dockerHost: <ref>`. A request of the
+  Docker host has its own row an hour (the key includes `from`).
+- **When.** The control plane sets the rules of a Docker host when it makes it, starts it, or finds it running and not
+  checked for 30 seconds (`DockerHostManager.onReady`, `dockerHostReady` in `src/control/service.ts`), and only if
+  the rules differ from the rules that it set before (the shape, as for the agent sandbox). A new Docker host has its
+  rules before the first Docker request goes on. A change of the feed set (the policy of the session) applies at the
+  next such check. After a restart of the control plane each Docker host gets its rules again once, at its first
+  Docker request. A failure is in the log (`docker hosts: the rules of the Docker host ... were not set`) and the next
+  check tries again; Docker still works.
+- **The rule count** (open item 5): the Docker host has its own egress policy, with the same number of feed rules as
+  the agent sandbox and none of the control plane rules. The policy of the agent sandbox does not change.
+- **The authority.** The egress proxy of the Docker host reads the requests to the feed hosts with the platform
+  authority of the Docker host (`/etc/ssl/certs/adc-egress-proxy-ca.crt`). A step and a container trust it through
+  the `sand-ca` secret (docs/docker-design.md, "The certificate authority of the sandbox"), which is the CA list of
+  the agent sandbox. After new feed rules the control plane reads the authority of the Docker host and checks that
+  the CA list of the agent sandbox has it; if not, it adds it to the agent sandbox
+  (`/usr/local/share/ca-certificates/sand-docker-host.crt`, `sudo -n update-ca-certificates`). The log line says
+  `same` (the platform gives both sandboxes the same authority) or `added`. Not verified on Azure yet that it is the
+  same authority; the check makes the documented command work either way.
 
 ## 5. The configuration
 
@@ -476,6 +519,17 @@ Each slice is small and has tests with fakes before the real test.
 
 ## 11. What is built
 
+### Unreleased: the feeds in the Docker host (2026-12-10)
+
+- The Docker host of an Azure sandbox gets the feed rules of its sandbox (4.5): the same routes, refusal routes and
+  allow hosts, with a sealed ticket to `/feeds/forward/docker-host`, so a `RUN dotnet restore` or `npm ci` in a build
+  step, and a `docker run` container, reach the feeds of the sandbox with the same credential and the same refusals.
+  The audit rows name the sandbox with `from: "docker-host"`. The control plane checks that the agent sandbox trusts
+  the authority of the Docker host (the `sand-ca` secret).
+- Tests: `test/docker-host-feeds.test.ts` (the same rules for a person's sandbox and an agent sandbox, none with no
+  feed, a change of the set, the relay rules kept, the forward path with the credential, `405`, `403` and the audit,
+  the ticket checks, the authority check).
+
 ### Unreleased: authentication only, no selection (2026-12-10)
 
 - The effective set (5.2) has no selection level for the feeds with a credential: a person's sandbox gets each feed
@@ -631,5 +685,6 @@ Each slice is small and has tests with fakes before the real test.
 4. `dockerd` in the Docker host and the platform CA (step 7). `registrytoken` without a realm call: closed
    2026-12-09.
 5. The number of rules that an Azure egress policy accepts (each feed adds one to three rules: an Azure Artifacts
-   feed has two prefixes, a full-route registry has the `/v2/<owner>/` and realm rules).
+   feed has two prefixes, a full-route registry has the `/v2/<owner>/` and realm rules). The Docker host of a sandbox
+   has its own policy with the same feed rules (4.5): no policy gets more rules.
 6. The classic PAT (V4) on GHCR, and an ACR cache rule with a credential set for a private GHCR image (9.3).

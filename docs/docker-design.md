@@ -1653,6 +1653,25 @@ with a credential) with its own authority; the egress proxy of the platform (Azu
   Linux, curl, Python `ssl`); `NODE_EXTRA_CA_CERTS` serves Node (npm). CI checks the line with curl: the step fails
   without the secret and works with it. .NET and npm are not run in CI.
 - A step to a host with no rule (a public feed) needs nothing: the proxy does not read it.
+- **On Azure** a step and a container go out through the egress of the Docker host sandbox. The Docker host has the
+  feed rules of its sandbox (docs/package-feeds.md, 4.5), so the platform proxy of the Docker host reads the request to
+  a feed and adds the credential of the sandbox. It reads with the platform authority of the Docker host. Before the
+  first use of the rules the control plane checks that the CA list of the agent sandbox has that authority, and adds
+  it if not (the log says `same` or `added`). So the same line and the same flag work on both backends: the secret
+  `sand-ca` is `/etc/ssl/certs/ca-certificates.crt` of the agent sandbox in both.
+- **A container** (`docker run`) that calls a feed needs the same CA list. A bind mount of a sandbox file does not
+  work on Azure (the engine is in another sandbox), so copy the file into the container before its start. This works
+  on both backends:
+
+  ```sh
+  docker create --name app -e SSL_CERT_FILE=/tmp/sand-ca.crt -e NODE_EXTRA_CA_CERTS=/tmp/sand-ca.crt <image> dotnet restore
+  docker cp /etc/ssl/certs/ca-certificates.crt app:/tmp/sand-ca.crt
+  docker start -a app
+  ```
+
+  An image that you build yourself can also take the list in a step (`COPY` it from the build context into
+  `/usr/local/share/ca-certificates/` and run `update-ca-certificates`), but then it is in a layer of the image: do
+  that only in an image that does not leave the sandbox.
 
 ### The mirror of the builder image
 
@@ -1735,12 +1754,10 @@ images of sandbox A.
   heredocs, `COPY --link` and the `RUN --mount` kinds. Found in the POC with 0.26.0; the CI job does not build a
   Dockerfile with `# syntax=`. A fix (allow a network namespace for the frontend only, or another network mode for
   `none`) is open.
-- A `RUN` step to a host that the proxy reads needs the secret line above. On Azure that is not enough: a step goes
-  out through the egress of the Docker host sandbox, which has the egress mode of the sandbox but no credential rules
-  of its feeds, so the platform proxy does not read the request and adds no credential (the POC with 0.26.0: the
-  feed `sand-test` answers 401 to a step with or without `sand-ca`, and to `docker run`; 200 to the agent sandbox).
-  Package feeds with a credential work in a step on the Docker backend only. The authority of the platform proxy is
-  not needed in a step on Azure today.
+- A `RUN` step or a container to a host that the proxy reads needs the secret line or the copy above (the authority).
+  Before the version after 0.26.0 the Docker host on Azure had no feed rules, and a feed answered 401 to a step and
+  to `docker run` (the POC with 0.26.0); now it has the rules of its sandbox. Not verified yet on Azure: that the
+  authority of the Docker host is the authority of the agent sandbox (the log line of the check says it).
 
 ## Open items
 
