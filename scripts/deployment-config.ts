@@ -632,3 +632,40 @@ export function feedIdGapMessages(gaps: FeedIdGap[]): { level: "info" | "warn"; 
     };
   });
 }
+
+/**
+ * The federated assertion of an OIDC login of a GitHub workflow (azure/login) lives about 5 minutes (AADSTS700024): a
+ * login older than this is made again before the next Azure step.
+ */
+export const LOGIN_MAX_AGE_MS = 4 * 60_000;
+
+/**
+ * True in a GitHub workflow that can make a new OIDC login (azure/login with id-token: write, and the workflow gives
+ * SAND_LOGIN_CLIENT_ID and SAND_LOGIN_TENANT_ID). Elsewhere (a person's computer, with the person's az login) false.
+ */
+export function githubOidcLoginAvailable(env: Record<string, string | undefined>): boolean {
+  return Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN && env.SAND_LOGIN_CLIENT_ID && env.SAND_LOGIN_TENANT_ID);
+}
+
+/**
+ * A function to call before each Azure step that can come after a long step. With `enabled` it calls `relogin` when
+ * there has been no login yet (the login of the workflow is of an unknown age) or the last one is `maxAgeMs` old or
+ * older; else it does nothing. `relogin` gives true when the login worked: a failed one is not counted, so the next
+ * call tries again. Without `enabled` it never calls `relogin`.
+ */
+export function freshLogin(options: {
+  enabled: boolean;
+  relogin: () => Promise<boolean>;
+  now?: () => number;
+  maxAgeMs?: number;
+}): () => Promise<void> {
+  const now = options.now ?? Date.now;
+  const maxAgeMs = options.maxAgeMs ?? LOGIN_MAX_AGE_MS;
+  let last: number | undefined;
+  return async () => {
+    if (!options.enabled) return;
+    if (last !== undefined && now() - last < maxAgeMs) return;
+    const started = now();
+    if (await options.relogin()) last = started;
+  };
+}
