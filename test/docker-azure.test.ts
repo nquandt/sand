@@ -2,11 +2,11 @@ import { listenPort } from "./forwarder-port.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dialExec } from "../src/backends/azure-stream.ts";
 import type { ByteStream } from "../src/contract/backend.ts";
-import { brokerEnvironment, BIND_REFUSAL, DIAL_MAGIC, frame, FrameReader, parseStart, prepareCgroups, publishedTarget, containerTarget, settingsFrom } from "../src/docker-host/dial.ts";
+import { brokerEnvironment, BIND_REFUSAL, BUILDKIT_ARCHIVE as BUILDKIT_ARCHIVE_DIAL, DIAL_MAGIC, frame, FrameReader, parseStart, prepareCgroups, publishedTarget, containerTarget, settingsFrom } from "../src/docker-host/dial.ts";
 import { BROKER_PORT, type Dialer, errorResponse, PortsPoller, readTokenFile, serveTunnel, tunnelDial, tunnelUrl, waitForTokenFile } from "../src/docker-host/tunnel.ts";
 import { Forwarder } from "../src/docker-broker/forwarder.ts";
 import { planContainer, scopeFromEnvironment } from "../src/docker-broker/broker.ts";
-import { BUILDKIT_DIGEST, BUILDKIT_IMAGE } from "../src/docker-broker/builder.ts";
+import { BUILDKIT_ARCHIVE, BUILDKIT_DIGEST, BUILDKIT_IMAGE } from "../src/docker-broker/builder.ts";
 import { dockerHostSettings, DOCKER_CONTEXT_SCRIPT, DOCKER_TUNNEL_START } from "../src/control/docker-host.ts";
 import { listen } from "../src/control/listen.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -156,6 +156,11 @@ describe("the bridge program (dial.ts)", () => {
     expect(scopeFromEnvironment(env).builder?.image).toBe(BUILDKIT_IMAGE);
     const withMirror = brokerEnvironment(settingsFrom({}), { port: 2375, sandbox: "sbx_1", egress: "deny", buildkitImage: mirror });
     expect(scopeFromEnvironment(withMirror).builder?.image).toBe(mirror);
+    // The preloaded builder image of the base image: the broker loads it, with no pull ("" for none).
+    expect(BUILDKIT_ARCHIVE_DIAL).toBe(BUILDKIT_ARCHIVE);
+    expect(env.SAND_BROKER_BUILDKIT_ARCHIVE).toBe(BUILDKIT_ARCHIVE);
+    expect(scopeFromEnvironment(env).builder?.archive).toBe(BUILDKIT_ARCHIVE);
+    expect(brokerEnvironment(settingsFrom({ SAND_DIAL_BUILDKIT_ARCHIVE: "" }), { port: 2375, sandbox: "sbx_1", egress: "deny" }).SAND_BROKER_BUILDKIT_ARCHIVE).toBeUndefined();
     const scope = scopeFromEnvironment(env);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Binds: ["/workspace/app:/app"] } })).toThrow(BIND_REFUSAL);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Mounts: [{ Type: "bind", Source: "/workspace", Target: "/w" }] } })).toThrow(BIND_REFUSAL);

@@ -152,6 +152,14 @@ jobs:
       # the AppArmor profile of the builder. The sysctl stays 1.
       - name: AppArmor profile of the builder
         run: sudo apparmor_parser -r infra/apparmor/sand-builder
+      # The archive of the preloaded builder image, as the base image has it (the stage buildkit-image).
+      - name: preloaded builder image
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty"
+          docker buildx build --target buildkit-image -f images/base/Dockerfile \
+            --output "type=local,dest=$RUNNER_TEMP/preload" "$RUNNER_TEMP/empty"
+          ls -l "$RUNNER_TEMP/preload/buildkit-image.tar.gz"
       - run: bun test test/buildkit-engine.test.ts
         env:
           SAND_TEST_BUILDKIT: "1"
+          SAND_TEST_BUILDKIT_ARCHIVE: ${{ runner.temp }}/preload/buildkit-image.tar.gz

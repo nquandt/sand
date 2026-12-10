@@ -25,14 +25,17 @@
  *   of the engine (`/grpc`, `/session`, `/build?version=2`: the broker cannot read its requests) are refused.
  * - BuildKit runs in the builder of the sandbox (builder.ts): a rootless buildkitd container `sand-builder` that the
  *   broker makes at the first use, on the sandbox network, with the limits and the proxy variables. The agent reaches
- *   it only with `buildctl dial-stdio` (the buildx remote driver); its cache is in its own volume.
+ *   it only with `buildctl dial-stdio` (the buildx remote driver); its cache is in its own volume. When the builder
+ *   cannot run, the broker answers that exec itself with a gRPC error that buildx prints (dial-error.ts). The image of
+ *   the builder is not in the image list of the sandbox.
  * - `docker load`: the names of the archive go into the namespace of the sandbox on the way (load.ts).
  * - The events are of the sandbox only: the label filter of the engine, and each event is checked again.
  * - Images are of the whole engine. A name that the sandbox writes (build, tag, commit, import) goes into the namespace
  *   of the sandbox, and a name that it reads is of its namespace first (images.ts): no sandbox can put an image under
  *   a name that another sandbox runs.
  *
- * The file uses only Bun, the built-in modules, names.ts, images.ts, builder.ts (with seccomp-default.ts) and load.ts,
+ * The file uses only Bun, the built-in modules, names.ts, images.ts, builder.ts (with seccomp-default.ts), load.ts and
+ * dial-error.ts,
  * thus it compiles with no other file of sand.
  *
  * Settings (environment):
@@ -51,6 +54,8 @@
  *   reads it: the BuildKit of the engine (whose steps run on the network of the engine) is refused in each sandbox.
  * - SAND_BROKER_BUILDKIT_IMAGE: optional, the image of the builder (default: moby/buildkit v0.35.2-rootless, by digest).
  *   A mirror of the default (the same digest at another name) falls back to the default when the engine cannot pull it.
+ * - SAND_BROKER_BUILDKIT_ARCHIVE: optional, a `docker load` archive of the default builder image (the base image has
+ *   it; sand-docker-dial gives it on an Azure Docker host): the broker loads it and runs it, with no pull.
  * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
  * - SAND_BROKER_BUILDKIT_APPARMOR: optional, the AppArmor profile of the builder (default: `sand-builder` on a host
  *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
@@ -74,11 +79,12 @@ import { connect, isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { connectHalfOpen, listenHalfOpen, type HalfOpenSocket } from "./half-open.ts";
 import { lookup } from "node:dns/promises";
-import { chmodSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, type BuilderSettings, builderAppArmor, builderContainer, builderImages, certificateArchive, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, type BuilderSettings, builderAppArmor, builderContainer, builderImages, certificateArchive, imageDigest, isBuilderImage, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { GrpcRefusal, stdFrame } from "./dial-error.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1121,8 +1127,10 @@ export function rewriteAnswer(scope: BrokerScope, kind: NonNullable<RequestPlan[
       return { ...image, RepoTags: visibleImages(scope.sandbox, image.RepoTags), RepoDigests: visibleImages(scope.sandbox, image.RepoDigests) };
     }
     case "images":
-      // An image with only the names of other sandboxes is not in the list.
+      // An image with only the names of other sandboxes is not in the list, nor the image of the builder (Sand's).
       return (answer as Json[]).flatMap((image) => {
+        const names = [image.RepoTags, image.RepoDigests].flatMap((list) => (Array.isArray(list) ? list.filter((name): name is string => typeof name === "string") : []));
+        if (isBuilderImage(scope.builder ?? DEFAULT_BUILDER, names)) return [];
         const changed = rewriteAnswer(scope, "image", image) as Json;
         const had = Array.isArray(image.RepoTags) && image.RepoTags.length > 0;
         return had && Array.isArray(changed.RepoTags) && changed.RepoTags.length === 0 ? [] : [changed];
@@ -1423,10 +1431,11 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     if (removed.status >= 300 && removed.status !== 404) throw failed("the old container cannot be removed", removed);
   } else if (found.status !== 404) throw failed("the engine did not answer", found);
 
-  // The image: the one of the settings, else (a mirror that the engine cannot pull) the pinned Docker Hub image.
+  // The image: the preloaded image (an Azure Docker host), else the one of the settings, else (a mirror that the engine
+  // cannot pull) the pinned Docker Hub image.
   const errors: string[] = [];
-  let chosen: string | null = null;
-  for (const candidate of builderImages(settings.image)) {
+  let chosen: string | null = await preloadedBuilder(engine, settings);
+  for (const candidate of chosen === null ? builderImages(settings.image) : []) {
     const image = await engineRequest(engine, "GET", `/images/${encodeURIComponent(candidate)}/json`);
     if (image.status === 200) {
       chosen = candidate;
@@ -1466,6 +1475,26 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     }
     throw failed("the start failed", started);
   }
+}
+
+/**
+ * The preloaded builder image (docs/docker-design.md, "The preloaded builder image"): for the pinned content, with an
+ * archive, BUILDKIT_LOCAL_IMAGE of the engine, loaded from the archive when the engine does not have it. No registry.
+ * null: no archive, another image, or the load failed (then the broker pulls, and logs why).
+ */
+async function preloadedBuilder(engine: EngineAddress, settings: BuilderSettings): Promise<string | null> {
+  if (!settings.archive || imageDigest(settings.image) !== BUILDKIT_DIGEST) return null;
+  const local = `/images/${encodeURIComponent(BUILDKIT_LOCAL_IMAGE)}/json`;
+  if ((await engineRequest(engine, "GET", local)).status === 200) return BUILDKIT_LOCAL_IMAGE;
+  if (!existsSync(settings.archive)) {
+    console.error(`sand-docker-broker: the archive of the BuildKit image ${settings.archive} is missing; the engine pulls the image`);
+    return null;
+  }
+  const loaded = await engineRequest(engine, "POST", "/images/load?quiet=1", readFileSync(settings.archive));
+  const error = loaded.status === 200 ? streamError(loaded.body) : engineMessage(loaded);
+  if (error === null && (await engineRequest(engine, "GET", local)).status === 200) return BUILDKIT_LOCAL_IMAGE;
+  console.error(`sand-docker-broker: the archive of the BuildKit image ${settings.archive} cannot be loaded (${error ?? `no ${BUILDKIT_LOCAL_IMAGE} after the load`}); the engine pulls the image`);
+  return null;
 }
 
 /** The switch of Ubuntu 23.10 and later: AppArmor refuses a user namespace to the unconfined programs. */
@@ -1634,10 +1663,15 @@ interface PortsState {
   queue: Promise<unknown>;
   /** The checks of the builder go one at a time (ensureBuilder). */
   builderQueue: Promise<unknown>;
+  /**
+   * The execs of the broker for a builder that cannot run: the ID, the `sand:` message, and whether the exec reads stdin
+   * (buildx; else only the message) (builderFailure).
+   */
+  failedExecs: Map<string, { message: string; stdin: boolean }>;
 }
 
 function newPortsState(): PortsState {
-  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve(), builderQueue: Promise.resolve() };
+  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve(), builderQueue: Promise.resolve(), failedExecs: new Map() };
 }
 
 function notifyPorts(state: PortsState): void {
@@ -1812,10 +1846,75 @@ function loadRoute(options: BrokerOptions, plan: RequestPlan, incoming: Incoming
   client.resume();
 }
 
+/** The prefix of the IDs of the execs of the broker for a builder that cannot run (not hex: not an engine exec). */
+const FAILED_EXEC = "sand-builder-failed-";
+/** The most execs of a failed builder that the broker keeps (the oldest goes). */
+const MAX_FAILED_EXECS = 64;
+/** The longest message in a gRPC answer (one HTTP/2 frame). */
+const MAX_DIAL_MESSAGE = 4000;
+
+/**
+ * The builder cannot run (ensureBuilder failed): `docker exec -i sand-builder buildctl dial-stdio` (buildx) must still
+ * get its exec, so that the `sand:` message reaches buildx as a gRPC error (dial-error.ts). The inspect answers 200
+ * with the message in `State.Error`; the exec create answers an exec of the broker (failedExecRoute).
+ */
+function builderFailure(state: PortsState, client: HalfOpenSocket, kind: "inspect" | "exec", error: unknown, stdin: boolean): void {
+  const text = (error as Error).message ?? String(error);
+  const message = (text.startsWith("sand:") ? text : `sand: the BuildKit builder of the sandbox: ${text}`).slice(0, MAX_DIAL_MESSAGE);
+  console.error(`sand-docker-broker: ${message}`);
+  if (kind === "inspect") {
+    const container = { Id: "", Name: `/${BUILDER_NAME}`, State: { Status: "exited", Running: false, ExitCode: 1, Error: message }, Config: { Labels: {} } };
+    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(container)));
+  }
+  const id = `${FAILED_EXEC}${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`;
+  state.failedExecs.set(id, { message, stdin });
+  if (state.failedExecs.size > MAX_FAILED_EXECS) state.failedExecs.delete(state.failedExecs.keys().next().value!);
+  send(client, 201, ["Content-Type: application/json"], Buffer.from(JSON.stringify({ Id: id })));
+}
+
+/**
+ * An exec of the broker for a builder that cannot run. `start`: the stream of the exec (no TTY): the message on stderr,
+ * and, for an exec with stdin (buildx), on stdout an HTTP/2 server that answers each gRPC request with the message (dial-error.ts), until the client
+ * closes. `json`: the exec ended with the code 1. `resize`: nothing to do.
+ */
+function failedExecRoute(state: PortsState, client: HalfOpenSocket, incoming: IncomingHead, id: string, action: string): void {
+  const { message, stdin } = state.failedExecs.get(id)!;
+  if (action === "json") {
+    state.failedExecs.delete(id);
+    const exec = { ID: id, Running: false, ExitCode: 1, ContainerID: "", OpenStdin: true, ProcessConfig: { entrypoint: "buildctl", arguments: ["dial-stdio"], tty: false } };
+    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(exec)));
+  }
+  if (action === "resize" || incoming.method !== "POST") return send(client, 200, [], Buffer.alloc(0));
+  const upgrade = incoming.headers.some((header) => /^upgrade:/i.test(header));
+  client.write(
+    upgrade
+      ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+      : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n",
+  );
+  client.write(stdFrame(2, Buffer.from(`${message}\n`)));
+  // No stdin (a person ran the exec, not buildx): the message only.
+  if (!stdin) return void client.end();
+  const server = new GrpcRefusal(message, (bytes) => {
+    if (!client.destroyed) client.write(stdFrame(1, bytes));
+  });
+  server.start();
+  const feed = (chunk: Buffer) => {
+    if (!server.push(chunk)) client.end();
+  };
+  const rest = incoming.rest.subarray(incoming.length);
+  if (rest.length > 0) feed(rest);
+  client.on("data", feed);
+  client.on("end", () => client.end());
+  client.on("error", () => client.destroy());
+  client.resume();
+}
+
 async function handle(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, scoped = false): Promise<void> {
   const { scope, engine } = options;
   const incoming = await readHead(client);
   const url = new URL(incoming.target, "http://docker");
+  const failed = /^(?:\/v[\d.]+)?\/exec\/([^/]+)\/(start|json|resize)$/.exec(url.pathname);
+  if (failed && state.failedExecs.has(failed[1]!)) return failedExecRoute(state, client, incoming, failed[1]!, failed[2]!);
   if (url.pathname === "/sand/ports" && incoming.method === "GET") {
     // The route of the forwarder in the sandbox, not of a container with the scoped socket.
     if (scoped) throw new Refusal(404, "page not found");
@@ -1837,7 +1936,11 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
   if (plan.builder === "inspect" || plan.builder === "exec") {
     const ready = state.builderQueue.then(() => ensureBuilder(engine, scope));
     state.builderQueue = ready.catch(() => {});
-    await ready;
+    try {
+      await ready;
+    } catch (error) {
+      return builderFailure(state, client, plan.builder, error, body?.AttachStdin === true);
+    }
     const answer = await engineRequest(engine, plan.method, plan.target, plan.body, incoming.headers);
     if (plan.builder === "inspect" && answer.status === 200) {
       return send(client, answer.status, answer.headers, Buffer.from(JSON.stringify(builderAnswer(JSON.parse(answer.body.toString()) as Json))));
@@ -2007,6 +2110,7 @@ export function scopeFromEnvironment(env: Record<string, string | undefined>): B
       image: env.SAND_BROKER_BUILDKIT_IMAGE || DEFAULT_BUILDER.image,
       keepMb: env.SAND_BROKER_BUILDKIT_KEEP_MB ? Number(env.SAND_BROKER_BUILDKIT_KEEP_MB) : DEFAULT_BUILDER.keepMb,
       ...(env.SAND_BROKER_BUILDKIT_APPARMOR ? { apparmor: env.SAND_BROKER_BUILDKIT_APPARMOR } : {}),
+      ...(env.SAND_BROKER_BUILDKIT_ARCHIVE ? { archive: env.SAND_BROKER_BUILDKIT_ARCHIVE } : {}),
       ...(env.SAND_BROKER_BUILDKIT_CA && isCertificate(env.SAND_BROKER_BUILDKIT_CA) ? { ca: env.SAND_BROKER_BUILDKIT_CA } : {}),
     },
     ...(env.SAND_BROKER_SOCKET_VOLUME
