@@ -8,7 +8,8 @@ export function estimateHeight(it: Item | undefined, width = 800): number {
     case "user_message":
     case "assistant_message": {
       const lines = it.text.split("\n").length;
-      return 32 + Math.ceil(it.text.length / (width / 7.5)) * 21 + lines * 4;
+      // An agent message has a row under it with its copy button.
+      return 32 + Math.ceil(it.text.length / (width / 7.5)) * 21 + lines * 4 + (it.kind === "assistant_message" ? 30 : 0);
     }
     case "reasoning": return 36;
     case "tool_call": return 36;

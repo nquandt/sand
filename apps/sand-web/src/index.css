@@ -25,6 +25,22 @@
 .md th { background: var(--color-muted); font-weight: 600; }
 .md blockquote { border-left: 3px solid var(--color-border); padding-left: 10px; color: var(--color-muted-foreground); margin: 0; }
 .md hr { border: 0; border-top: 1px solid var(--color-border); margin: 0.8em 0; }
+/* The copy button of a code block (lib/markdown.tsx): top right, on hover and keyboard focus; always on a touch screen.
+   The look of the hover buttons of the session list (size-7, bg-card, ring-border/40). */
+.md-code { position: relative; }
+.md-copy {
+  position: absolute; top: 4px; right: 4px; display: flex; align-items: center; justify-content: center;
+  width: 1.75rem; height: 1.75rem; border-radius: 6px; background: var(--color-card); color: var(--color-muted-foreground);
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05), 0 0 0 1px color-mix(in oklab, var(--color-border) 40%, transparent);
+  opacity: 0; cursor: pointer; transition: opacity 150ms, color 150ms;
+}
+.md-copy svg { width: 14px; height: 14px; }
+.md-code:hover .md-copy, .md-copy:focus-visible, .md-copy[data-copied] { opacity: 1; }
+.md-copy:hover { color: var(--color-foreground); }
+.md-copy .md-copy-done { display: none; }
+.md-copy[data-copied] .md-copy-idle { display: none; }
+.md-copy[data-copied] .md-copy-done { display: block; color: var(--color-ok); }
+@media (hover: none) { .md-copy { opacity: 1; } }
 
 /* The docs pages (routes/docs.tsx): the .md rules, with more space for long text. */
 .doc { font-size: 14px; line-height: 1.6; }
