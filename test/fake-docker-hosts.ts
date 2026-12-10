@@ -215,7 +215,8 @@ export class DockerCloud extends FakeBackend {
     if (host) {
       if (host.state !== "running") throw new SandError("bad_state", "the Docker host is stopped");
       if (request.argv[0] === "true") return ok("");
-      if (request.argv[0] === "sh" && request.argv[2]?.includes("docker ps")) return ok(`${this.containers}\n`);
+      // Only the containers of the agent count (the label sand.broker), not the BuildKit builder of the sandbox.
+      if (request.argv[0] === "sh" && request.argv[2]?.includes("docker ps -q --filter label=sand.broker")) return ok(`${this.containers}\n`);
       if (request.argv[0] === "bash" && request.argv[3] === "sand-relay-listen") {
         const args = { url: request.argv[4]!, sandbox: request.argv[5]!, egress: request.argv[6]!, allow: request.env?.SAND_RELAY_ALLOW ?? "" };
         this.relayStarts.push({ ref: placement.ref, ...args });
