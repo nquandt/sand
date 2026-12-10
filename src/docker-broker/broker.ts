@@ -2024,8 +2024,9 @@ if (import.meta.main) {
   }
   const listen = process.env.SAND_BROKER_LISTEN ?? "2375";
   const allowFrom = process.env.SAND_BROKER_ALLOW_FROM?.split(",").map((value) => value.trim()).filter(Boolean);
-  await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
+  const { port } = await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
   // A stop of the container (SIGTERM) ends the broker at once: it keeps no state.
   process.on("SIGTERM", () => process.exit(0));
-  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}`);
+  // The port that it got (a listen on port 0 gets a free one).
+  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}${port !== undefined ? ` (port ${port})` : ""}`);
 }

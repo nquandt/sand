@@ -56,8 +56,8 @@ async function run(args: string[], env: Record<string, string> = {}, cwd?: strin
 /** The engine itself (not through a broker). */
 const engine = (args: string[]) => run(["docker", ...args], { HOME: process.env.HOME ?? "/tmp" });
 
-/** Read a stream until a line has `text`; the stream stays open. Rejects when the stream ends first. */
-async function waitForLine(stream: ReadableStream<Uint8Array>, text: string, what: string): Promise<void> {
+/** Read a stream until a line has `text`, and give that line; the stream stays open. Rejects when the stream ends first. */
+async function waitForLine(stream: ReadableStream<Uint8Array>, text: string, what: string): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let seen = "";
@@ -65,9 +65,10 @@ async function waitForLine(stream: ReadableStream<Uint8Array>, text: string, wha
     const { value, done } = await reader.read();
     if (done) throw new Error(`${what} ended before "${text}": ${seen.slice(-2000)}`);
     seen += decoder.decode(value, { stream: true });
-    if (seen.includes(text)) {
+    const line = seen.split("\n").find((item, index, all) => item.includes(text) && index < all.length - 1);
+    if (line !== undefined) {
       reader.releaseLock();
-      return;
+      return line;
     }
   }
 }
@@ -87,16 +88,20 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   const docker = (sandbox: "a" | "b", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
     run(["docker", ...args], { ...client[sandbox], ...extra }, cwd);
 
-  /** Start a broker process for a sandbox (the settings of the Docker backend), on a Unix socket; wait for its line. */
+  /**
+   * Start a broker process for a sandbox (the settings of the Docker backend); wait for its line. It listens on TCP, as
+   * the broker of a sandbox does (DOCKER_HOST=tcp://sand-docker:2375, or the tunnel on Azure): a Unix socket listener
+   * of Bun closes a connection at the half-close of the client (src/docker-broker/half-open.ts), so `docker exec -i`
+   * with no more input would lose its output there.
+   */
   async function startBroker(sandbox: string, network: string, env: Record<string, string>, closed: boolean, ca?: string): Promise<string> {
-    const socket = join(dir, `${sandbox}.sock`);
     const child = Bun.spawn(["bun", join(root, "src/docker-broker/broker.ts")], {
       env: {
         PATH: process.env.PATH ?? "",
         HOME: dir,
         SAND_BROKER_SANDBOX: sandbox,
         SAND_BROKER_NETWORK: network,
-        SAND_BROKER_LISTEN: socket,
+        SAND_BROKER_LISTEN: "127.0.0.1:0",
         SAND_BROKER_ENV: JSON.stringify(env),
         SAND_BROKER_EGRESS: closed ? "closed" : "open",
         SAND_BROKER_CPUS: "2",
@@ -107,8 +112,10 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       stderr: "inherit",
     });
     brokers.push(child);
-    await waitForLine(child.stdout, `sand-docker-broker: sandbox ${sandbox}`, `the broker of ${sandbox}`);
-    return `unix://${socket}`;
+    const line = await waitForLine(child.stdout, `sand-docker-broker: sandbox ${sandbox}`, `the broker of ${sandbox}`);
+    const port = /\(port (\d+)\)/.exec(line)?.[1];
+    expect(port, line).toBeDefined();
+    return `tcp://127.0.0.1:${port}`;
   }
 
   beforeAll(async () => {
@@ -304,12 +311,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const up = await docker("a", ["compose", "-p", "bk", "up", "-d", "--wait"], compose);
     expect(up.code, up.err).toBe(0);
     const exec = await docker("a", ["compose", "-p", "bk", "exec", "-T", "app", "cat", "/app"], compose);
-    // TEMPORARY diagnostics.
-    console.log("DIAG run", JSON.stringify(await docker("a", ["run", "--rm", `bk-app-${id}`, "cat", "/app"])));
-    console.log("DIAG exec", JSON.stringify(await docker("a", ["exec", "bk-app-1", "cat", "/app"])));
-    console.log("DIAG exec-i", JSON.stringify(await docker("a", ["exec", "-i", "bk-app-1", "cat", "/app"])));
-    console.log("DIAG exec-echo", JSON.stringify(await docker("a", ["exec", "bk-app-1", "sh", "-c", "echo hi; ls -la /app /base"])));
-    console.log("DIAG engine exec", JSON.stringify(await engine(["exec", "bk-app-1", "cat", "/app"])));
     expect(exec.out, `${exec.code} ${exec.err}`).toBe("from-base");
     expect((await docker("a", ["compose", "-p", "bk", "ps", "--format", "{{.Service}}"], compose)).out.split("\n").sort()).toEqual(["app", "base"]);
     // With no named context, FROM an image of the engine does not resolve: the builder reads registries, not the engine.
