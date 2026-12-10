@@ -107,7 +107,7 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, gatewayKeySecrets, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
@@ -211,16 +211,17 @@ const step = (text: string) => console.log(`\n== ${text}`);
 
 /**
  * In GitHub Actions with an OIDC login (azure/login; the workflow gives SAND_LOGIN_CLIENT_ID and SAND_LOGIN_TENANT_ID): a new login with a new federated assertion, as azure/login does.
- * The assertion lives about 5 minutes (AADSTS700024), so after a long step (a disk image: 10 to 25 minutes) the Azure
- * CLI cannot get a token for a resource that it has no cached token for. Elsewhere (a person's computer) nothing
- * happens. A failure is a warning: the cached tokens can still serve. Nothing is printed of the token or the IDs.
+ * The assertion lives about 5 minutes (AADSTS700024), so after a long step (the upload of the release, a disk image:
+ * 10 to 25 minutes) the Azure CLI cannot get a token for a resource that it has no cached token for. Elsewhere (a
+ * person's computer) nothing happens. A failure is a warning: the cached tokens can still serve. Nothing is printed of
+ * the token or the IDs. True when the new login worked. Call it through ensureFreshLogin.
  */
-async function githubRelogin(): Promise<void> {
+async function githubRelogin(): Promise<boolean> {
   const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const request = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   const clientId = process.env.SAND_LOGIN_CLIENT_ID;
   const tenant = process.env.SAND_LOGIN_TENANT_ID;
-  if (!url || !request || !clientId || !tenant) return;
+  if (!url || !request || !clientId || !tenant) return false;
   try {
     const answer = await fetch(`${url}&audience=${encodeURIComponent("api://AzureADTokenExchange")}`, { headers: { authorization: `Bearer ${request}` } });
     if (!answer.ok) throw new Error(`the GitHub token request gave HTTP ${answer.status}`);
@@ -229,11 +230,19 @@ async function githubRelogin(): Promise<void> {
     await az(["login", "--service-principal", "--username", clientId, "--tenant", tenant, "--federated-token", assertion, "-o", "none"]);
     await az(["account", "set", "--subscription", subscription, "-o", "none"]);
     console.log("a new Azure login of the workflow (the federated assertion lives about 5 minutes)");
+    return true;
   } catch (error) {
     // The message of az names no secret (az() keeps only its stderr); it is shortened all the same.
     console.warn(`warning: the new Azure login failed (${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300)}); later az calls use the cached tokens`);
+    return false;
   }
 }
+
+/**
+ * Before each Azure step that can come after a long step: in GitHub Actions a new login when the last one is about 4
+ * minutes old or older (or there was none of this script yet); else nothing. Outside GitHub Actions a no-op.
+ */
+const ensureFreshLogin = freshLogin({ enabled: githubOidcLoginAvailable(process.env), relogin: githubRelogin });
 
 async function graphPatch(objectId: string, body: unknown): Promise<void> {
   const file = `${process.env.TEMP ?? "/tmp"}/sand-graph-${crypto.randomUUID()}.json`;
@@ -845,8 +854,11 @@ if (sandboxGroup) {
 
 if (!values["no-release"] && baseOutputs.storageName?.value) {
   step("Release");
+  await ensureFreshLogin();
   await uploadRelease(baseOutputs.storageName.value, baseOutputs.releaseContainer!.value);
   await uploadTools(baseOutputs.storageName.value, baseOutputs.releaseContainer!.value);
+  // The upload can take 10 minutes or more: the steps after it need a new login (the 0.27.0 release run).
+  await ensureFreshLogin();
 }
 
 /** Give the identity of the service the role "Key Vault Crypto User" on one App key. The scope is the one key, not the vault. */
@@ -996,13 +1008,16 @@ async function newestDisk(name: string, waitForRole = false): Promise<DiskImage 
       if (!waitForRole || !refused || attempt >= 20) throw error;
       console.log("the disk images cannot be listed yet (the new role); waiting");
       await Bun.sleep(15_000);
+      // The wait for the role can last 5 minutes: longer than the federated assertion.
+      await ensureFreshLogin();
     }
   }
 }
 
 // The ID paths of the Azure Artifacts feeds, read before the disk image: a disk image takes 10 to 25 minutes, and in
 // GitHub Actions the federated assertion of the login lives about 5 minutes (AADSTS700024), so a first token for a new
-// resource (Azure DevOps) after the disk image fails. See also githubRelogin.
+// resource (Azure DevOps) after the disk image fails. The login is made fresh first (the release upload before it can be long).
+if (feedCatalog.size > 0) await ensureFreshLogin();
 const feedsText = feedCatalog.size > 0 ? await feedsWithIds(values.feeds!) : "";
 
 const diskName = values["sandbox-image"]!;
@@ -1014,6 +1029,7 @@ if ((baseImage || baseImageIfNeeded) && !sandboxGroup) {
 }
 if (sandboxGroup) {
   step("Disk image");
+  await ensureFreshLogin();
   if (baseImage || baseImageIfNeeded) {
     // The disk images are data of the sandbox group: the deployer needs the data role to list and make them
     // (a service principal of a workflow has no data role from Owner). The new role can need some minutes.
@@ -1039,6 +1055,7 @@ if (sandboxGroup) {
   if (plan) (plan.warning ? console.warn : console.log)(`${plan.warning ? "warning: " : ""}disk image "${diskName}": ${plan.message}`);
   if (plan?.build) {
     // The platform builds the disk image from the source: no registry, no pull, so the sandbox group needs no identity.
+    await ensureFreshLogin();
     const context = await baseImageContext();
     try {
       await aca(
@@ -1052,9 +1069,9 @@ if (sandboxGroup) {
       rmSync(context, { recursive: true, force: true });
     }
     console.log(`disk image "${diskName}": built from ${tag} (recipe ${IMAGE_VERSION})`);
-    // A new login of the workflow for each later az use (the assertion of the first login has expired by now).
-    await githubRelogin();
   }
+  // A new login of the workflow for each later az use if the build (or the list) was long.
+  await ensureFreshLogin();
   await groupIdentityCheck();
 }
 
@@ -1088,6 +1105,7 @@ async function relayGroupChange(image: string): Promise<boolean> {
 let relay: { relayImage: string; relayDeployGroup: boolean } | undefined;
 if (dockerRelay) {
   step("Relay container group");
+  await ensureFreshLogin();
   relay = { relayImage, relayDeployGroup: await relayGroupChange(relayImage) };
   console.log(relay.relayDeployGroup ? "the relay container group is deployed (new, a new image, or a new restart policy)" : "the relay container group has this image and restart policy: not deployed again");
 }
@@ -1098,6 +1116,7 @@ console.log(`image: ${image}`);
 const gateways = plannedGateways(values.gateway);
 
 step("Service");
+await ensureFreshLogin();
 // Only the relay container gets the token from the template (a secure parameter); the service reads Key Vault.
 const relayToken = dockerRelay
   ? await az(["keyvault", "secret", "show", "--vault-name", vault, "--name", "relay-token", "--query", "value", "-o", "tsv"])

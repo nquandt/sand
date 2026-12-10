@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { deploymentCallerEnvironment, diskImagePlan, gatewayKeySecrets, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds } from "../scripts/deployment-config.ts";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -374,4 +374,58 @@ test("the profile key feeds: a valid catalog becomes the JSON text of SAND_FEEDS
   expect(parseDeploymentArgs([], profile()).values["feeds-identity"]).toBe(false);
   expect(() => parseDeploymentArgs([], profile({ feeds: [] }))).toThrow("feeds must be a JSON object");
   expect(() => parseDeploymentArgs([], profile({ feeds: { nuget: { kind: "nuget", url: "http://x.test/" } } }))).toThrow("SAND_FEEDS is not valid");
+});
+
+test("githubOidcLoginAvailable: only with the four variables of an OIDC workflow login", () => {
+  const all = { ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.invalid/token?x=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "t", SAND_LOGIN_CLIENT_ID: "c", SAND_LOGIN_TENANT_ID: "d" };
+  expect(githubOidcLoginAvailable(all)).toBe(true);
+  expect(githubOidcLoginAvailable({})).toBe(false);
+  for (const name of Object.keys(all)) expect(githubOidcLoginAvailable({ ...all, [name]: undefined })).toBe(false);
+  expect(githubOidcLoginAvailable({ ...all, SAND_LOGIN_TENANT_ID: "" })).toBe(false);
+});
+
+test("freshLogin: a login at the first call, then again only when the last one is 4 minutes old", async () => {
+  let clock = 1_000_000;
+  let logins = 0;
+  const ensure = freshLogin({ enabled: true, now: () => clock, relogin: async () => (logins += 1, true) });
+  await ensure();
+  expect(logins).toBe(1);
+  clock += LOGIN_MAX_AGE_MS - 1;
+  await ensure();
+  expect(logins).toBe(1);
+  clock += 1;
+  await ensure();
+  expect(logins).toBe(2);
+  // The 0.27.0 release run: a 10-minute upload, then the feed IDs, the disk images and the service.
+  clock += 10 * 60_000;
+  await ensure();
+  await ensure();
+  await ensure();
+  expect(logins).toBe(3);
+  expect(LOGIN_MAX_AGE_MS).toBeLessThan(5 * 60_000);
+});
+
+test("freshLogin: a failed login is not counted, so the next call tries again", async () => {
+  let clock = 0;
+  const results = [false, true];
+  let calls = 0;
+  const ensure = freshLogin({ enabled: true, now: () => clock, maxAgeMs: 100, relogin: async () => results[calls++] ?? true });
+  await ensure();
+  expect(calls).toBe(1);
+  clock += 1;
+  await ensure();
+  expect(calls).toBe(2);
+  clock += 50;
+  await ensure();
+  expect(calls).toBe(2);
+});
+
+test("freshLogin: a no-op outside GitHub Actions", async () => {
+  let clock = 0;
+  let logins = 0;
+  const ensure = freshLogin({ enabled: false, now: () => clock, relogin: async () => (logins += 1, true) });
+  await ensure();
+  clock += 60 * 60_000;
+  await ensure();
+  expect(logins).toBe(0);
 });
