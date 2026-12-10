@@ -1,0 +1,143 @@
+/**
+ * The BuildKit builder of a sandbox (docs/docker-design.md, "BuildKit in a sandbox"). The broker makes one rootless
+ * buildkitd container per sandbox, on the engine it uses, at the first request for it:
+ *
+ * - the engine name `sand-builder-<sandbox>`, a name that the agent cannot make (the agent's names get the prefix
+ *   `sand-<sandbox>-`), with the label `sand.builder=<sandbox>` and no `sand.broker`: the agent does not list, stop,
+ *   remove or exec into it. The agent names it `sand-builder` (the buildx builder `sand`:
+ *   `docker-container://sand-builder`), and the broker allows on it only an inspect, the logs and an exec of exactly
+ *   `buildctl dial-stdio`;
+ * - on the sandbox network, with the proxy variables of the sandbox: the steps (`--oci-worker-net=host` is the network
+ *   of the container) and the pulls of buildkitd go through the egress of the sandbox;
+ * - the limits of the sandbox, no privilege, no added capability, and a seccomp profile of Sand: the default of the
+ *   engine and the calls of the user and mount namespaces of rootless BuildKit, but no new network namespace;
+ * - buildkitd with no insecure entitlements (it refuses `security.insecure` and `network.host`), and a garbage
+ *   collection cap for its cache, in the volume `sand-builder-<sandbox>`.
+ *
+ * The file uses only the built-in modules and seccomp-default.ts, thus it compiles with broker.ts.
+ */
+import { createHash } from "node:crypto";
+import { SECCOMP_DEFAULT } from "./seccomp-default.ts";
+
+/** The name of the builder for the agent: `docker-container://sand-builder`. */
+export const BUILDER_NAME = "sand-builder";
+/** On the builder container and volume: the sandbox. */
+export const LABEL_BUILDER = "sand.builder";
+/** On the builder container: the hash of its settings. A change makes the container again (the volume stays). */
+export const LABEL_BUILDER_CONFIG = "sand.builder.config";
+/**
+ * BuildKit v0.35.2 (2026-12-10), the tag v0.35.2-rootless, by the digest of its index: the engine pulls and runs this
+ * content only (a tag can move). SAND_BROKER_BUILDKIT_IMAGE can name another image.
+ */
+export const BUILDKIT_IMAGE = "moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585";
+/** The cap of the build cache (MB): buildkitd collects the old records above it. */
+export const BUILDKIT_KEEP_MB = 10240;
+/** The only command of an exec in the builder: the buildx remote driver runs it through `docker exec -i`. */
+export const DIAL_STDIO = ["buildctl", "dial-stdio"];
+/** The socket of rootless buildkitd in the image. */
+const BUILDKIT_SOCKET = "/run/user/1000/buildkit/buildkitd.sock";
+/** The cache of rootless buildkitd in the image. */
+const BUILDKIT_STATE = "/home/user/.local/share/buildkit";
+
+/** The engine name of the builder container and of its volume. */
+export function builderName(sandbox: string): string {
+  return `${BUILDER_NAME}-${sandbox}`;
+}
+
+export interface BuilderSettings {
+  image: string;
+  keepMb: number;
+}
+
+export const DEFAULT_BUILDER: BuilderSettings = { image: BUILDKIT_IMAGE, keepMb: BUILDKIT_KEEP_MB };
+
+/** CLONE_NEWNET: a new network namespace. */
+const CLONE_NEWNET = 0x40000000;
+
+/**
+ * The seccomp profile of the builder: the default profile of the engine, and the calls that rootless BuildKit needs
+ * without CAP_SYS_ADMIN of the engine (its user namespace gives it the capability inside): the mounts, pivot_root,
+ * setns, the host and domain name of a step. `unshare` and `clone` only without CLONE_NEWNET: a step cannot make a
+ * network namespace, so it has the network of the builder (the sandbox network), and the kernel code of new network
+ * devices and nf_tables stays out of reach. clone3 stays ENOSYS (the C library then uses clone).
+ */
+export function builderSeccomp(): Record<string, unknown> {
+  const profile = structuredClone(SECCOMP_DEFAULT) as unknown as { syscalls: Record<string, unknown>[] };
+  profile.syscalls.push(
+    {
+      names: ["mount", "umount", "umount2", "pivot_root", "setns", "sethostname", "setdomainname", "mount_setattr", "move_mount", "open_tree", "fsopen", "fsconfig", "fsmount", "fspick"],
+      action: "SCMP_ACT_ALLOW",
+      comment: "sand: rootless BuildKit (user and mount namespaces)",
+    },
+    {
+      names: ["unshare"],
+      action: "SCMP_ACT_ALLOW",
+      args: [{ index: 0, value: CLONE_NEWNET, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }],
+      comment: "sand: namespaces, but no network namespace",
+    },
+    {
+      names: ["clone"],
+      action: "SCMP_ACT_ALLOW",
+      args: [{ index: 0, value: CLONE_NEWNET, valueTwo: 0, op: "SCMP_CMP_MASKED_EQ" }],
+      excludes: { arches: ["s390", "s390x"] },
+      comment: "sand: namespaces, but no network namespace",
+    },
+  );
+  return profile as unknown as Record<string, unknown>;
+}
+
+export interface BuilderScope {
+  sandbox: string;
+  network: string;
+  nanoCpus: number;
+  memoryBytes: number;
+  pidsLimit: number;
+  env: Record<string, string>;
+}
+
+/**
+ * The create body of the builder container. `apparmor`: the engine has AppArmor (its default profile refuses the
+ * mounts of rootless BuildKit). The labels have the hash of the rest of the body.
+ */
+export function builderContainer(scope: BuilderScope, settings: BuilderSettings, apparmor: boolean): Record<string, unknown> {
+  const reserved = Math.floor(settings.keepMb / 2);
+  const body: Record<string, unknown> = {
+    Image: settings.image,
+    Cmd: ["--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", `--oci-worker-gc-keepstorage=${reserved},0,${settings.keepMb}`],
+    Env: Object.entries(scope.env).map(([name, value]) => `${name}=${value}`),
+    HostConfig: {
+      NetworkMode: scope.network,
+      NanoCpus: scope.nanoCpus,
+      Memory: scope.memoryBytes,
+      MemorySwap: scope.memoryBytes,
+      PidsLimit: scope.pidsLimit,
+      SecurityOpt: [`seccomp=${JSON.stringify(builderSeccomp())}`, ...(apparmor ? ["apparmor=unconfined"] : [])],
+      Mounts: [{ Type: "volume", Source: builderName(scope.sandbox), Target: BUILDKIT_STATE }],
+    },
+  };
+  const config = createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32);
+  body.Labels = { [LABEL_BUILDER]: scope.sandbox, [LABEL_BUILDER_CONFIG]: config };
+  return body;
+}
+
+/**
+ * The checked body of an exec in the builder: only `buildctl dial-stdio`, as the buildx remote driver sends it, with
+ * no user, no environment, no working directory and no TTY. The command waits for the socket of buildkitd (a new
+ * builder starts in about a second), then is `buildctl dial-stdio`.
+ */
+export function builderExec(spec: Record<string, unknown>): Record<string, unknown> {
+  const cmd = spec.Cmd;
+  const exact = Array.isArray(cmd) && cmd.length === DIAL_STDIO.length && cmd.every((part, index) => part === DIAL_STDIO[index]);
+  const empty = (value: unknown) => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+  const plain = spec.Privileged !== true && spec.Tty !== true && empty(spec.User) && empty(spec.Env) && empty(spec.WorkingDir);
+  if (!exact || !plain) {
+    throw new Error(`the builder ${BUILDER_NAME} runs only "buildctl dial-stdio" (docker buildx with the builder "sand")`);
+  }
+  return {
+    AttachStdin: spec.AttachStdin === true,
+    AttachStdout: spec.AttachStdout !== false,
+    AttachStderr: spec.AttachStderr !== false,
+    Tty: false,
+    Cmd: ["sh", "-c", `i=0; while [ ! -S ${BUILDKIT_SOCKET} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exec buildctl dial-stdio`],
+  };
+}

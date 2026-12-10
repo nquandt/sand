@@ -134,15 +134,18 @@ RUN curl --fail --location --retry 3 \
     && chmod 0755 /usr/local/bin/mise \
     && mise --version
 
-# The Docker CLI and the Compose plugin, with fixed versions and checksums. DOCKER_HOST points to the Docker broker of
-# the sandbox (docs/docker-design.md). No buildx: a build uses the classic builder, whose steps the broker puts on the
-# sandbox network (the egress of the sandbox); the broker refuses BuildKit.
+# The Docker CLI, the Compose plugin and the buildx plugin, with fixed versions and checksums. DOCKER_HOST points to the
+# Docker broker of the sandbox (docs/docker-design.md). A build uses BuildKit in the builder of the sandbox: the buildx
+# builder "sand" (the remote driver; /etc/sand-env makes it), a rootless buildkitd that the broker runs on the sandbox
+# network (docs/docker-design.md, "BuildKit in a sandbox"). The broker refuses the BuildKit of the engine.
 # The engine (dockerd, containerd, runc; and iptables above) is for the Docker host sandbox of a cloud sandbox
 # (docs/docker-design.md, section 4): the same image, thus one disk image. Nothing starts it in an agent sandbox.
 ARG DOCKER_CLI_VERSION=29.10.1
 ARG DOCKER_CLI_SHA256=061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962
 ARG DOCKER_COMPOSE_VERSION=5.8.1
 ARG DOCKER_COMPOSE_SHA256=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+ARG DOCKER_BUILDX_VERSION=0.39.1
+ARG DOCKER_BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
 RUN curl --fail --location --retry 3 \
         "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
         --output /tmp/docker.tgz \
@@ -156,9 +159,15 @@ RUN curl --fail --location --retry 3 \
         --output /usr/local/lib/docker/cli-plugins/docker-compose \
     && echo "${DOCKER_COMPOSE_SHA256}  /usr/local/lib/docker/cli-plugins/docker-compose" | sha256sum --check --strict \
     && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
+    && curl --fail --location --retry 3 \
+        "https://github.com/docker/buildx/releases/download/v${DOCKER_BUILDX_VERSION}/buildx-v${DOCKER_BUILDX_VERSION}.linux-amd64" \
+        --output /usr/local/lib/docker/cli-plugins/docker-buildx \
+    && echo "${DOCKER_BUILDX_SHA256}  /usr/local/lib/docker/cli-plugins/docker-buildx" | sha256sum --check --strict \
+    && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-buildx \
     && docker --version \
     && dockerd --version \
-    && docker compose version
+    && docker compose version \
+    && docker buildx version
 
 # Claude Code, from the official installer. The program goes to /usr/local/bin,
 # because the home folder is on the /state volume.
@@ -203,9 +212,9 @@ COPY src/proxy/proxy.ts /usr/local/lib/sand/proxy.ts
 # runs it). The client in the agent sandbox is sand-docker-tunnel (above).
 COPY src/docker-host/dial.ts /usr/local/lib/sand/docker-dial.ts
 COPY images/base/sand-docker-dial /usr/local/bin/sand-docker-dial
-# The engine of the Docker host sandbox: BuildKit grants no host network and no insecure (privileged) step, whatever a
+# The engine of the Docker host sandbox: its BuildKit grants no host network and no insecure (privileged) step, whatever a
 # client asks (docs/docker-design.md, "Builds"). dockerd 29 grants network.host when the key is not set. The broker
-# refuses BuildKit too; this is the control of the engine.
+# refuses the BuildKit of the engine too (builds go to the builder of the sandbox); this is the control of the engine.
 COPY images/base/docker-daemon.json /etc/docker/daemon.json
 RUN chmod 0644 /usr/local/lib/sand/proxy.ts /usr/local/lib/sand/docker-dial.ts /etc/docker/daemon.json \
     && chmod 0755 /usr/local/bin/sand-docker-dial

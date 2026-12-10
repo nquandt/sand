@@ -182,6 +182,62 @@ export class Remover {
 }
 
 /**
+ * The body filter of the events stream (`GET /events`): the engine writes one JSON object per line. A line goes on only
+ * if `keep` takes it, then without the namespace of the sandbox (Remover). A line that is not JSON goes. The engine
+ * already gets the label filter of the sandbox (broker.ts); this is the second check, on each event itself.
+ */
+export class LineFilter {
+  private carry: Buffer = Buffer.alloc(0);
+  private readonly remover: Remover;
+  constructor(
+    sandbox: string,
+    private readonly keep: (message: Record<string, unknown>) => boolean,
+  ) {
+    this.remover = new Remover(Buffer.from(namespaceOf(sandbox)));
+  }
+
+  push(data: Buffer): Buffer {
+    const all = this.carry.length > 0 ? Buffer.concat([this.carry, data]) : data;
+    const last = all.lastIndexOf(0x0a);
+    if (last < 0) {
+      if (all.length > MAX_WHOLE_BODY) throw new Error("an event line is too long");
+      this.carry = Buffer.from(all);
+      return Buffer.alloc(0);
+    }
+    this.carry = Buffer.from(all.subarray(last + 1));
+    const kept: Buffer[] = [];
+    for (const line of all.subarray(0, last + 1).toString("utf8").split(/(?<=\n)/)) {
+      if (this.kept(line)) kept.push(Buffer.from(line, "utf8"));
+    }
+    return Buffer.concat([this.remover.push(Buffer.concat(kept)), this.remover.end()]);
+  }
+
+  end(): Buffer {
+    const rest = this.carry.toString("utf8");
+    this.carry = Buffer.alloc(0);
+    return this.kept(rest) ? Buffer.concat([this.remover.push(Buffer.from(rest, "utf8")), this.remover.end()]) : Buffer.alloc(0);
+  }
+
+  private kept(line: string): boolean {
+    if (line.trim() === "") return line !== "";
+    try {
+      const message = JSON.parse(line) as unknown;
+      return message !== null && typeof message === "object" && !Array.isArray(message) && this.keep(message as Record<string, unknown>);
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** True for an event of an object of the sandbox: its actor has the label `sand.broker=<sandbox>` (broker.ts). */
+export function ownEvent(sandbox: string, labelBroker: string): (message: Record<string, unknown>) => boolean {
+  return (message) => {
+    const actor = message.Actor as { Attributes?: Record<string, unknown> } | undefined;
+    return actor?.Attributes?.[labelBroker] === sandbox;
+  };
+}
+
+/**
  * The HTTP answer of the engine for a piped request, with the namespace of the sandbox (`sand.invalid/<sandbox>/`)
  * removed from the body: `Successfully tagged sand.invalid/<sandbox>/app:1` is `Successfully tagged app:1`. A chunked
  * body is decoded and coded again (a chunk can end anywhere, also in a chunk size); a body with a Content-Length is read
@@ -189,16 +245,17 @@ export class Remover {
  * changed (an answer of the engine that lists them is a JSON answer of the broker).
  */
 export class NamespaceStream extends Transform {
-  private readonly remover: Remover;
+  private readonly remover: Pick<Remover, "push" | "end">;
   private state: "head" | "chunk-size" | "chunk-data" | "chunk-end" | "length" | "close" | "rest" = "head";
   private buffer: Buffer = Buffer.alloc(0);
   /** The bytes of the current chunk not read yet, or of the body with a Content-Length. */
   private left = 0;
   private head = "";
 
-  constructor(sandbox: string) {
+  /** `keep`: optional, the events stream: only the lines that it takes go on (LineFilter). */
+  constructor(sandbox: string, keep?: (message: Record<string, unknown>) => boolean) {
     super();
-    this.remover = new Remover(Buffer.from(namespaceOf(sandbox)));
+    this.remover = keep ? new LineFilter(sandbox, keep) : new Remover(Buffer.from(namespaceOf(sandbox)));
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {

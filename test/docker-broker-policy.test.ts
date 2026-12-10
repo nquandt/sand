@@ -291,11 +291,11 @@ describe("docker broker policy: image names of the sandbox (shared engine)", () 
     expect(refusal(() => planRequest(scope, "POST", "/containers/create", { Image: "sand.invalid/s2/x:1" })).status).toBe(400);
   });
 
-  test("docker load is refused: an archive names its own images", () => {
+  test("docker load goes through the rewriter of the names (load.ts)", () => {
     for (const target of ["/images/load", "/v1.47/images/load?quiet=1"]) {
-      const error = refusal(() => planRequest(scope, "POST", target, undefined));
-      expect(error.status).toBe(403);
-      expect(error.message).toContain("docker load");
+      const plan = planRequest(scope, "POST", target, undefined);
+      expect(plan.load).toBe(true);
+      expect(plan.target).toBe(target);
     }
   });
 
@@ -375,7 +375,7 @@ describe("docker broker policy: BuildKit and build entitlements", () => {
       for (const sandbox of [scope, { ...scope, closed: true }]) {
         const error = refusal(() => planRequest(sandbox, "POST", target, undefined));
         expect(error.status).toBe(403);
-        expect(error.message).toContain("DOCKER_BUILDKIT=0");
+        expect(error.message).toContain('the buildx builder "sand"');
       }
     }
   });
@@ -407,7 +407,7 @@ describe("docker broker policy: BuildKit and build entitlements", () => {
     for (const target of ["/build/prune", "/v1.47/build/prune?all=1", "/build/prune?filters=%7B%22label%22%3A%5B%22sand.broker%3Ds1%22%5D%7D"]) {
       const error = refusal(() => planRequest(scope, "POST", target, undefined));
       expect(error.status).toBe(403);
-      expect(error.message).toContain("builder prune");
+      expect(error.message).toContain("docker buildx prune");
     }
   });
 });
@@ -672,7 +672,6 @@ describe("docker broker policy: the request handler", () => {
       ["POST", "/build?allow=network.host", ""],
       ["POST", "/build?cgroupparent=%2F", ""],
       ["POST", "/build/prune?all=1", ""],
-      ["POST", "/images/load", ""],
       ["POST", "/networks/create", JSON.stringify({ Name: "n", Options: { "com.docker.network.bridge.name": "docker0" } })],
       ["POST", "/networks/create", JSON.stringify({ Name: "n", Driver: "macvlan" })],
       ["POST", "/networks/create", JSON.stringify({ Name: "n", IPAM: { Config: [{ Subnet: "10.0.0.0/8" }] } })],

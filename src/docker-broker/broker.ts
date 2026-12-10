@@ -21,13 +21,19 @@
  * - A bind of the engine socket (for example `-v /var/run/docker.sock:/var/run/docker.sock`, as Ryuk of
  *   Testcontainers asks) becomes a read-only mount of the scoped socket: a Unix socket that this broker serves, with
  *   the same policy and scope. The real engine socket never goes into a container.
- * - Swarm, services, nodes, secrets, configs, plugins, `system df`, `docker load`, the build cache prune and BuildKit
- *   (`/grpc`, `/session`, `/build?version=2`: the broker cannot read its requests) are refused.
+ * - Swarm, services, nodes, secrets, configs, plugins, `system df`, the build cache prune of the engine and the BuildKit
+ *   of the engine (`/grpc`, `/session`, `/build?version=2`: the broker cannot read its requests) are refused.
+ * - BuildKit runs in the builder of the sandbox (builder.ts): a rootless buildkitd container `sand-builder` that the
+ *   broker makes at the first use, on the sandbox network, with the limits and the proxy variables. The agent reaches
+ *   it only with `buildctl dial-stdio` (the buildx remote driver); its cache is in its own volume.
+ * - `docker load`: the names of the archive go into the namespace of the sandbox on the way (load.ts).
+ * - The events are of the sandbox only: the label filter of the engine, and each event is checked again.
  * - Images are of the whole engine. A name that the sandbox writes (build, tag, commit, import) goes into the namespace
  *   of the sandbox, and a name that it reads is of its namespace first (images.ts): no sandbox can put an image under
  *   a name that another sandbox runs.
  *
- * The file uses only Bun, the built-in modules, names.ts and images.ts, thus it compiles with no other file of sand.
+ * The file uses only Bun, the built-in modules, names.ts, images.ts, builder.ts (with seccomp-default.ts) and load.ts,
+ * thus it compiles with no other file of sand.
  *
  * Settings (environment):
  * - SAND_BROKER_SANDBOX: the sandbox ID (required).
@@ -42,7 +48,9 @@
  *   SAND_BROKER_WORKSPACE_DIR (default /workspace) becomes a mount of this volume, with the same subpath. Without it,
  *   each bind of a path is refused.
  * - SAND_BROKER_EGRESS: "open" (default) or "closed" (the egress of the sandbox is not open). The policy no longer
- *   reads it: BuildKit (whose steps run on the network of the engine) is refused in each sandbox.
+ *   reads it: the BuildKit of the engine (whose steps run on the network of the engine) is refused in each sandbox.
+ * - SAND_BROKER_BUILDKIT_IMAGE: optional, the image of the builder (default: moby/buildkit v0.35.2-rootless, by digest).
+ * - SAND_BROKER_BUILDKIT_KEEP_MB: optional, the build cache that the builder keeps (default 10240).
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -64,7 +72,9 @@ import { lookup } from "node:dns/promises";
 import { chmodSync, rmSync } from "node:fs";
 import { posix } from "node:path";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
-import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
+import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
+import { BUILDER_NAME, type BuilderSettings, builderContainer, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
 /** On each object that the broker makes. The broker sees only the objects with this label. */
@@ -91,6 +101,8 @@ export interface BrokerScope {
    * `paths`: the paths of the engine socket that a bind can name (ENGINE_SOCKET_PATHS and more).
    */
   socket?: { volume: string; file: string; paths: string[] };
+  /** The BuildKit builder of the sandbox (builder.ts). Default DEFAULT_BUILDER. */
+  builder?: BuilderSettings;
 }
 
 /** The usual paths of the engine socket. A bind of one of them gets the scoped socket. */
@@ -179,7 +191,7 @@ export function engineRef(scope: BrokerScope, ref: string): string {
 
 /** The refusals of a new container. Each refused field and the reason. */
 const REFUSED_HOST_FIELDS: [string, (value: unknown) => boolean, string][] = [
-  ["Privileged", (v) => v === true, "privileged containers are not allowed"],
+  ["Privileged", (v) => v === true, "privileged containers are not allowed (for a BuildKit builder, use the builder \"sand\" of the sandbox: docker buildx use sand)"],
   ["PidMode", (v) => v === "host", "the host PID namespace is not allowed"],
   ["IpcMode", (v) => v === "host", "the host IPC namespace is not allowed"],
   ["UTSMode", (v) => v === "host", "the host UTS namespace is not allowed"],
@@ -312,8 +324,6 @@ export function planNetwork(scope: BrokerScope, spec: Record<string, unknown>): 
 }
 
 // == Image names (images.ts)
-
-const LOAD_REFUSED = "docker load is not available in a sandbox: the engine is shared, and an archive names its own images; build the image, or pull it from a registry";
 
 function reservedName(name: string): Refusal {
   return new Refusal(400, `the image name "${name}" is reserved: the names under ${IMAGE_DOMAIN} are the image names of the sandboxes`);
@@ -626,6 +636,13 @@ export interface RequestPlan {
   lifecycle?: "start" | "change";
   /** The image names that the sandbox reads: the broker finds each in the engine before the request goes on. */
   images?: ImageReads;
+  /**
+   * A request for the BuildKit builder of the sandbox (`sand-builder`, builder.ts): the broker makes or starts it
+   * first. "inspect": the answer gets the name `sand-builder`; "exec": the checked exec of `buildctl dial-stdio`.
+   */
+  builder?: "inspect" | "exec" | "logs";
+  /** `docker load`: the archive gets the names of the sandbox on its way (load.ts). */
+  load?: boolean;
 }
 
 /**
@@ -759,8 +776,25 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     throw new Refusal(403, `${path} is not available in a sandbox`);
   }
 
+  // The BuildKit builder of the sandbox (builder.ts): an inspect, the logs, and an exec of `buildctl dial-stdio`.
+  if (parts[1] === "containers" && parts[2] === BUILDER_NAME) {
+    const target = `/containers/${segment(builderName(scope.sandbox))}`;
+    if (method === "GET" && parts.length === 4 && parts[3] === "json") return out(`${target}/json`, { builder: "inspect" });
+    if (method === "GET" && parts.length === 4 && parts[3] === "logs") return out(`${target}/logs`, { builder: "logs" });
+    if (method === "POST" && parts.length === 4 && parts[3] === "exec") {
+      let checked: Record<string, unknown>;
+      try {
+        checked = builderExec(body ?? {});
+      } catch (error) {
+        throw new Refusal(403, `sand: ${(error as Error).message}`);
+      }
+      return out(`${target}/exec`, { builder: "exec", body: checked, json: true });
+    }
+    throw new Refusal(403, BUILDER_REFUSED);
+  }
   // Containers
   if (path === "/containers/create" && method === "POST") {
+    if (query.get("name")?.replace(/^\//, "") === BUILDER_NAME) throw new Refusal(409, BUILDER_NAME_REFUSED);
     if (query.get("name")) query.set("name", engineName(scope, query.get("name")!));
     const container = planContainer(scope, body ?? {});
     const plan = out(path, { body: container.body, container, json: true });
@@ -784,6 +818,7 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
   if (parts[1] === "containers" && parts[2]) {
     const ref = engineRef(scope, parts[2]);
     const rest = parts.slice(3).map(segment).join("/");
+    if (parts[3] === "rename" && query.get("name")?.replace(/^\//, "") === BUILDER_NAME) throw new Refusal(409, BUILDER_NAME_REFUSED);
     if (parts[3] === "rename" && query.get("name")) query.set("name", engineName(scope, query.get("name")!));
     const action = parts.length === 4 && method === "POST" ? parts[3]! : parts.length === 3 && method === "DELETE" ? "remove" : "";
     // An exec and an update: the policy reads the JSON body, and the engine gets the checked body (not the bytes).
@@ -859,10 +894,11 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
     addLabelFilter(scope, query);
     return out(path);
   }
-  // Build: the classic builder only. Its steps run on the sandbox network (its egress) with the proxy variables, and
-  // no host network. BuildKit (version=2, /grpc, /session) is refused: its requests go through a gRPC session that the
-  // broker cannot read (the entitlements network.host and security.insecure, the cache, the outputs). The engine of the
-  // Docker host also denies the two entitlements (images/base/daemon.json).
+  // Build: BuildKit runs in the builder of the sandbox (builder.ts; the buildx builder "sand"). On the engine, only the
+  // classic builder (DOCKER_BUILDKIT=0): its steps run on the sandbox network (its egress) with the proxy variables,
+  // and no host network. The BuildKit of the engine (version=2, /grpc, /session) is refused: its requests go through a
+  // gRPC session that the broker cannot read, its cache is of the whole engine, and its steps run on the network of
+  // the engine. The engine of the Docker host also denies the entitlements (images/base/docker-daemon.json).
   if (path === "/build/prune") throw new Refusal(403, BUILD_PRUNE_REFUSED);
   if (path === "/build") {
     if (query.get("version") === "2") throw new Refusal(403, BUILDKIT_REFUSED);
@@ -901,8 +937,10 @@ export function planRequest(scope: BrokerScope, method: string, target: string, 
   return out(rawPath);
 }
 
-const BUILDKIT_REFUSED = "BuildKit (buildx, /grpc, /session) is not available in a sandbox: the broker cannot read its requests; use the classic builder (DOCKER_BUILDKIT=0 docker build)";
-const BUILD_PRUNE_REFUSED = "the build cache is of the whole engine and has no sandbox labels: docker builder prune is not available in a sandbox";
+const BUILDKIT_REFUSED = "sand: the BuildKit of the engine (/grpc, /session, the buildx driver \"docker\") is not available in a sandbox: builds use the BuildKit builder of the sandbox, the buildx builder \"sand\" (docker buildx use sand, or docker build --builder sand)";
+const BUILD_PRUNE_REFUSED = "sand: the build cache of the engine is of all the sandboxes: docker builder prune on the engine is not available; docker buildx prune prunes the cache of this sandbox (the builder \"sand\")";
+const BUILDER_REFUSED = `sand: ${BUILDER_NAME} is the BuildKit builder of the sandbox: docker buildx uses it (inspect, logs and buildctl dial-stdio only); docker buildx prune clears its cache`;
+const BUILDER_NAME_REFUSED = `sand: the name ${BUILDER_NAME} is the BuildKit builder of the sandbox`;
 
 /** A part of an image name in a path: ":" and "@" stay (the engine reads both forms). */
 function imagePathPart(part: string): string {
@@ -919,7 +957,8 @@ function planImages(
   out: (newPath: string, extra?: Partial<RequestPlan>) => RequestPlan,
 ): RequestPlan {
   const path = parts.join("/");
-  if (path === "/images/load") throw new Refusal(403, LOAD_REFUSED);
+  // A load: the names of the archive go into the namespace of the sandbox on the way (load.ts).
+  if (path === "/images/load" && method === "POST") return out(path, { load: true });
   if (path === "/images/prune" && method === "POST") {
     addLabelFilter(scope, query);
     return out(path);
@@ -1297,7 +1336,9 @@ async function isOwned(options: BrokerOptions, kind: RequestPlan["owned"][number
   if (kind === "exec") {
     const exec = await engineRequest(engine, "GET", `/exec/${encodeURIComponent(ref)}/json`);
     if (exec.status !== 200) return false;
-    return isOwned(options, "container", String((JSON.parse(exec.body.toString()) as Json).ContainerID ?? ""));
+    const container = String((JSON.parse(exec.body.toString()) as Json).ContainerID ?? "");
+    // An exec in the builder of the sandbox: the broker made it (only `buildctl dial-stdio`, builder.ts).
+    return (await isOwned(options, "container", container)) || (await isBuilder(options, container));
   }
   const path = kind === "container" ? `/containers/${encodeURIComponent(ref)}/json` : `/${kind}s/${encodeURIComponent(ref)}`;
   const found = await engineRequest(engine, "GET", path);
@@ -1305,6 +1346,95 @@ async function isOwned(options: BrokerOptions, kind: RequestPlan["owned"][number
   const object = JSON.parse(found.body.toString()) as Json;
   const labels = (kind === "container" ? (object.Config as Json | undefined)?.Labels : object.Labels) as Record<string, string> | null | undefined;
   return labels?.[LABEL_BROKER] === scope.sandbox;
+}
+
+/** True if the container is the BuildKit builder of the sandbox (its name and its label). */
+async function isBuilder(options: BrokerOptions, ref: string): Promise<boolean> {
+  if (ref === "") return false;
+  const found = await engineRequest(options.engine, "GET", `/containers/${encodeURIComponent(ref)}/json`);
+  if (found.status !== 200) return false;
+  const container = JSON.parse(found.body.toString()) as Json;
+  const labels = ((container.Config as Json | undefined)?.Labels ?? {}) as Record<string, string>;
+  return container.Name === `/${builderName(options.scope.sandbox)}` && labels[LABEL_BUILDER] === options.scope.sandbox;
+}
+
+/** The message of a failed engine request: the `message` of its JSON body, else the status. */
+function engineMessage(answer: Response): string {
+  try {
+    const message = (JSON.parse(answer.body.toString()) as Json).message;
+    if (typeof message === "string" && message !== "") return message;
+  } catch {
+    // Not JSON.
+  }
+  return `status ${answer.status}`;
+}
+
+/** The first error of a JSON message stream (a pull). */
+export function streamError(body: Buffer): string | null {
+  for (const line of body.toString().split("\n")) {
+    if (line.trim() === "") continue;
+    try {
+      const message = JSON.parse(line) as Json;
+      if (message.error !== undefined || message.errorDetail !== undefined) {
+        return String(message.error ?? (message.errorDetail as Json | undefined)?.message ?? "an error");
+      }
+    } catch {
+      // A line that is not JSON.
+    }
+  }
+  return null;
+}
+
+/**
+ * Make, or start, the BuildKit builder of the sandbox (builder.ts): its volume, its image (a pull of the pinned
+ * image), its container. A container with other settings (the network, the limits, the image) is made again; the
+ * volume (the cache) stays. One at a time (the queue of the state).
+ */
+export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): Promise<void> {
+  const name = builderName(scope.sandbox);
+  const settings = scope.builder ?? DEFAULT_BUILDER;
+  const info = await engineRequest(engine, "GET", "/info");
+  const securityOptions = info.status === 200 ? (((JSON.parse(info.body.toString()) as Json).SecurityOptions ?? []) as unknown[]) : [];
+  const apparmor = securityOptions.some((option) => typeof option === "string" && /^name=apparmor(,|$)/.test(option));
+  const body = builderContainer(scope, settings, apparmor);
+  const config = (body.Labels as Record<string, string>)[LABEL_BUILDER_CONFIG];
+  const failed = (what: string, answer: Response) => new Refusal(502, `sand: the BuildKit builder of the sandbox: ${what}: ${engineMessage(answer)}`);
+
+  const found = await engineRequest(engine, "GET", `/containers/${encodeURIComponent(name)}/json`);
+  if (found.status === 200) {
+    const container = JSON.parse(found.body.toString()) as Json;
+    const labels = ((container.Config as Json | undefined)?.Labels ?? {}) as Record<string, string>;
+    if (labels[LABEL_BUILDER] === scope.sandbox && labels[LABEL_BUILDER_CONFIG] === config) {
+      if ((container.State as Json | undefined)?.Running === true) return;
+      const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
+      if (started.status >= 300 && started.status !== 304) throw failed("the start failed", started);
+      return;
+    }
+    // Other settings: the container goes (not the volume).
+    const removed = await engineRequest(engine, "DELETE", `/containers/${encodeURIComponent(name)}?force=1`);
+    if (removed.status >= 300 && removed.status !== 404) throw failed("the old container cannot be removed", removed);
+  } else if (found.status !== 404) throw failed("the engine did not answer", found);
+
+  const image = await engineRequest(engine, "GET", `/images/${encodeURIComponent(settings.image)}/json`);
+  if (image.status === 404) {
+    const pulled = await engineRequest(engine, "POST", `/images/create?fromImage=${encodeURIComponent(settings.image)}`);
+    const error = pulled.status === 200 ? streamError(pulled.body) : engineMessage(pulled);
+    if (error !== null) {
+      throw new Refusal(502, `sand: the BuildKit builder of the sandbox needs the image ${settings.image}, and the engine cannot pull it: ${error}`);
+    }
+  } else if (image.status !== 200) throw failed("the engine did not answer", image);
+
+  const volume = await engineRequest(engine, "POST", "/volumes/create", { Name: name, Labels: { [LABEL_BUILDER]: scope.sandbox } });
+  if (volume.status >= 300) throw failed("the volume cannot be made", volume);
+  const made = await engineRequest(engine, "POST", `/containers/create?name=${encodeURIComponent(name)}`, body);
+  if (made.status >= 300) throw failed("the container cannot be made", made);
+  const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
+  if (started.status >= 300 && started.status !== 304) throw failed("the start failed", started);
+}
+
+/** The inspect answer of the builder: the name that the agent gave. */
+function builderAnswer(answer: Json): Json {
+  return { ...answer, Name: `/${BUILDER_NAME}` };
 }
 
 function notFound(kind: string, ref: string, scope: BrokerScope): Refusal {
@@ -1450,10 +1580,12 @@ interface PortsState {
   listeners: Set<() => void>;
   /** The creates go one at a time: two random ports must not be the same. */
   queue: Promise<unknown>;
+  /** The checks of the builder go one at a time (ensureBuilder). */
+  builderQueue: Promise<unknown>;
 }
 
 function newPortsState(): PortsState {
-  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve() };
+  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve(), builderQueue: Promise.resolve() };
 }
 
 function notifyPorts(state: PortsState): void {
@@ -1580,6 +1712,51 @@ async function readsStdin(options: BrokerOptions, url: URL): Promise<boolean> {
   return (JSON.parse(found.body.toString()) as Json).OpenStdin !== false;
 }
 
+/**
+ * `docker load`: the archive goes to the engine through LoadRewriter (the names of the sandbox), with chunked transfer
+ * encoding (its size changes). A refused archive ends the stream before its end: the engine loads nothing, and the
+ * client gets the refusal (or, after the engine answered, a closed connection).
+ */
+function loadRoute(options: BrokerOptions, plan: RequestPlan, incoming: IncomingHead, client: HalfOpenSocket): void {
+  const { scope, engine } = options;
+  const headers = incoming.headers.filter((header) => !/^(content-length|transfer-encoding|connection|expect):/i.test(header));
+  headers.push("Transfer-Encoding: chunked", "Connection: close");
+  const body = incoming.chunked ? new ChunkedBody() : new LengthBody(incoming.length);
+  const rewriter = new LoadRewriter(scope.sandbox);
+  const encoder = new ChunkEncoder();
+  const upstream = openEngineStream(engine);
+  const names = new NamespaceStream(scope.sandbox);
+  let answered = false;
+  let failed = false;
+  upstream.write(`${plan.method} ${plan.target} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
+  body.pipe(rewriter).pipe(encoder).pipe(upstream);
+  upstream.pipe(names).pipe(client);
+  names.once("data", () => (answered = true));
+  const close = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  const refuse = (error: Error) => {
+    if (failed) return;
+    failed = true;
+    encoder.unpipe(upstream);
+    upstream.unpipe(names);
+    upstream.destroy();
+    if (answered || client.destroyed) return client.destroy();
+    if (error instanceof LoadRefusal) sendError(client, 403, `sand: docker load: ${error.message}`);
+    else sendError(client, 500, `sand broker: ${error.message}`);
+  };
+  body.on("error", refuse);
+  rewriter.on("error", refuse);
+  upstream.on("error", close);
+  names.on("error", close);
+  client.on("error", close);
+  client.on("close", () => upstream.destroy());
+  if (incoming.rest.length > 0) body.write(incoming.rest);
+  client.pipe(body);
+  client.resume();
+}
+
 async function handle(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, scoped = false): Promise<void> {
   const { scope, engine } = options;
   const incoming = await readHead(client);
@@ -1602,6 +1779,17 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
   for (const { kind, ref } of plan.owned) {
     if (!(await isOwned(options, kind, ref))) throw notFound(kind, ref, scope);
   }
+  if (plan.builder === "inspect" || plan.builder === "exec") {
+    const ready = state.builderQueue.then(() => ensureBuilder(engine, scope));
+    state.builderQueue = ready.catch(() => {});
+    await ready;
+    const answer = await engineRequest(engine, plan.method, plan.target, plan.body, incoming.headers);
+    if (plan.builder === "inspect" && answer.status === 200) {
+      return send(client, answer.status, answer.headers, Buffer.from(JSON.stringify(builderAnswer(JSON.parse(answer.body.toString()) as Json))));
+    }
+    return send(client, answer.status, answer.headers, answer.body);
+  }
+  if (plan.load) return loadRoute(options, plan, incoming, client);
   if (plan.container) {
     const container = plan.container;
     await prepareContainer(options, container);
@@ -1658,7 +1846,7 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
     client.resume();
   }
   // The JSON messages of a build, a pull, a push, the events: the names of the namespace go (images.ts).
-  const names = !upgrade && streamsImageNames(url.pathname.replace(/^\/v[\d.]+(?=\/)/, "")) ? new NamespaceStream(scope.sandbox) : null;
+  const names = !upgrade && streamsImageNames(url.pathname.replace(/^\/v[\d.]+(?=\/)/, "")) ? new NamespaceStream(scope.sandbox, /^(\/v[\d.]+)?\/events$/.test(url.pathname) ? ownEvent(scope.sandbox, LABEL_BROKER) : undefined) : null;
   (names ? upstream.pipe(names) : upstream).pipe(client);
   const close = () => {
     client.destroy();
@@ -1760,6 +1948,10 @@ export function scopeFromEnvironment(env: Record<string, string | undefined>): B
     ...(env.SAND_BROKER_EGRESS === "closed" ? { closed: true } : {}),
     ...(env.SAND_BROKER_PORT_RANGE ? { portRange: portRange(env.SAND_BROKER_PORT_RANGE) } : {}),
     ...(env.SAND_BROKER_BIND_REFUSAL ? { bindRefusal: env.SAND_BROKER_BIND_REFUSAL } : {}),
+    builder: {
+      image: env.SAND_BROKER_BUILDKIT_IMAGE || DEFAULT_BUILDER.image,
+      keepMb: env.SAND_BROKER_BUILDKIT_KEEP_MB ? Number(env.SAND_BROKER_BUILDKIT_KEEP_MB) : DEFAULT_BUILDER.keepMb,
+    },
     ...(env.SAND_BROKER_SOCKET_VOLUME
       ? {
           socket: {

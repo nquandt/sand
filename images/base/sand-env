@@ -45,6 +45,14 @@ done
 export PATH
 unset sand_dir sand_mise_data
 
+# BuildKit (docs/docker-design.md, "BuildKit in a sandbox"): the builds go to the builder of the sandbox, the buildx
+# builder "sand" (the remote driver; the broker runs the builder sand-builder). Made once, in the home folder (/state).
+if [ -n "${DOCKER_HOST:-}" ] && [ -x /usr/local/lib/docker/cli-plugins/docker-buildx ] \
+  && [ ! -e "${DOCKER_CONFIG:-${HOME:-/state/home}/.docker}/buildx/instances/sand" ]; then
+  docker buildx create --name sand --driver remote --driver-opt default-load=true docker-container://sand-builder >/dev/null 2>&1 \
+    && docker buildx use --global sand >/dev/null 2>&1
+fi
+
 # mise trusts the config files of the repositories in /workspace (the agent cloned them).
 # The image sets these too; a value that is already set stays.
 if [ -z "${MISE_TRUSTED_CONFIG_PATHS:-}" ]; then
