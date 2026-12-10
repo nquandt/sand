@@ -61,10 +61,12 @@ applies this policy:
 | A volume mount of an existing volume | The volume must have the label of the sandbox, the `local` driver and no driver options (an older broker let options in: a bind of a host path, an NFS share). Else refuse. |
 | `POST /networks/create` | Only the `bridge` driver, `Scope` `local`, and the options `com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc` and `com.docker.network.container_iface_prefix`. Refuse each other option (`bridge.name`, the host binding address, IP masquerade, the gateway mode, trusted host interfaces), an IPAM driver, IPAM options or a fixed subnet, `ConfigFrom`, `ConfigOnly`, `Ingress` and `Attachable`. `Internal` is always `true`, whatever the agent sends. |
 | `/swarm`, `/services`, `/nodes`, `/secrets`, `/configs`, `/plugins` | Refuse. |
-| `/build` | The classic builder only: refuse `version=2`, `allow` (entitlements), `cgroupparent` and the host network. The steps run on the sandbox network with the proxy variables. Each tag `t` goes into the namespace of the sandbox (see "Image names"). The image gets the labels of the sandbox. |
-| `/grpc`, `/session` (BuildKit, buildx) | Refuse in each sandbox: the broker cannot read a BuildKit request. The engine of the Docker host also denies the entitlements `network.host` and `security.insecure` (`/etc/docker/daemon.json`). |
-| `POST /build/prune` | Refuse: the build cache is of the whole engine and has no sandbox labels, so no filter scopes it. |
-| `POST /images/load` | Refuse: an archive names its own images, which the broker cannot read before the engine writes them. |
+| `/build` | The classic builder of the engine only (`DOCKER_BUILDKIT=0`): refuse `version=2`, `allow` (entitlements), `cgroupparent` and the host network. The steps run on the sandbox network with the proxy variables. Each tag `t` goes into the namespace of the sandbox (see "Image names"). The image gets the labels of the sandbox. A BuildKit build goes to the builder of the sandbox (next rows). |
+| `/grpc`, `/session` (the BuildKit of the engine) | Refuse in each sandbox: the broker cannot read a BuildKit request, and the cache of the engine is shared. The message names the builder `sand`. The engine of the Docker host also denies the entitlements `network.host` and `security.insecure` (`/etc/docker/daemon.json`). |
+| `/containers/sand-builder/...` (the BuildKit builder of the sandbox) | The broker makes the builder `sand-builder-<id>` at the first use (`src/docker-broker/builder.ts`, "BuildKit in a sandbox"). Only an inspect, the logs, and an exec of exactly `buildctl dial-stdio` (the buildx remote driver). Refuse each other request on it, and a container named `sand-builder`. |
+| `POST /build/prune` | Refuse: the build cache of the engine is of all the sandboxes and has no sandbox labels. `docker buildx prune` prunes the cache of the builder of the sandbox. |
+| `POST /images/load` | The archive goes through a tar rewriter (`src/docker-broker/load.ts`): the names in `manifest.json` and `index.json` go into the namespace of the sandbox, `repositories` goes. Refuse a compressed archive, a link or a second copy of a name file, an absolute path or `..`, a sparse file, and a name under `sand.invalid`. |
+| `GET /events` | The label filter of the sandbox, and each event is checked again: only an event whose actor has the label `sand.broker=<id>`. `GET /system/df` is refused (it lists all the objects of the engine). |
 | `/images/...`, `/commit` | Images are a shared cache, but a name that a sandbox writes (a build tag, `docker tag`, `docker commit`, `docker import`) goes into its namespace `sand.invalid/<id>/`, and a name that it reads (run, inspect, tag source, save, push, remove) is of its namespace first. A pull writes the shared name, from the registry. A run of a shared name with the label of another sandbox (an older broker wrote it), a push of an image of the namespace, and each name under `sand.invalid` are refused. `DELETE /images/<name>`: an image of the namespace, or a shared name with the label of the sandbox; `POST /images/prune` gets the label filter. |
 
 Each request: the broker reads the path as the engine decodes it (an encoded slash outside an image name, or a dot
@@ -175,7 +177,8 @@ What is built (base image recipe 17, `src/backends/docker.ts`, `src/docker-broke
   and 2048 processes.
 - **The egress.** The containers of the agent get the proxy variables of the sandbox (not its certificate paths: the
   proxy does not read the requests to other hosts). `NO_PROXY` of the sandbox has `sand-docker`.
-- **Builds.** The image has no buildx, so `docker build` and `docker compose build` use the classic builder. The
+- **Builds.** (Since recipe 27 a build uses BuildKit in the builder of the sandbox: see "BuildKit in a sandbox". The
+  text below is the decision of slice 2.) The image has no buildx, so `docker build` and `docker compose build` use the classic builder. The
   broker runs the steps of a classic build on the sandbox network, with the proxy variables as build arguments. The
   broker refuses BuildKit (`version=2`, `/grpc`, `/session`) in each sandbox (recipe 25; before, only a sandbox whose
   egress is not open): its steps run on the network of the engine, and its requests (entitlements, cache, outputs) go
