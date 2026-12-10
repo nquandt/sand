@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { brokerSettings } from "../src/backends/docker.ts";
 import { builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 
+/** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
+const MITM_HOST = "auth.docker.io";
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const enabled = process.env.SAND_TEST_BUILDKIT === "1" && process.platform === "linux";
 const root = join(import.meta.dir, "..");
@@ -22,7 +24,7 @@ const root = join(import.meta.dir, "..");
 const ALPINE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
 const BUN = "oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0";
 /** The hosts that the egress of sandbox A lets out (allow-list): Docker Hub, and the packages of Alpine. */
-const ALLOW_HOSTS = ["registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com", "dl-cdn.alpinelinux.org"];
+const ALLOW_HOSTS = ["registry-1.docker.io", "auth.docker.io", "production.cloudfront.docker.com", "dl-cdn.alpinelinux.org"];
 
 interface Result {
   code: number;
@@ -70,6 +72,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   const networkB = `sand-${id}-b`;
   const proxyName = `sand-${id}-proxy`;
   let dir = "";
+  let proxyCa = "";
   const brokers: Bun.Subprocess[] = [];
   /** The environment of the docker CLI of each sandbox: its HOME (with ~/.docker) and DOCKER_HOST. */
   const client: Record<"a" | "b", Record<string, string>> = { a: {}, b: {} };
@@ -77,7 +80,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     run(["docker", ...args], { ...client[sandbox], ...extra }, cwd);
 
   /** Start a broker process for a sandbox (the settings of the Docker backend), on a Unix socket; wait for its line. */
-  async function startBroker(sandbox: string, network: string, env: Record<string, string>, closed: boolean): Promise<string> {
+  async function startBroker(sandbox: string, network: string, env: Record<string, string>, closed: boolean, ca?: string): Promise<string> {
     const socket = join(dir, `${sandbox}.sock`);
     const child = Bun.spawn(["bun", join(root, "src/docker-broker/broker.ts")], {
       env: {
@@ -90,6 +93,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         SAND_BROKER_EGRESS: closed ? "closed" : "open",
         SAND_BROKER_CPUS: "2",
         SAND_BROKER_MEMORY_MB: "2048",
+        ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
       },
       stdout: "pipe",
       stderr: "inherit",
@@ -111,7 +115,11 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // openssl (the base image has it; this image gets it first).
     const proxyDir = join(dir, "proxy");
     mkdirSync(proxyDir);
-    writeFileSync(join(proxyDir, "rules.json"), JSON.stringify({ forwardHeaders: { host: "x-sand-forward-host", target: "x-sand-forward-target" }, rules: [] }));
+    // A rule on auth.docker.io (a harmless header): the proxy reads its HTTPS requests with its authority, as it does
+    // for a host with credentials (a package feed). The pulls of buildkitd get their tokens there: they work only if
+    // the builder trusts the authority of the sandbox (SAND_BROKER_BUILDKIT_CA).
+    const rules = [{ host: MITM_HOST, scheme: "https", headers: { "x-sand-test": "buildkit" } }];
+    writeFileSync(join(proxyDir, "rules.json"), JSON.stringify({ forwardHeaders: { host: "x-sand-forward-host", target: "x-sand-forward-target" }, rules }));
     const created = await engine([
       "create", "--name", proxyName, "--label", "sand.test=buildkit", "--network", "bridge",
       "-v", `${join(root, "src/proxy/proxy.ts")}:/app/proxy.ts:ro`, "-v", `${proxyDir}:/proxy`,
@@ -130,7 +138,11 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
 
     // The brokers, with the proxy variables of the Docker backend (brokerSettings) for sandbox A.
     const settingsA = brokerSettings(sandboxA, 1, {}, { mode: "allow-list", allowHosts: ALLOW_HOSTS }, true);
-    const hostA = await startBroker(sandboxA, networkA, settingsA.env, true);
+    // The authority of the proxy, as the Docker backend gives it to the broker (brokerRunArgs).
+    const authority = await engine(["exec", proxyName, "cat", "/proxy/ca.crt"]);
+    expect(authority.out).toContain("BEGIN CERTIFICATE");
+    proxyCa = `${authority.out}\n`;
+    const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa);
     const hostB = await startBroker(sandboxB, networkB, {}, false);
     for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}]] as ["a" | "b", string, Record<string, string>][]) {
       const home = join(dir, `home-${key}`);
@@ -182,6 +194,16 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       "egress-direct/Dockerfile": `FROM ${ALPINE}\nRUN env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY wget -q -T 20 -O- http://93.184.215.14/\n`,
       "insecure/Dockerfile": `FROM ${ALPINE}\nRUN --security=insecure true\n`,
       "plain/Dockerfile": `FROM ${ALPINE}\nRUN echo plain > /plain\n`,
+      // A step to a host that the proxy reads (MITM_HOST): it trusts the authority of the sandbox only with the secret
+      // sand-ca (the CA bundle of the sandbox), the line of docs/docker-design.md ("The certificate authority in a step").
+      "ca-step/Dockerfile": [
+        `FROM ${ALPINE}`,
+        "RUN apk add --no-cache curl >/dev/null",
+        "RUN --mount=type=secret,id=sand-ca \\",
+        "    if [ -f /run/secrets/sand-ca ]; then export SSL_CERT_FILE=/run/secrets/sand-ca NODE_EXTRA_CA_CERTS=/run/secrets/sand-ca; fi; \\",
+        `    curl -fsS -o /dev/null "https://${MITM_HOST}/token?service=registry.docker.io&scope=repository:library/alpine:pull" && echo ca-step-ok`,
+        "",
+      ].join("\n"),
     };
     for (const [path, body] of Object.entries(files)) {
       mkdirSync(join(dir, path, ".."), { recursive: true });
@@ -212,6 +234,13 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   test("/etc/sand-env makes the builder sand and uses it: no output, and no connection to the builder", async () => {
     const env = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.a);
     expect(env).toEqual({ code: 0, out: "", err: "" });
+    // The shell gets BUILDX_BUILDER=sand: `docker build` (the Docker CLI hands it to buildx) uses the builder named by
+    // BUILDX_BUILDER, else the builder of the Docker context ("default"), not the global builder of `buildx use`.
+    for (const key of ["a", "b"] as const) {
+      const shell = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")} && printf %s "$BUILDX_BUILDER"`], client[key]);
+      expect(shell).toEqual({ code: 0, out: "sand", err: "" });
+      client[key].BUILDX_BUILDER = shell.out;
+    }
     const instance = join(client.a.HOME!, ".docker", "buildx", "instances", "sand");
     expect(existsSync(instance)).toBe(true);
     expect(readFileSync(instance, "utf8")).toContain("docker-container://sand-builder");
@@ -220,21 +249,6 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // Sandbox B gets the same.
     expect(await run(["sh", "-c", `. ${join(root, "images/base/sand-env")}`], client.b)).toEqual({ code: 0, out: "", err: "" });
   }, 60_000);
-
-  test("DEBUG", async () => {
-    const cases: [string[], Record<string, string>][] = [
-      [["buildx", "ls"], {}],
-      [["buildx", "build", "--progress", "plain", "."], {}],
-      [["build", "--progress", "plain", "."], {}],
-      [["build", "--progress", "plain", "."], { BUILDX_BUILDER: "sand" }],
-    ];
-    for (const [args, extra] of cases) {
-      const r = await run(["docker", "--debug", ...args], { ...client.a, ...extra }, join(dir, "plain"));
-      const err = r.err.split("\n").filter((l) => !/unimplemented call|commandconn: starting/.test(l)).slice(0, 25).join("\n");
-      console.log(`== docker ${args.join(" ")} ${JSON.stringify(extra)}: ${r.code}\n${r.out}\n${err}`);
-    }
-    console.log(await run(["sh", "-c", "docker version; cat $HOME/.docker/config.json; ls -la $HOME/.docker $HOME/.docker/buildx; cat $HOME/.docker/buildx/current"], client.a));
-  }, 300_000);
 
   test("docker build: a cache mount, a heredoc, COPY --link and stages; docker images shows the short name; docker run", async () => {
     const built = await docker("a", ["build", "--progress", "plain", "-t", `bk-features-${id}`, "."], join(dir, "features"));
@@ -294,6 +308,22 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(refused.err).toContain("403");
     const direct = await docker("a", ["build", "--progress", "plain", "."], join(dir, "egress-direct"));
     expect(direct.code).not.toBe(0);
+  }, 600_000);
+
+  test("the authority of the sandbox: buildkitd trusts it for its pulls; a step trusts it with the secret sand-ca", async () => {
+    // The pulls of the builds above got their tokens from MITM_HOST through the proxy: buildkitd trusted the authority.
+    const file = await engine(["exec", builderName(sandboxA), "cat", "/etc/ssl/certs/sand-ca.crt"]);
+    expect(file.out).toBe(proxyCa.trim());
+    // A step with no secret: the proxy's certificate is not trusted.
+    const plain = await docker("a", ["build", "--progress", "plain", "."], join(dir, "ca-step"));
+    expect(plain.code).not.toBe(0);
+    expect(plain.err).toMatch(/certificate/i);
+    // With the secret: the CA bundle of the sandbox (the system list with the authority, as the Docker backend makes it).
+    const bundle = join(dir, "ca-bundle.crt");
+    writeFileSync(bundle, `${readFileSync("/etc/ssl/certs/ca-certificates.crt", "utf8")}\n${proxyCa}`);
+    const trusted = await docker("a", ["build", "--progress", "plain", "--secret", `id=sand-ca,src=${bundle}`, "."], join(dir, "ca-step"));
+    expect(trusted.code, trusted.err).toBe(0);
+    expect(trusted.err).toContain("ca-step-ok");
   }, 600_000);
 
   test("refused: an insecure step, the host network, a privileged builder, the BuildKit and the classic host network of the engine", async () => {

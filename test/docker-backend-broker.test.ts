@@ -58,6 +58,11 @@ describe("docker backend: the broker settings", () => {
     expect(socketVolumeName("sbx_1", 2).startsWith("sand-sbx_1-")).toBe(false);
     expect(pairs("--cap-drop")).toEqual(["ALL"]);
     expect(pairs("--security-opt")).toEqual(["no-new-privileges"]);
+    // The authority of the proxy, for the BuildKit builder: only when there is one.
+    expect(pairs("--env").some((pair) => pair.startsWith("SAND_BROKER_BUILDKIT_CA="))).toBe(false);
+    const ca = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----\n";
+    const withCa = brokerRunArgs("sbx_1", 2, settings, "sand-base:17", "/var/run/docker.sock", ca);
+    expect(withCa.flatMap((arg, i) => (arg === "--env" ? [withCa[i + 1]!] : []))).toContain(`SAND_BROKER_BUILDKIT_CA=${ca}`);
     expect(pairs("--restart")).toEqual(["unless-stopped"]);
     expect(pairs("--memory")).toEqual(["256m"]);
     expect(args).toContain("--read-only");

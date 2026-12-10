@@ -393,7 +393,10 @@ describe("docker broker: settings", () => {
     const custom = scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_IMAGE: "registry.example/buildkit@sha256:1", SAND_BROKER_BUILDKIT_KEEP_MB: "500" });
     expect(custom.builder).toEqual({ image: "registry.example/buildkit@sha256:1", keepMb: 500 });
     expect(scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_APPARMOR: "site-builder" }).builder).toEqual({ ...DEFAULT_BUILDER, apparmor: "site-builder" });
-    expect(scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_APPARMOR: "site-builder" }).builder).toEqual({ ...DEFAULT_BUILDER, apparmor: "site-builder" });
+    const ca = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----\n";
+    expect(scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_CA: ca }).builder).toEqual({ ...DEFAULT_BUILDER, ca });
+    // Not a certificate: no file in the builder.
+    expect(scopeFromEnvironment({ SAND_BROKER_SANDBOX: "x", SAND_BROKER_NETWORK: "n", SAND_BROKER_BUILDKIT_CA: "x" }).builder).toEqual(DEFAULT_BUILDER);
     expect(engineAddress(undefined)).toEqual({ path: "/var/run/docker.sock" });
     expect(engineAddress("tcp://h:2375")).toEqual({ host: "h", port: 2375 });
     expect(engineAddress("unix:///x.sock")).toEqual({ path: "/x.sock" });

@@ -56,6 +56,11 @@ if [ -n "${DOCKER_HOST:-}" ] && [ -x /usr/local/lib/docker/cli-plugins/docker-bu
     > "$sand_buildx/instances/sand" 2>/dev/null \
     && printf '{"Key":"%s","Name":"sand","Global":true}' "$DOCKER_HOST" > "$sand_buildx/current" 2>/dev/null
 fi
+# `docker build` (the Docker CLI hands it to buildx) takes the builder of BUILDX_BUILDER, else the builder of the Docker
+# context ("default", the BuildKit of the engine, which the broker refuses), not the one of `docker buildx use`.
+if [ -z "${BUILDX_BUILDER:-}" ] && [ -n "${DOCKER_HOST:-}" ] && [ -e "$sand_buildx/instances/sand" ]; then
+  export BUILDX_BUILDER=sand
+fi
 unset sand_buildx
 
 # mise trusts the config files of the repositories in /workspace (the agent cloned them).

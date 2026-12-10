@@ -137,6 +137,12 @@ describe("the bridge program (dial.ts)", () => {
       SAND_BROKER_MEMORY_MB: "1024",
     });
     expect(env.SAND_BROKER_WORKSPACE_VOLUME).toBeUndefined();
+    // The authority of the egress proxy of the platform, if the Docker host has it: the BuildKit builder trusts it.
+    expect(env.SAND_BROKER_BUILDKIT_CA).toBeUndefined();
+    const ca = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----\n";
+    const withCa = brokerEnvironment(settingsFrom({}), { port: 2375, sandbox: "sbx_1", egress: "deny" }, undefined, ca);
+    expect(withCa.SAND_BROKER_BUILDKIT_CA).toBe(ca);
+    expect(scopeFromEnvironment(withCa).builder?.ca).toBe(ca);
     const scope = scopeFromEnvironment(env);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Binds: ["/workspace/app:/app"] } })).toThrow(BIND_REFUSAL);
     expect(() => planContainer(scope, { Image: "x", HostConfig: { Mounts: [{ Type: "bind", Source: "/workspace", Target: "/w" }] } })).toThrow(BIND_REFUSAL);

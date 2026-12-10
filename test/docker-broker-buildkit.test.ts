@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Readable } from "node:stream";
 import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, startBroker, streamError } from "../src/docker-broker/broker.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_NAME, BUILDKIT_IMAGE, builderAppArmor, builderContainer, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_IMAGE, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
@@ -202,6 +202,36 @@ describe("BuildKit: the builder container", () => {
     expect(config(builderContainer({ ...scope, network: "sand-box-g2" }, DEFAULT_BUILDER, null))).not.toBe(base);
     expect(config(builderContainer({ ...scope, memoryBytes: 1 }, DEFAULT_BUILDER, null))).not.toBe(base);
     expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, image: "x@sha256:1" }, null))).not.toBe(base);
+    // The certificate authority is a file of the container (not in the body): a new one makes the builder again.
+    const ca = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----\n";
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).not.toBe(base);
+    expect(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null))).toBe(config(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null)));
+    expect(builderContainer(scope, { ...DEFAULT_BUILDER, ca }, null).Env).toEqual(builderContainer(scope, DEFAULT_BUILDER, null).Env);
+  });
+
+  test("the certificate authority of the sandbox: a tar archive with one file for /etc/ssl/certs", () => {
+    const pem = "-----BEGIN CERTIFICATE-----\nMIIBsand\n-----END CERTIFICATE-----";
+    expect(isCertificate(pem)).toBe(true);
+    expect(isCertificate("not a certificate")).toBe(false);
+    expect(BUILDER_CA_DIR).toBe("/etc/ssl/certs");
+    const archive = certificateArchive(pem);
+    expect(archive.length % 512).toBe(0);
+    const text = (offset: number, length: number) => archive.subarray(offset, offset + length).toString("ascii").replace(/\0.*$/s, "");
+    expect(text(0, 100)).toBe(BUILDER_CA_FILE);
+    expect(Number.parseInt(text(100, 8), 8)).toBe(0o644);
+    expect(Number.parseInt(text(108, 8), 8)).toBe(0);
+    const size = Number.parseInt(text(124, 12), 8);
+    expect(size).toBe(pem.length + 1);
+    expect(text(156, 1)).toBe("0");
+    expect(text(257, 6)).toBe("ustar");
+    // The checksum: the sum of the header bytes, with its own field as spaces.
+    const header = Buffer.from(archive.subarray(0, 512));
+    const stored = Number.parseInt(text(148, 8).trim(), 8);
+    header.fill(" ", 148, 156);
+    expect(stored).toBe(header.reduce((sum, byte) => sum + byte, 0));
+    expect(archive.subarray(512, 512 + size).toString()).toBe(`${pem}\n`);
+    // Then the end: two blocks of zeros.
+    expect(archive.subarray(archive.length - 1024).every((byte) => byte === 0)).toBe(true);
   });
 
   test("the seccomp profile: the default of the engine, mounts, and namespaces but no network namespace", () => {
