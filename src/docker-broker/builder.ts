@@ -13,7 +13,9 @@
  *   engine and the calls of the user, mount and network namespaces of rootless BuildKit (a new network namespace is
  *   empty: `RUN --network=none` and the `# syntax=` frontends);
  * - buildkitd with no insecure entitlements (it refuses `security.insecure` and `network.host`), and a garbage
- *   collection cap for its cache, in the volume `sand-builder-<sandbox>`.
+ *   collection cap for its cache, in the volume `sand-builder-<sandbox>`;
+ * - the local registry of the sandbox (registry.ts) as the first mirror of the registry hosts of `REGISTRY_MIRRORS`
+ *   (a buildkitd.toml), so that `FROM <an image of this sandbox>` resolves as on a laptop.
  *
  * The file uses only the built-in modules and seccomp-default.ts, thus it compiles with broker.ts.
  */
@@ -132,6 +134,58 @@ export interface BuilderSettings {
    * (the file BUILDER_CA_DIR/BUILDER_CA_FILE: Go reads each file of /etc/ssl/certs).
    */
   ca?: string;
+  /**
+   * The address (`<host>:<port>`, plain HTTP) of the local registry of the sandbox as the builder reaches it
+   * (registry.ts; SAND_BROKER_REGISTRY_LISTEN): buildkitd asks it first for each name of the hosts of
+   * REGISTRY_MIRRORS, then the registry of the name. Not set: no local registry (a broker with no setting).
+   */
+  registry?: string;
+}
+
+/**
+ * The registry hosts whose names the local registry of the sandbox serves first (buildkitd.toml has one mirror entry
+ * per host: it has no wildcard). docker.io covers the short names (`mybase`, `myorg/app:1`).
+ */
+export const REGISTRY_MIRRORS = ["docker.io", "ghcr.io", "mcr.microsoft.com", "quay.io", "gcr.io", "public.ecr.aws", "registry.k8s.io", "localhost", "localhost:5000"];
+
+/** The folder and the file of the configuration of buildkitd in the builder (builderConfig). */
+export const BUILDER_CONFIG_DIR = "/etc";
+export const BUILDER_CONFIG_FILE = "sand-buildkitd.toml";
+
+/**
+ * The buildkitd.toml of the builder: the local registry of the sandbox (`address`, plain HTTP) as the first mirror of
+ * each host of REGISTRY_MIRRORS. buildkitd asks the mirror, then the host itself: a 404 (or no answer) of the mirror
+ * goes on to the host.
+ */
+export function builderConfig(address: string): string {
+  const lines = ["# sand: the local registry of the sandbox (docs/docker-design.md, \"The local registry of the sandbox\")."];
+  for (const host of REGISTRY_MIRRORS) lines.push(`[registry."${host}"]`, `  mirrors = ["${address}"]`, "");
+  lines.push(`[registry."${address}"]`, "  http = true", "");
+  return lines.join("\n");
+}
+
+/** The host of an address `<host>:<port>` (an IPv6 address in brackets loses them). */
+function hostOf(address: string): string {
+  const bracket = /^\[([^\]]+)\](:\d+)?$/.exec(address);
+  if (bracket) return bracket[1]!;
+  return address.replace(/:\d+$/, "");
+}
+
+/**
+ * The environment of the builder: the variables of the sandbox, and the host of the local registry in NO_PROXY and
+ * no_proxy when the sandbox has a proxy (buildkitd goes to the local registry directly, not through the egress proxy).
+ */
+export function builderEnvironment(env: Record<string, string>, registry?: string): Record<string, string> {
+  const proxied = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"].some((key) => env[key]);
+  if (!registry || !proxied) return env;
+  const host = hostOf(registry);
+  const out = { ...env };
+  for (const key of ["NO_PROXY", "no_proxy"]) {
+    const list = (out[key] ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+    if (!list.includes(host)) list.push(host);
+    out[key] = list.join(",");
+  }
+  return out;
 }
 
 /** The folder and the file of the certificate authority of the sandbox in the builder (certificateArchive). */
@@ -148,11 +202,16 @@ export function isCertificate(text: string): boolean {
  * broker puts it in BUILDER_CA_DIR of the builder container before its start (PUT /containers/{id}/archive).
  */
 export function certificateArchive(pem: string): Buffer {
-  const content = Buffer.from(pem.endsWith("\n") ? pem : `${pem}\n`);
+  return fileArchive(BUILDER_CA_FILE, pem.endsWith("\n") ? pem : `${pem}\n`);
+}
+
+/** A tar archive (ustar) with one file `name` (no folder), mode 0644, owned by root. */
+export function fileArchive(name: string, text: string): Buffer {
+  const content = Buffer.from(text);
   const header = Buffer.alloc(512);
   const field = (offset: number, length: number, value: string) => header.write(value, offset, length, "ascii");
   const octal = (offset: number, length: number, value: number) => field(offset, length, `${value.toString(8).padStart(length - 1, "0")}\0`);
-  field(0, 100, BUILDER_CA_FILE);
+  field(0, 100, name);
   octal(100, 8, 0o644);
   octal(108, 8, 0);
   octal(116, 8, 0);
@@ -252,8 +311,11 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
   const body: Record<string, unknown> = {
     Image: settings.image,
     Entrypoint: BUILDER_ENTRYPOINT,
-    Cmd: ["--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", `--oci-worker-gc-keepstorage=${reserved},0,${settings.keepMb}`],
-    Env: Object.entries(scope.env).map(([name, value]) => `${name}=${value}`),
+    Cmd: [
+      "--oci-worker-no-process-sandbox", "--oci-worker-net=host", "--oci-worker-gc", `--oci-worker-gc-keepstorage=${reserved},0,${settings.keepMb}`,
+      ...(settings.registry ? [`--config=${BUILDER_CONFIG_DIR}/${BUILDER_CONFIG_FILE}`] : []),
+    ],
+    Env: Object.entries(builderEnvironment(scope.env, settings.registry)).map(([name, value]) => `${name}=${value}`),
     HostConfig: {
       NetworkMode: scope.network,
       NanoCpus: scope.nanoCpus,
@@ -264,10 +326,11 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
       Mounts: [{ Type: "volume", Source: builderName(scope.sandbox), Target: BUILDKIT_STATE }],
     },
   };
-  // The certificate authority goes in a file of the container (ensureBuilder), not in the body: its hash is here.
+  // The certificate authority and buildkitd.toml go in files of the container (ensureBuilder), not in the body: their
+  // hashes are here.
   // The image counts by its content: a mirror and its Docker Hub source (the same digest) are the same settings.
   const content = { ...body, Image: imageDigest(settings.image) ?? settings.image };
-  const config = createHash("sha256").update(JSON.stringify(content)).update(settings.ca ?? "").digest("hex").slice(0, 32);
+  const config = createHash("sha256").update(JSON.stringify(content)).update(settings.ca ?? "").update(settings.registry ? `\0${builderConfig(settings.registry)}` : "").digest("hex").slice(0, 32);
   body.Labels = { [LABEL_BUILDER]: scope.sandbox, [LABEL_BUILDER_CONFIG]: config };
   return body;
 }

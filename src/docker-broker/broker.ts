@@ -29,13 +29,15 @@
  *   cannot run, the broker answers that exec itself with a gRPC error that buildx prints (dial-error.ts). The image of
  *   the builder is not in the image list of the sandbox.
  * - `docker load`: the names of the archive go into the namespace of the sandbox on the way (load.ts).
+ * - The local registry of the sandbox (registry.ts): a read-only registry for the builder only, of the images of the
+ *   namespace of the sandbox; the builder asks it first, so `FROM <an image built or tagged here>` works.
  * - The events are of the sandbox only: the label filter of the engine, and each event is checked again.
  * - Images are of the whole engine. A name that the sandbox writes (build, tag, commit, import) goes into the namespace
  *   of the sandbox, and a name that it reads is of its namespace first (images.ts): no sandbox can put an image under
  *   a name that another sandbox runs.
  *
- * The file uses only Bun, the built-in modules, names.ts, images.ts, builder.ts (with seccomp-default.ts), load.ts and
- * dial-error.ts,
+ * The file uses only Bun, the built-in modules, names.ts, images.ts, builder.ts (with seccomp-default.ts), load.ts,
+ * registry.ts and dial-error.ts,
  * thus it compiles with no other file of sand.
  *
  * Settings (environment):
@@ -61,6 +63,12 @@
  *   that restricts unprivileged user namespaces, else `unconfined`; builder.ts).
  * - SAND_BROKER_BUILDKIT_CA: optional, the certificate authority (PEM) of the egress proxy of the sandbox: the builder
  *   trusts it for its pulls.
+ * - SAND_BROKER_REGISTRY_LISTEN: optional, the local registry of the sandbox (registry.ts): "<port>" (all addresses),
+ *   "<host>:<port>" or "gateway:<port>" (the gateway of the sandbox network). The builder has it as its first mirror, so
+ *   `FROM <an image of this sandbox>` works. Not set: no local registry.
+ * - SAND_BROKER_REGISTRY_ADDRESS: the address of the local registry for the builder ("<host>:<port>"; required with
+ *   "<port>"; default the listen address). SAND_BROKER_REGISTRY_CACHE: its cache folder (default
+ *   <tmp>/sand-registry-<sandbox>). SAND_BROKER_REGISTRY_CACHE_MB: the cap of the cache (default 8192).
  * - SAND_BROKER_PORT_RANGE: "<first>-<last>" (default 30000-32767), the host ports for a published port with no host
  *   port. The ports are in the sandbox (its own network namespace), not on the engine host.
  * - SAND_BROKER_BIND_REFUSAL: optional, the message for a bind of a path (the Azure Docker host has no workspace).
@@ -80,10 +88,12 @@ import type { Duplex } from "node:stream";
 import { connectHalfOpen, listenHalfOpen, type HalfOpenSocket } from "./half-open.ts";
 import { lookup } from "node:dns/promises";
 import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
-import { posix } from "node:path";
+import { join, posix } from "node:path";
+import { tmpdir } from "node:os";
 import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
-import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, type BuilderSettings, builderAppArmor, builderContainer, builderImages, certificateArchive, imageDigest, isBuilderImage, isCertificate, builderExec, builderName, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CONFIG_DIR, BUILDER_CONFIG_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, type BuilderSettings, builderAppArmor, builderConfig, builderContainer, builderImages, certificateArchive, imageDigest, isBuilderImage, isCertificate, builderExec, builderName, DEFAULT_BUILDER, fileArchive, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
+import { REGISTRY_CACHE_MB, startRegistry } from "./registry.ts";
 import { GrpcRefusal, stdFrame } from "./dial-error.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
@@ -1468,6 +1478,12 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     const copied = await engineRequest(engine, "PUT", target, certificateArchive(settings.ca));
     if (copied.status >= 300) throw failed("the certificate authority of the sandbox cannot be put in it", copied);
   }
+  if (settings.registry) {
+    // buildkitd.toml: the local registry of the sandbox as the first mirror (registry.ts).
+    const target = `/containers/${encodeURIComponent(name)}/archive?path=${encodeURIComponent(BUILDER_CONFIG_DIR)}`;
+    const copied = await engineRequest(engine, "PUT", target, fileArchive(BUILDER_CONFIG_FILE, builderConfig(settings.registry)));
+    if (copied.status >= 300) throw failed("the configuration of buildkitd cannot be put in it", copied);
+  }
   const started = await engineRequest(engine, "POST", `/containers/${encodeURIComponent(name)}/start`);
   if (started.status >= 300 && started.status !== 304) {
     if (apparmor === BUILDER_APPARMOR_PROFILE && !settings.apparmor) {
@@ -2145,11 +2161,32 @@ if (import.meta.main) {
     const found = await engineRequest(engine, "GET", `/networks/${encodeURIComponent(scope.network)}`);
     if (found.status === 404) await engineRequest(engine, "POST", "/networks/create", { Name: scope.network, Driver: "bridge", Labels: { [LABEL_SANDBOX]: scope.sandbox } });
   }
+  let registryLine = "";
+  if (process.env.SAND_BROKER_REGISTRY_LISTEN) {
+    // The local registry of the sandbox. With no registry the builds work as before (FROM reads the registries only).
+    try {
+      const registry = await startRegistry(
+        {
+          engine,
+          sandbox: scope.sandbox,
+          network: scope.network,
+          cacheDir: process.env.SAND_BROKER_REGISTRY_CACHE || join(tmpdir(), `sand-registry-${scope.sandbox}`),
+          cacheBytes: Number(process.env.SAND_BROKER_REGISTRY_CACHE_MB || REGISTRY_CACHE_MB) * 1024 * 1024,
+        },
+        process.env.SAND_BROKER_REGISTRY_LISTEN,
+        process.env.SAND_BROKER_REGISTRY_ADDRESS || undefined,
+      );
+      scope.builder = { ...(scope.builder ?? DEFAULT_BUILDER), registry: registry.address };
+      registryLine = `; local registry ${registry.address}`;
+    } catch (failure) {
+      console.error(`sand-docker-broker: no local registry (FROM <an image of the sandbox> does not resolve in the builder): ${(failure as Error).message}`);
+    }
+  }
   const listen = process.env.SAND_BROKER_LISTEN ?? "2375";
   const allowFrom = process.env.SAND_BROKER_ALLOW_FROM?.split(",").map((value) => value.trim()).filter(Boolean);
   const { port } = await startBroker({ scope, engine, allowFrom }, listen, process.env.SAND_BROKER_SOCKET_LISTEN || undefined).ready;
   // A stop of the container (SIGTERM) ends the broker at once: it keeps no state.
   process.on("SIGTERM", () => process.exit(0));
   // The port that it got (a listen on port 0 gets a free one).
-  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}${port !== undefined ? ` (port ${port})` : ""}`);
+  console.log(`sand-docker-broker: sandbox ${scope.sandbox} on ${listen}${port !== undefined ? ` (port ${port})` : ""}${registryLine}`);
 }

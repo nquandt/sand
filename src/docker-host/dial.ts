@@ -33,6 +33,9 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 
+/** The port of the local registry of the sandbox (REGISTRY_PORT of src/docker-broker/registry.ts; a test checks it). */
+export const REGISTRY_PORT = 5000;
+
 export const BROKER_PORT = 2375;
 /**
  * The first bytes on stdout: the caller skips each byte before them (an echo of a terminal, a message of the shell),
@@ -330,6 +333,10 @@ export function brokerEnvironment(settings: DialSettings, start: DialStart, sock
     ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
     // The mirror of the builder image (the broker falls back to Docker Hub when the engine cannot pull it).
     ...(start.buildkitImage ? { SAND_BROKER_BUILDKIT_IMAGE: start.buildkitImage } : {}),
+    // The local registry of the sandbox (src/docker-broker/registry.ts) on the gateway of the sandbox network: the
+    // builder reaches the Docker host there. Its cache is in the state folder.
+    SAND_BROKER_REGISTRY_LISTEN: `gateway:${REGISTRY_PORT}`,
+    SAND_BROKER_REGISTRY_CACHE: `${settings.state}/registry`,
     // The preloaded builder image (the base image has it): the builder needs no pull, also with the egress deny.
     ...(settings.buildkitArchive ? { SAND_BROKER_BUILDKIT_ARCHIVE: settings.buildkitArchive } : {}),
     ...(socketDir
