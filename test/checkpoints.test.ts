@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -302,6 +302,26 @@ describe("Checkpointer", () => {
     writeFileSync(join(ws, "scratch.md"), "changed\n");
     expect(await make().run()).not.toBeNull();
     expect(puts.slice(first)).toEqual([`objects/${sha("changed\n")}`]);
+  });
+
+  test("a file written again with the same size and file time names the new object", async () => {
+    // No repository: the test checks the files, and Git is not needed.
+    const ws = folder();
+    const file = join(ws, "scratch.md");
+    // One file time for both versions: a write within one tick of the clock of the kernel keeps it.
+    const tick = new Date();
+    writeFileSync(file, "notes-1\n");
+    utimesSync(file, tick, tick);
+    const api = await setup();
+    const { make } = await checkpointer(ws, api);
+    const checkpoints = make();
+    expect(await checkpoints.run()).not.toBeNull();
+    writeFileSync(file, "notes-2\n");
+    utimesSync(file, tick, tick);
+    expect(await checkpoints.run()).not.toBeNull();
+    const saved = (await sessions.latestCheckpoint(api.id))!.manifest as CheckpointManifest;
+    expect(saved.files.map((f) => [f.path, f.hash])).toEqual([["scratch.md", sha("notes-2\n")]]);
+    expect(await new Response(await api.files.read(api.id, `objects/${sha("notes-2\n")}`)).text()).toBe("notes-2\n");
   });
 
   test("without a seal key a secret file is excluded; missing_files forgets the known keys", async () => {

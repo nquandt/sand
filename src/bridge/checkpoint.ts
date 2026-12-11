@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { CheckpointExcludedReason, CheckpointFile, CheckpointManifest, CheckpointRepo } from "../contract/session.ts";
+import { type SeenStat, unchanged } from "./file-time.ts";
 import type { NativeEntry, PutFile } from "./mirror.ts";
 
 /** The folder names that the recipe setup makes again. A checkpoint skips them. */
@@ -84,9 +85,7 @@ export interface CheckpointResult {
   at: string;
 }
 
-interface FileCache {
-  size: number;
-  mtimeMs: number;
+interface FileCache extends SeenStat {
   hash: string;
 }
 
@@ -222,12 +221,12 @@ export class Checkpointer {
     return known && known.key === key && this.stored.has(`objects/${known.record.bundle}`) ? known.record : null;
   }
 
-  /** The SHA-256 of a file, from the cache when the size and the time did not change. */
-  hashOf(path: string, file: string, size: number, mtimeMs: number): string {
+  /** The SHA-256 of a file, from the cache when the stat proves no change (`unchanged`). */
+  hashOf(path: string, file: string, stat: Required<SeenStat>): string {
     const known = this.state.files[path];
-    if (known && known.size === size && known.mtimeMs === mtimeMs) return known.hash;
+    if (known && unchanged(known, stat.size, stat.mtimeMs)) return known.hash;
     const hash = hashFile(file);
-    this.state.files[path] = { size, mtimeMs, hash };
+    this.state.files[path] = { ...stat, hash };
     return hash;
   }
 
@@ -331,6 +330,8 @@ class Scan {
   /** Keep one file outside Git, by its class. */
   private async file(full: string, path: string): Promise<void> {
     let stat;
+    // Before the stat (see `unchanged`).
+    const seenMs = Date.now();
     try {
       stat = lstatSync(full);
     } catch {
@@ -345,7 +346,7 @@ class Scan {
     if (!secret && this.keptBytes + size > this.limits.totalBytes) return void this.excluded.push({ path, size, reason: "total_limit" });
     let hash: string;
     try {
-      hash = this.owner.hashOf(path, full, size, stat.mtimeMs);
+      hash = this.owner.hashOf(path, full, { size, mtimeMs: stat.mtimeMs, seenMs });
     } catch {
       return void this.excluded.push({ path, size, reason: "unreadable" });
     }
