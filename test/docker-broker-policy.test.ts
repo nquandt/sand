@@ -134,7 +134,7 @@ describe("docker broker policy: exec (H2)", () => {
     for (const body of [{ Cmd: ["sh"], Privileged: true }, { Cmd: ["sh"], privileged: true }]) {
       const error = refusal(() => planRequest(scope, "POST", "/v1.47/containers/web/exec", body));
       expect(error.status).toBe(403);
-      expect(error.message).toContain("privileged exec");
+      expect(error.message).toBe("sand: a privileged exec is not allowed");
     }
   });
 

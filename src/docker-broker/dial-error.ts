@@ -11,6 +11,11 @@
  * request with the gRPC status FAILED_PRECONDITION and the `sand:` message, in the stdout frames of a Docker exec stream
  * (no TTY). The message also goes to stderr, for a person who runs the exec.
  *
+ * The same HTTP/2 framing serves the held dial (docs/docker-design.md, "A slow start of the builder"): while the builder
+ * starts, the broker answers the dial with its own SETTINGS at once (the gRPC handshake is done, so the connect
+ * deadline of the BuildKit client no longer runs) and holds the bytes of the client until buildkitd is there.
+ * SettingsAckFilter takes out the one frame that buildkitd must not get: the ACK of the SETTINGS of the broker.
+ *
  * The file uses only the built-in modules, thus it compiles with broker.ts.
  */
 
@@ -133,4 +138,58 @@ export function stdFrame(stream: 1 | 2, data: Buffer): Buffer {
   head[0] = stream;
   head.writeUInt32BE(data.length, 4);
   return Buffer.concat([head, data]);
+}
+
+/** The SETTINGS frame of a server preface with no setting (all the defaults): the first frame of the held dial. */
+export function h2Settings(): Buffer {
+  return h2Frame(FRAME_SETTINGS, 0, 0);
+}
+
+/**
+ * The bytes of the client of a held dial, for buildkitd: all of them but the first SETTINGS ACK, which acknowledges the
+ * SETTINGS of the broker (buildkitd sent no such frame). The client sends it after its preface and its SETTINGS, before
+ * or after buildkitd is there; the ACK of the SETTINGS of buildkitd comes later and goes on. Bytes that are not HTTP/2
+ * go on as they are.
+ */
+export class SettingsAckFilter {
+  private held: Buffer = Buffer.alloc(0);
+  private prefaced = false;
+  private done = false;
+
+  /** The bytes to give buildkitd now (a frame that is not whole yet waits for the next chunk). */
+  push(chunk: Buffer): Buffer {
+    if (this.done) return chunk;
+    const data = this.held.length > 0 ? Buffer.concat([this.held, chunk]) : chunk;
+    const out: Buffer[] = [];
+    let at = 0;
+    if (!this.prefaced) {
+      const length = Math.min(data.length, PREFACE.length);
+      if (!data.subarray(0, length).equals(PREFACE.subarray(0, length))) {
+        this.done = true;
+        this.held = Buffer.alloc(0);
+        return data;
+      }
+      if (data.length < PREFACE.length) {
+        this.held = Buffer.from(data);
+        return Buffer.alloc(0);
+      }
+      this.prefaced = true;
+      at = PREFACE.length;
+      out.push(data.subarray(0, at));
+    }
+    while (data.length - at >= 9) {
+      const end = at + 9 + data.readUIntBE(at, 3);
+      if (data.length < end) break;
+      if (data[at + 3] === FRAME_SETTINGS && (data[at + 4]! & FLAG_ACK) !== 0) {
+        this.done = true;
+        this.held = Buffer.alloc(0);
+        out.push(data.subarray(end));
+        return Buffer.concat(out);
+      }
+      out.push(data.subarray(at, end));
+      at = end;
+    }
+    this.held = Buffer.from(data.subarray(at));
+    return Buffer.concat(out);
+  }
 }

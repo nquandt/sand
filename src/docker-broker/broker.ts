@@ -26,8 +26,11 @@
  * - BuildKit runs in the builder of the sandbox (builder.ts): a rootless buildkitd container `sand-builder` that the
  *   broker makes at the first use, on the sandbox network, with the limits and the proxy variables. The agent reaches
  *   it only with `buildctl dial-stdio` (the buildx remote driver); its cache is in its own volume. When the builder
- *   cannot run, the broker answers that exec itself with a gRPC error that buildx prints (dial-error.ts). The image of
- *   the builder is not in the image list of the sandbox.
+ *   cannot run, the broker answers that exec itself with a gRPC error that buildx prints (dial-error.ts). While it
+ *   starts (a new builder: the image, the container), the inspect and the exec answer at once, and the broker holds
+ *   the dial (it answers the gRPC handshake, then gives the bytes to buildctl when the builder is there), so the 20 s
+ *   connection deadline of buildx does not count the start. The image of the builder is not in the image list of the
+ *   sandbox.
  * - `docker load`: the names of the archive go into the namespace of the sandbox on the way (load.ts).
  * - The local registry of the sandbox (registry.ts): a read-only registry for the builder only, of the images of the
  *   namespace of the sandbox; the builder asks it first, so `FROM <an image built or tagged here>` works.
@@ -94,7 +97,7 @@ import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
 import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CONFIG_DIR, BUILDER_CONFIG_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, type BuilderSettings, builderAppArmor, builderConfig, builderContainer, builderImages, certificateArchive, imageDigest, isBuilderImage, isCertificate, builderExec, builderName, DEFAULT_BUILDER, fileArchive, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { REGISTRY_CACHE_MB, startRegistry } from "./registry.ts";
-import { GrpcRefusal, stdFrame } from "./dial-error.ts";
+import { GrpcRefusal, h2Settings, SettingsAckFilter, stdFrame } from "./dial-error.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -157,8 +160,8 @@ function portKey(port: string): string {
 
 /** The refusal of a bind of a path. */
 function pathRefusal(scope: BrokerScope, source: string, hint = ""): Refusal {
-  if (scope.bindRefusal) return new Refusal(403, `${scope.bindRefusal} ("${source}")`);
-  return new Refusal(403, `bind mounts of paths are not allowed in a sandbox ("${source}"); use a named volume${hint}`);
+  if (scope.bindRefusal) return new Refusal(403, `sand: ${scope.bindRefusal} ("${source}")`);
+  return new Refusal(403, `sand: bind mounts of paths are not allowed in a sandbox ("${source}"); use a named volume${hint}`);
 }
 
 /** The labels that start with `sand.` that the agent may set: the names of a container and its port for them. */
@@ -210,7 +213,7 @@ export function engineRef(scope: BrokerScope, ref: string): string {
 
 // == The container policy
 
-/** The refusals of a new container. Each refused field and the reason. */
+/** The refusals of a new container. Each refused field and the reason (the refusal is `sand: <reason>`). */
 const REFUSED_HOST_FIELDS: [string, (value: unknown) => boolean, string][] = [
   ["Privileged", (v) => v === true, "privileged containers are not allowed (for a BuildKit builder, use the builder \"sand\" of the sandbox: docker buildx use sand)"],
   ["PidMode", (v) => v === "host", "the host PID namespace is not allowed"],
@@ -271,7 +274,7 @@ function volumeMount(mount: Record<string, unknown>): Record<string, unknown> {
  * the capabilities of the container. The exec API has no capability fields.
  */
 export function planExec(spec: Record<string, unknown>): Record<string, unknown> {
-  if (spec.Privileged === true) throw new Refusal(403, "a privileged exec is not allowed");
+  if (spec.Privileged === true) throw new Refusal(403, "sand: a privileged exec is not allowed");
   return spec;
 }
 
@@ -283,7 +286,7 @@ export function planExec(spec: Record<string, unknown>): Record<string, unknown>
  */
 export function planUpdate(scope: BrokerScope, spec: Record<string, unknown>): Record<string, unknown> {
   for (const [field, refused, reason] of REFUSED_HOST_FIELDS) {
-    if (refused(spec[field])) throw new Refusal(403, reason);
+    if (refused(spec[field])) throw new Refusal(403, `sand: ${reason}`);
   }
   const { CpuQuota: _quota, CpuPeriod: _period, CpuRealtimePeriod: _rtPeriod, CpuRealtimeRuntime: _rtRuntime, ...rest } = spec;
   const capped = (value: unknown, limit: number, zeroIsNoChange: boolean): number => {
@@ -443,7 +446,7 @@ export function socketMount(scope: BrokerScope, source: string, target: string):
   const path = posix.normalize(source).replace(/\/$/, "");
   const paths = new Set([...ENGINE_SOCKET_PATHS, ...(scope.socket?.paths ?? [])].map((item) => posix.normalize(item)));
   if (!paths.has(path)) return null;
-  if (!scope.socket) throw new Refusal(403, `the engine socket ("${source}") is not available in this sandbox`);
+  if (!scope.socket) throw new Refusal(403, `sand: the engine socket ("${source}") is not available in this sandbox`);
   return { Type: "volume", Source: scope.socket.volume, Target: target, ReadOnly: true, VolumeOptions: { Subpath: scope.socket.file } };
 }
 
@@ -462,14 +465,14 @@ function sandboxEndpoint(endpoint: unknown): Record<string, unknown> {
 export function planContainer(scope: BrokerScope, spec: Record<string, unknown>): ContainerPlan {
   const host = ((spec.HostConfig as Record<string, unknown> | undefined) ?? {}) as Record<string, unknown>;
   for (const [field, refused, reason] of REFUSED_HOST_FIELDS) {
-    if (refused(host[field])) throw new Refusal(403, reason);
+    if (refused(host[field])) throw new Refusal(403, `sand: ${reason}`);
   }
   const securityOpt = (host.SecurityOpt as string[] | undefined) ?? [];
   if (securityOpt.some((option) => /unconfined|label[:=]disable/i.test(option))) {
-    throw new Refusal(403, "unconfined security options are not allowed");
+    throw new Refusal(403, "sand: unconfined security options are not allowed");
   }
   const sysctls = Object.keys((host.Sysctls as Record<string, string> | undefined) ?? {});
-  if (sysctls.some((name) => !name.startsWith("net."))) throw new Refusal(403, "only net.* sysctls are allowed");
+  if (sysctls.some((name) => !name.startsWith("net."))) throw new Refusal(403, "sand: only net.* sysctls are allowed");
   // `--volume-driver`: the driver of each volume that the engine makes for the container.
   checkVolumeDriver(host.VolumeDriver, undefined);
 
@@ -1413,9 +1416,10 @@ export function streamError(body: Buffer): string | null {
 /**
  * Make, or start, the BuildKit builder of the sandbox (builder.ts): its volume, its image (a pull of the pinned
  * image), its container. A container with other settings (the network, the limits, the image) is made again; the
- * volume (the cache) stays. One at a time (the queue of the state).
+ * volume (the cache) stays. One at a time (builderStart). `slow` is called when the builder must be made (the image,
+ * the volume, the container): the long part, which the inspect and the exec do not wait for.
  */
-export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): Promise<void> {
+export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope, slow?: () => void): Promise<void> {
   const name = builderName(scope.sandbox);
   const settings = scope.builder ?? DEFAULT_BUILDER;
   const info = await engineRequest(engine, "GET", "/info");
@@ -1440,6 +1444,7 @@ export async function ensureBuilder(engine: EngineAddress, scope: BrokerScope): 
     const removed = await engineRequest(engine, "DELETE", `/containers/${encodeURIComponent(name)}?force=1`);
     if (removed.status >= 300 && removed.status !== 404) throw failed("the old container cannot be removed", removed);
   } else if (found.status !== 404) throw failed("the engine did not answer", found);
+  slow?.();
 
   // The image: the preloaded image (an Azure Docker host), else the one of the settings, else (a mirror that the engine
   // cannot pull) the pinned Docker Hub image.
@@ -1677,17 +1682,21 @@ interface PortsState {
   listeners: Set<() => void>;
   /** The creates go one at a time: two random ports must not be the same. */
   queue: Promise<unknown>;
-  /** The checks of the builder go one at a time (ensureBuilder). */
-  builderQueue: Promise<unknown>;
+  /** The check or start of the builder that runs now (one at a time; a request joins it): builderStart. */
+  builderStart: BuilderStart | null;
+  /** The message of the last start of the builder that failed (the inspect while a new start runs shows it). */
+  builderError: string;
   /**
    * The execs of the broker for a builder that cannot run: the ID, the `sand:` message, and whether the exec reads stdin
    * (buildx; else only the message) (builderFailure).
    */
   failedExecs: Map<string, { message: string; stdin: boolean }>;
+  /** The execs of the broker for a builder that starts (startingExec): the held dials. */
+  startingExecs: Map<string, StartingExec>;
 }
 
 function newPortsState(): PortsState {
-  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve(), builderQueue: Promise.resolve(), failedExecs: new Map() };
+  return { epoch: Math.random().toString(36).slice(2, 10), version: 0, applied: 0, lastPoll: 0, listeners: new Set(), queue: Promise.resolve(), builderStart: null, builderError: "", failedExecs: new Map(), startingExecs: new Map() };
 }
 
 function notifyPorts(state: PortsState): void {
@@ -1875,8 +1884,7 @@ const MAX_DIAL_MESSAGE = 4000;
  * with the message in `State.Error`; the exec create answers an exec of the broker (failedExecRoute).
  */
 function builderFailure(state: PortsState, client: HalfOpenSocket, kind: "inspect" | "exec", error: unknown, stdin: boolean): void {
-  const text = (error as Error).message ?? String(error);
-  const message = (text.startsWith("sand:") ? text : `sand: the BuildKit builder of the sandbox: ${text}`).slice(0, MAX_DIAL_MESSAGE);
+  const message = dialMessage(error);
   console.error(`sand-docker-broker: ${message}`);
   if (kind === "inspect") {
     const container = { Id: "", Name: `/${BUILDER_NAME}`, State: { Status: "exited", Running: false, ExitCode: 1, Error: message }, Config: { Labels: {} } };
@@ -1925,12 +1933,209 @@ function failedExecRoute(state: PortsState, client: HalfOpenSocket, incoming: In
   client.resume();
 }
 
+/**
+ * The check or start of the builder (ensureBuilder) that runs now, else a new one. `ready`: the builder runs. `slow`:
+ * the builder must be made (the image, the volume, the container), which can take longer than buildx waits (below).
+ */
+interface BuilderStart {
+  ready: Promise<void>;
+  slow: Promise<void>;
+}
+
+function builderStart(options: BrokerOptions, state: PortsState): BuilderStart {
+  if (state.builderStart) return state.builderStart;
+  let signal: () => void = () => {};
+  const slow = new Promise<void>((resolve) => (signal = resolve));
+  const start: BuilderStart = { ready: ensureBuilder(options.engine, options.scope, signal), slow };
+  state.builderStart = start;
+  start.ready.then(
+    () => {
+      state.builderError = "";
+      if (state.builderStart === start) state.builderStart = null;
+    },
+    (error: unknown) => {
+      state.builderError = dialMessage(error);
+      if (state.builderStart === start) state.builderStart = null;
+    },
+  );
+  return start;
+}
+
+/** The `sand:` message of a builder that cannot run, for buildx (one HTTP/2 frame). */
+function dialMessage(error: unknown): string {
+  const text = (error as Error).message ?? String(error);
+  return (text.startsWith("sand:") ? text : `sand: the BuildKit builder of the sandbox: ${text}`).slice(0, MAX_DIAL_MESSAGE);
+}
+
+/** The prefix of the IDs of the execs of the broker for a builder that starts (not hex: not an engine exec). */
+const STARTING_EXEC = "sand-builder-starting-";
+/** The most held dials that the broker keeps (the oldest goes). */
+const MAX_STARTING_EXECS = 64;
+
+/**
+ * A held dial (docs/docker-design.md, "A slow start of the builder"): the exec of `buildctl dial-stdio` while the
+ * builder starts. `body`: the checked exec (builderExec). `exec`: the exec of the engine, once the builder runs.
+ * `failed`: the builder could not start.
+ */
+interface StartingExec {
+  ready: Promise<void>;
+  body: Record<string, unknown>;
+  stdin: boolean;
+  exec?: string;
+  failed?: boolean;
+}
+
+/**
+ * The builder starts: the exec create answers an exec of the broker at once. The docker CLI (buildx runs
+ * `docker exec -i sand-builder buildctl dial-stdio`) inspects the builder, makes the exec and starts it before the
+ * gRPC client of buildx gets a byte, and that client gives up after 20 s with no HTTP/2 handshake (then buildx waits 20
+ * s more): a new builder on a new Azure Docker host takes longer.
+ */
+function startingExec(state: PortsState, client: HalfOpenSocket, ready: Promise<void>, body: Record<string, unknown>, stdin: boolean): void {
+  const id = `${STARTING_EXEC}${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`;
+  state.startingExecs.set(id, { ready, body, stdin });
+  if (state.startingExecs.size > MAX_STARTING_EXECS) state.startingExecs.delete(state.startingExecs.keys().next().value!);
+  send(client, 201, ["Content-Type: application/json"], Buffer.from(JSON.stringify({ Id: id })));
+}
+
+/** The answer of an inspect of the builder while it starts: it is there, not running yet (and the last error). */
+function startingBuilderAnswer(state: PortsState): Json {
+  return { Id: "", Name: `/${BUILDER_NAME}`, State: { Status: "created", Running: false, ExitCode: 0, Error: state.builderError }, Config: { Labels: {} } };
+}
+
+/**
+ * An exec of the broker for a builder that starts. `start`: the stream (no TTY). With stdin (buildx), the broker sends
+ * the SETTINGS of an HTTP/2 server at once and keeps the bytes of the client. When the builder runs, it makes the exec
+ * of the engine (the checked command), starts it, gives it the kept bytes (with no ACK of those SETTINGS:
+ * SettingsAckFilter), and pipes the stream both ways: buildkitd answers the held requests. When the builder cannot
+ * start: the `sand:` message on stderr and, with stdin, the gRPC error of dial-error.ts for each request. `json`: the
+ * exec of the engine, else ended with the code 1 (failed or not started). `resize`: nothing to do.
+ */
+async function startingExecRoute(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, incoming: IncomingHead, id: string, action: string): Promise<void> {
+  const held = state.startingExecs.get(id)!;
+  if (action === "json") {
+    if (held.exec) {
+      const answer = await engineRequest(options.engine, "GET", `/exec/${encodeURIComponent(held.exec)}/json`);
+      if (answer.status !== 200) return send(client, answer.status, answer.headers, answer.body);
+      return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify({ ...(JSON.parse(answer.body.toString()) as Json), ID: id })));
+    }
+    // A failed dial ended: the broker forgets it after this answer.
+    if (held.failed) state.startingExecs.delete(id);
+    const exec = { ID: id, Running: !held.failed, ExitCode: held.failed ? 1 : 0, ContainerID: "", OpenStdin: held.stdin, ProcessConfig: { entrypoint: "buildctl", arguments: ["dial-stdio"], tty: false } };
+    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(exec)));
+  }
+  if (action === "resize" || incoming.method !== "POST") return send(client, 200, [], Buffer.alloc(0));
+  const upgrade = incoming.headers.some((header) => /^upgrade:/i.test(header));
+  client.write(
+    upgrade
+      ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+      : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n",
+  );
+  if (held.stdin) client.write(stdFrame(1, h2Settings()));
+  // The bytes of the client: all (for the gRPC error), and those for buildkitd.
+  const filter = new SettingsAckFilter();
+  const raw: Buffer[] = [];
+  const kept: Buffer[] = [];
+  let ended = false;
+  let gone = false;
+  const keep = (chunk: Buffer) => {
+    raw.push(chunk);
+    kept.push(filter.push(chunk));
+  };
+  const onEnd = () => (ended = true);
+  const onGone = () => (gone = true);
+  const rest = incoming.rest.subarray(incoming.length);
+  if (rest.length > 0) keep(rest);
+  client.on("data", keep);
+  client.on("end", onEnd);
+  client.on("close", onGone);
+  client.on("error", () => client.destroy());
+  client.resume();
+
+  const fail = (message: string) => {
+    held.failed = true;
+    console.error(`sand-docker-broker: ${message}`);
+    if (gone) return;
+    client.off("data", keep);
+    client.write(stdFrame(2, Buffer.from(`${message}\n`)));
+    if (!held.stdin || ended) return void client.end();
+    // The SETTINGS of the broker went out: the server answers the rest (and the requests that it kept).
+    const server = new GrpcRefusal(message, (bytes) => {
+      if (!client.destroyed) client.write(stdFrame(1, bytes));
+    });
+    const feed = (chunk: Buffer) => {
+      if (!server.push(chunk)) client.end();
+    };
+    feed(Buffer.concat(raw));
+    client.on("data", feed);
+    client.on("end", () => client.end());
+  };
+
+  try {
+    await held.ready;
+  } catch (error) {
+    return fail(dialMessage(error));
+  }
+  if (gone) return;
+  const made = await engineRequest(options.engine, "POST", `/containers/${encodeURIComponent(builderName(options.scope.sandbox))}/exec`, held.body);
+  if (made.status !== 201) return fail(`sand: the BuildKit builder of the sandbox: the exec of buildctl dial-stdio failed: ${engineMessage(made)}`);
+  const exec = String((JSON.parse(made.body.toString()) as Json).Id ?? "");
+  held.exec = exec;
+
+  // The start of the exec of the engine: the request of the client, with the ID of the engine.
+  const target = incoming.target.replace(`/exec/${id}/`, `/exec/${encodeURIComponent(exec)}/`);
+  const startBody = incoming.rest.subarray(0, incoming.length);
+  const upstream = openEngineStream(options.engine);
+  upstream.write(`POST ${target} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${startBody.length}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n`);
+  upstream.write(startBody);
+  const close = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  upstream.on("error", close);
+  client.on("close", close);
+  if (gone) return close();
+  let head: Buffer | null = Buffer.alloc(0);
+  upstream.on("data", (chunk: Buffer) => {
+    if (head === null) {
+      if (!client.write(chunk)) upstream.pause();
+      return;
+    }
+    head = Buffer.concat([head, chunk]);
+    const end = head.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const status = Number(head.subarray(0, end).toString().split(" ")[1]);
+    const after = head.subarray(end + 4);
+    head = null;
+    if (status !== 101 && status !== 200) {
+      upstream.destroy();
+      held.exec = undefined;
+      return fail(`sand: the BuildKit builder of the sandbox: the start of buildctl dial-stdio failed: status ${status} ${after.toString().trim()}`);
+    }
+    if (after.length > 0) client.write(after);
+    // The kept bytes, then the stream.
+    client.off("data", keep);
+    const first = Buffer.concat(kept);
+    if (first.length > 0) upstream.write(first);
+    if (ended) return void upstream.end();
+    client.on("data", (data: Buffer) => {
+      const bytes = filter.push(data);
+      if (bytes.length > 0 && !upstream.write(bytes)) client.pause();
+    });
+    upstream.on("drain", () => client.resume());
+    client.on("end", () => upstream.end());
+  });
+  client.on("drain", () => upstream.resume());
+  upstream.on("end", () => client.end());
+}
+
 async function handle(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, scoped = false): Promise<void> {
   const { scope, engine } = options;
   const incoming = await readHead(client);
   const url = new URL(incoming.target, "http://docker");
   const failed = /^(?:\/v[\d.]+)?\/exec\/([^/]+)\/(start|json|resize)$/.exec(url.pathname);
   if (failed && state.failedExecs.has(failed[1]!)) return failedExecRoute(state, client, incoming, failed[1]!, failed[2]!);
+  if (failed && state.startingExecs.has(failed[1]!)) return startingExecRoute(options, state, client, incoming, failed[1]!, failed[2]!);
   if (url.pathname === "/sand/ports" && incoming.method === "GET") {
     // The route of the forwarder in the sandbox, not of a container with the scoped socket.
     if (scoped) throw new Refusal(404, "page not found");
@@ -1950,12 +2155,17 @@ async function handle(options: BrokerOptions, state: PortsState, client: HalfOpe
     if (!(await isOwned(options, kind, ref))) throw notFound(kind, ref, scope);
   }
   if (plan.builder === "inspect" || plan.builder === "exec") {
-    const ready = state.builderQueue.then(() => ensureBuilder(engine, scope));
-    state.builderQueue = ready.catch(() => {});
+    // A running builder: the answer of the engine. A builder that must be made: an answer at once (the held dial).
+    const start = builderStart(options, state);
+    let first: "ready" | "slow";
     try {
-      await ready;
+      first = await Promise.race([start.ready.then(() => "ready" as const), start.slow.then(() => "slow" as const)]);
     } catch (error) {
       return builderFailure(state, client, plan.builder, error, body?.AttachStdin === true);
+    }
+    if (first === "slow") {
+      if (plan.builder === "inspect") return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(startingBuilderAnswer(state))));
+      return startingExec(state, client, start.ready, plan.body!, body?.AttachStdin === true);
     }
     const answer = await engineRequest(engine, plan.method, plan.target, plan.body, incoming.headers);
     if (plan.builder === "inspect" && answer.status === 200) {
@@ -2064,7 +2274,7 @@ export function startBroker(
   options: BrokerOptions,
   listen: string,
   socket?: string,
-): { close: () => void; ready: Promise<{ port?: number }> } {
+): { close: () => void; ready: Promise<{ port?: number }>; builderIdle: () => Promise<void> } {
   const state = newPortsState();
   // Bun.listen, not node:net: a socket of node:net in Bun 1.3 cannot write after the half-close of its peer (half-open.ts).
   const connection = (scoped: boolean) => (client: HalfOpenSocket) => {
@@ -2102,6 +2312,8 @@ export function startBroker(
       scopedServer?.stop(true);
     },
     ready: Promise.resolve(port ? { port } : {}),
+    // The start of the builder that runs now has ended (the inspect and the exec do not wait for it: the tests do).
+    builderIdle: () => state.builderStart?.ready.then(() => {}, () => {}) ?? Promise.resolve(),
   };
 }
 

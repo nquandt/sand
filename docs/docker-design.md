@@ -1863,6 +1863,49 @@ ERROR: failed to build: FailedPrecondition: sand: the BuildKit builder of the sa
 
 It shows at once (the step `[internal] waiting for connection` fails with the same text), not after 20 s.
 
+### A slow start of the builder
+
+Found by the Azure E2E of 0.28.0: the first `docker build` of a sandbox whose Docker host was cold failed with
+`[internal] waiting for connection: context deadline exceeded`; a `docker buildx inspect --bootstrap` first, or a
+second build, worked. The build makes the builder (the load of the preloaded image, the volume, the container, the
+start of rootless buildkitd), and on a Docker host that has just started that takes longer than buildx waits:
+
+- The BuildKit client of buildx (grpc-go) gives the connect of `buildctl dial-stdio` 20 s, and that connect needs the
+  HTTP/2 handshake of the server (its SETTINGS frame). Until recipe 30 the inspect and the exec create of the dial
+  waited for the builder (the broker made it there), so no byte came back before the builder ran.
+- When the first connect fails, buildx bootstraps the builder: it waits for its workers with a fixed 20 s deadline
+  (`driver.Bootstrap` of buildx, no setting). A start that takes more than about 40 s in all fails.
+
+Since recipe 31 the broker holds the dial instead (`src/docker-broker/broker.ts`, "the held dial"):
+
+- When the builder must be made, the inspect of `sand-builder` answers at once (the container is there, not running),
+  and the exec create answers an exec ID of the broker (`sand-builder-starting-...`). The engine gets the requests of
+  the start only. A builder that only waits for a start (it is there and stopped) is not held: that is fast.
+- The start of that exec answers 101 at once, and stdout gets the SETTINGS frame of an HTTP/2 server
+  (`h2Settings`, `src/docker-broker/dial-error.ts`): the gRPC connect of buildx is done, and its first request
+  (`ListWorkers`, which has no deadline) waits. The broker keeps each byte of the client.
+- When the builder runs, the broker makes the real exec of `buildctl dial-stdio` in the builder, starts it, gives it
+  the kept bytes, and then pipes both ways. buildkitd sends its own SETTINGS; the broker takes out the ACK of the
+  client for the SETTINGS of the broker (`SettingsAckFilter`), so buildkitd gets a normal client preface. The exec
+  inspect answers from the engine, with the ID of the broker.
+- When the start fails, the dial gets the answer of "Errors of the builder" (the `sand:` message on stderr, and
+  `FAILED_PRECONDITION` for each gRPC request), and a later inspect has the message in `State.Error`.
+- A second request during the start joins the same start (it does not queue behind it).
+
+So the first build works with no step of the person and with no warm-up of the Docker host at each sandbox start
+(rejected: the Docker host costs while it runs, and most sandboxes do not build). Other options: a longer deadline
+(not a setting of buildx), and a tunnel client in the sandbox that reads the HTTP of the dial (the tunnel passes bytes
+only; the broker is the place that knows the builder).
+
+The limit: the held dial starts when the broker answers. The cold start of the Docker host itself (the tunnel waits for
+the Docker host and its broker) still counts in the 20 s of the first connect. If that alone takes more than 20 s,
+buildx bootstraps, and the start of the builder has the 20 s of the bootstrap.
+
+CI (`buildkit`, sandbox E) puts a slow engine in front of the engine: it delays the start of the builder container by
+45 s (more than 20 s and 20 s). The first `docker build` works, with no `context deadline exceeded`, and the delay was
+there once. Unit tests (`test/docker-broker-buildkit.test.ts`) hold the start of the fake engine until the test opens
+it, and check the bytes that buildkitd gets.
+
 ### Tested on a real engine (CI)
 
 The job `buildkit` of `.github/workflows/ci.yml` (`test/buildkit-engine.test.ts`, `SAND_TEST_BUILDKIT=1`) runs the
@@ -1879,14 +1922,16 @@ loaded and run with no pull; `docker images` does not list it). Since recipe 30 
 serves it on the gateway of its network, as the Azure Docker host does): two plain builds, the second `FROM` the tag
 of the first; `docker pull` and `docker tag` of alpine, then `FROM` the tag; a local `busybox:1.36` that wins over
 Docker Hub; the Compose `FROM` with and without `additional_contexts`; and in sandbox B, `FROM` a tag of A fails with
-the answer of Docker Hub, and a step of B that asks the registry of A is refused.
+the answer of Docker Hub, and a step of B that asks the registry of A is refused. Since recipe 31 also a slow start of
+the builder (sandbox E: a slow engine in front of the engine delays the start of the builder container by 45 s): the
+first `docker build` works.
 
 ### Refused
 
 - `--allow security.insecure` and `--allow network.host` (refused by buildkitd, no insecure entitlements), and
   `RUN --network=host` (the "host" of the builder is the sandbox network: no host network).
 - A buildx `docker-container` or `kubernetes` builder: a container with privilege or with seccomp off is refused by
-  the broker as before; the message names the builder `sand`.
+  the broker as before (`sand: privileged containers are not allowed`); the message names the builder `sand`.
 - `/grpc` and `/session` (the BuildKit of the engine) and `POST /build?version=2`: refused, with a hint to the builder
   `sand`.
 - A remote builder that the agent reaches on the network (`tcp://`): allowed by the egress of the sandbox, as any

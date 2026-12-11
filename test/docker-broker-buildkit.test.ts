@@ -2,7 +2,7 @@
 // its routes in the broker, `docker load` with the names of the sandbox (load.ts), and the events of the sandbox only.
 // Unit tests, and a fake engine for the request handler. No real engine, no timers.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect } from "node:net";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { type BrokerScope, LABEL_BROKER, Refusal, planRequest, rewriteAnswer, startBroker, streamError } from "../src/docker-broker/broker.ts";
 import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CA_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, isBuilderImage, BUILDKIT_TAG, builderImages, imageDigest, isPinnedImage, builderAppArmor, builderContainer, certificateArchive, isCertificate, builderExec, builderName, builderSeccomp, DEFAULT_BUILDER, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "../src/docker-broker/builder.ts";
@@ -10,7 +10,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
-import { GRPC_FAILED_PRECONDITION, grpcErrorBlock, h2Frame } from "../src/docker-broker/dial-error.ts";
+import { GRPC_FAILED_PRECONDITION, grpcErrorBlock, h2Frame, stdFrame } from "../src/docker-broker/dial-error.ts";
 import { ChunkedBody, ChunkEncoder, entryPath, LengthBody, LoadRefusal, LoadRewriter, rewriteIndex, rewriteManifest } from "../src/docker-broker/load.ts";
 
 const scope: BrokerScope = {
@@ -516,11 +516,16 @@ describe("BuildKit: the request handler with a fake engine", () => {
   /** The engine has the preloaded image (BUILDKIT_LOCAL_IMAGE). */
   let hasLocal = false;
   let pullError: string | null = null;
+  /** The start of the builder container waits for this (a slow start), and fails with this message. */
+  let startGate: Promise<void> = Promise.resolve();
+  /** Called when a start of the builder container reaches the gate. */
+  let atGate: () => void = () => {};
+  let startError: string | null = null;
   const MIRROR = `sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`;
   /** The content of the archive of the preloaded image in the tests. */
   const PRELOAD = "preload-archive";
   let engine: ReturnType<typeof Bun.serve>;
-  let broker: { close: () => void };
+  let broker: ReturnType<typeof startBroker>;
   let port = 0;
 
   beforeAll(async () => {
@@ -576,6 +581,9 @@ describe("BuildKit: the request handler with a fake engine", () => {
           return Response.json({ Id: "b1", Warnings: [] }, { status: 201 });
         }
         if (path === "/containers/sand-builder-s1/start") {
+          atGate();
+          await startGate;
+          if (startError) return Response.json({ message: startError }, { status: 500 });
           builder!.running = true;
           return new Response(null, { status: 204 });
         }
@@ -667,7 +675,9 @@ describe("BuildKit: the request handler with a fake engine", () => {
     take();
     const first = await send("GET", "/v1.47/containers/sand-builder/json", []);
     expect(first.status).toBe(200);
-    expect(JSON.parse(first.body).Name).toBe("/sand-builder");
+    // A builder to make: the answer at once (there, not running yet); the start goes on.
+    expect(JSON.parse(first.body)).toMatchObject({ Name: "/sand-builder", State: { Status: "created", Running: false, Error: "" } });
+    await broker.builderIdle();
     expect(take()).toEqual([
       `POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`,
       "POST /volumes/create",
@@ -675,7 +685,10 @@ describe("BuildKit: the request handler with a fake engine", () => {
       "POST /containers/sand-builder-s1/start",
     ]);
     expect(builder!.labels[LABEL_BUILDER]).toBe("s1");
-    expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+    // Running: the answer of the engine.
+    const running = await send("GET", "/containers/sand-builder/json", []);
+    expect(running.status).toBe(200);
+    expect(JSON.parse(running.body)).toMatchObject({ Id: "b1", Name: "/sand-builder", State: { Running: true } });
     expect(take()).toEqual([]);
     // Stopped (the sandbox stopped): a start only.
     builder!.running = false;
@@ -684,6 +697,7 @@ describe("BuildKit: the request handler with a fake engine", () => {
     // Other settings (an older broker made it): made again; the volume stays.
     builder!.labels = { ...builder!.labels, [LABEL_BUILDER_CONFIG]: "old" };
     expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+    await broker.builderIdle();
     expect(take()).toEqual(["DELETE /containers/sand-builder-s1?force=1", "POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
   });
 
@@ -705,24 +719,23 @@ describe("BuildKit: the request handler with a fake engine", () => {
     expect(take()).toEqual([]);
   });
 
-  test("an image that the engine cannot pull: the sand: message reaches buildx (the inspect, an exec of the broker, gRPC)", async () => {
+  test("an image that the engine cannot pull: the sand: message reaches buildx (the held dial, gRPC)", async () => {
     take();
     builder = null;
     hasImage = false;
     pullError = "connection refused";
     const message = `sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`;
-    // docker exec inspects the container first: 200, with the message.
+    // docker exec inspects the container first: 200 at once, the builder starts.
     const answer = await send("GET", "/containers/sand-builder/json", []);
     expect(answer.status).toBe(200);
-    expect(JSON.parse(answer.body)).toMatchObject({ Name: "/sand-builder", State: { Running: false, Error: message } });
-    expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
-    // The exec create: an exec of the broker (the engine gets nothing but the pull).
+    expect(JSON.parse(answer.body)).toMatchObject({ Name: "/sand-builder", State: { Running: false } });
+    // The exec create: an exec of the broker, at once (the start goes on).
     const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
     expect(made.status).toBe(201);
     const id = JSON.parse(made.body).Id as string;
-    expect(id).toMatch(/^sand-builder-failed-[0-9a-f]{12}$/);
-    expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
-    // Its start: the message on stderr, and an HTTP/2 server on stdout that answers each request with the gRPC error.
+    expect(id).toMatch(/^sand-builder-starting-[0-9a-f]{12}$/);
+    // Its start: the SETTINGS of the broker; when the pull fails, the message on stderr, and the gRPC error for each
+    // request.
     const stream = await hijack(`/v1.47/exec/${id}/start`, JSON.stringify({ Detach: false, Tty: false }), Buffer.concat([
       Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
       h2Frame(0x4, 0, 0),
@@ -740,8 +753,180 @@ describe("BuildKit: the request handler with a fake engine", () => {
     const inspected = await send("GET", `/exec/${id}/json`, []);
     expect(JSON.parse(inspected.body)).toMatchObject({ ID: id, Running: false, ExitCode: 1 });
     expect((await send("GET", `/exec/${id}/json`, [])).status).toBe(404);
-    expect(take()).toEqual([]);
+    await broker.builderIdle();
+    expect(take()).toEqual([`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`]);
+    // A later inspect shows the message of the failed start (and starts again).
+    const later = await send("GET", "/containers/sand-builder/json", []);
+    expect(JSON.parse(later.body)).toMatchObject({ Name: "/sand-builder", State: { Running: false, Error: message } });
+    await broker.builderIdle();
+    take();
     pullError = null;
+  });
+
+  test("a builder that fails before its slow part (a stopped builder that cannot start): the sand: message at once", async () => {
+    take();
+    // The image and a stopped builder of these settings (the start of a stopped builder is not the slow part).
+    hasImage = true;
+    await send("GET", "/containers/sand-builder/json", []);
+    await broker.builderIdle();
+    builder!.running = false;
+    startError = "the AppArmor profile is missing";
+    const message = "sand: the BuildKit builder of the sandbox: the start failed: the AppArmor profile is missing";
+    take();
+    try {
+      // docker exec inspects the container first: 200, with the message.
+      const answer = await send("GET", "/containers/sand-builder/json", []);
+      expect(answer.status).toBe(200);
+      expect(JSON.parse(answer.body)).toMatchObject({ Name: "/sand-builder", State: { Running: false, Error: message } });
+      // The exec create: an exec of the broker (the engine gets nothing but the starts).
+      const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+      expect(made.status).toBe(201);
+      const id = JSON.parse(made.body).Id as string;
+      expect(id).toMatch(/^sand-builder-failed-[0-9a-f]{12}$/);
+      expect(take()).toEqual(["POST /containers/sand-builder-s1/start", "POST /containers/sand-builder-s1/start"]);
+      // Its start: the message on stderr, and an HTTP/2 server on stdout that answers each request with the gRPC error.
+      const stream = await hijack(`/v1.47/exec/${id}/start`, JSON.stringify({ Detach: false, Tty: false }), Buffer.concat([
+        Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+        h2Frame(0x4, 0, 0),
+        h2Frame(0x1, 0x5, 1, Buffer.from([0x83, 0x86])),
+        h2Frame(0x6, 0, 0, Buffer.from("12345678")),
+        h2Frame(0x7, 0, 0, Buffer.alloc(8)),
+      ]));
+      expect(stream.head).toContain("HTTP/1.1 101 UPGRADED");
+      expect(stream.stderr).toBe(`${message}\n`);
+      const frames = h2Frames(stream.stdout);
+      expect(frames.map((frame) => [frame.type, frame.flags, frame.stream])).toEqual([[0x4, 0, 0], [0x4, 0x1, 0], [0x1, 0x5, 1], [0x6, 0x1, 0]]);
+      expect(frames[2]!.payload.equals(grpcErrorBlock(GRPC_FAILED_PRECONDITION, message))).toBe(true);
+      // The inspect of the exec: ended with the code 1; then the broker forgets it.
+      const inspected = await send("GET", `/exec/${id}/json`, []);
+      expect(JSON.parse(inspected.body)).toMatchObject({ ID: id, Running: false, ExitCode: 1 });
+      expect((await send("GET", `/exec/${id}/json`, [])).status).toBe(404);
+      expect(take()).toEqual([]);
+    } finally {
+      startError = null;
+    }
+  });
+
+  test("a slow start of the builder (> 20 s on a new Azure Docker host): the dial gets its HTTP/2 handshake at once, and buildkitd its bytes when it runs", async () => {
+    take();
+    builder = null;
+    hasImage = true;
+    // The start of the container waits until the test opens the gate: the builder cannot be there before.
+    let open: () => void = () => {};
+    startGate = new Promise<void>((resolve) => (open = resolve));
+    const reached = new Promise<void>((resolve) => (atGate = resolve));
+    // An engine in front of the fake engine: the start of the exec x1 is a hijacked stream, and buildctl echoes each
+    // byte that it gets (in stdout frames).
+    const echoed: Buffer[] = [];
+    const front: Server = createServer((socket: Socket) => {
+      let head = Buffer.alloc(0);
+      const onHead = (chunk: Buffer) => {
+        head = Buffer.concat([head, chunk]);
+        const end = head.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        socket.off("data", onHead);
+        const text = head.subarray(0, end).toString();
+        if (/^POST \/v[\d.]+\/exec\/x1\/start /.test(text)) {
+          const length = Number(/content-length: (\d+)/i.exec(text)?.[1] ?? 0);
+          seen.push({ method: "POST", path: "/exec/x1/start", search: "", body: head.subarray(end + 4, end + 4 + length) });
+          socket.write("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+          const echo = (data: Buffer) => {
+            if (data.length === 0) return;
+            echoed.push(data);
+            socket.write(stdFrame(1, data));
+          };
+          echo(head.subarray(end + 4 + length));
+          socket.on("data", (data: Buffer) => echo(Buffer.from(data)));
+          return;
+        }
+        const upstream = connect({ host: "127.0.0.1", port: engine.port! }, () => upstream.write(head));
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+        upstream.on("error", () => socket.destroy());
+      };
+      socket.on("data", onHead);
+      socket.on("error", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => front.listen(0, "127.0.0.1", resolve));
+    const slow = startBroker({ scope, engine: { host: "127.0.0.1", port: (front.address() as { port: number }).port } }, "127.0.0.1:0");
+    const own = port;
+    port = (await slow.ready).port!;
+    try {
+      // The inspect and the exec create of `docker exec -i sand-builder buildctl dial-stdio`: at once.
+      const inspected = await send("GET", "/v1.47/containers/sand-builder/json", []);
+      expect(JSON.parse(inspected.body)).toMatchObject({ Name: "/sand-builder", State: { Status: "created", Running: false } });
+      const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+      expect(made.status).toBe(201);
+      const id = JSON.parse(made.body).Id as string;
+      expect(id).toMatch(/^sand-builder-starting-[0-9a-f]{12}$/);
+      const running = await send("GET", `/v1.47/exec/${id}/json`, []);
+      expect(JSON.parse(running.body)).toMatchObject({ ID: id, Running: true });
+
+      // The start of the exec: the SETTINGS of an HTTP/2 server at once (the gRPC client is connected).
+      const socket = connect({ host: "127.0.0.1", port });
+      let all = Buffer.alloc(0);
+      const waiters: { done: () => boolean; resolve: () => void }[] = [];
+      const until = (done: () => boolean) => new Promise<void>((resolve) => (done() ? resolve() : waiters.push({ done, resolve })));
+      socket.on("data", (chunk) => {
+        all = Buffer.concat([all, Buffer.from(chunk)]);
+        for (const waiter of waiters.splice(0)) if (waiter.done()) waiter.resolve();
+        else waiters.push(waiter);
+      });
+      const startBody = JSON.stringify({ Detach: false, Tty: false });
+      socket.write(`POST /v1.47/exec/${id}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${startBody.length}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n${startBody}`);
+      const stdout = () => {
+        const end = all.indexOf("\r\n\r\n");
+        const out: Buffer[] = [];
+        for (let rest = end < 0 ? Buffer.alloc(0) : all.subarray(end + 4); rest.length >= 8 && rest.length >= 8 + rest.readUInt32BE(4); rest = rest.subarray(8 + rest.readUInt32BE(4))) {
+          if (rest[0] === 1) out.push(rest.subarray(8, 8 + rest.readUInt32BE(4)));
+        }
+        return Buffer.concat(out);
+      };
+      await until(() => stdout().length >= 9);
+      expect(all.toString()).toStartWith("HTTP/1.1 101 UPGRADED");
+      expect(stdout().equals(h2Frame(0x4, 0, 0))).toBe(true);
+      // The client: its preface and SETTINGS, the ACK of the SETTINGS of the broker, a request. The builder is not there
+      // (the gate is closed): the broker keeps them.
+      const preface = Buffer.concat([Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), h2Frame(0x4, 0, 0, Buffer.from([0, 4, 0, 0x10, 0, 0])), h2Frame(0x8, 0, 0, Buffer.from([0, 0x0f, 0, 1]))]);
+      const request = h2Frame(0x1, 0x4, 1, Buffer.from([0x83, 0x86]));
+      socket.write(Buffer.concat([preface, h2Frame(0x4, 0x1, 0), request]));
+      await reached;
+      expect(take()).toEqual(["POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
+      expect(echoed).toEqual([]);
+
+      // The builder runs: the exec of the engine (the checked command), its start, and buildctl gets the kept bytes with
+      // no ACK of the SETTINGS of the broker; its answer comes back on the same stream.
+      open();
+      const expected = Buffer.concat([preface, request]);
+      await until(() => stdout().length >= 9 + expected.length);
+      expect(Buffer.concat(echoed).equals(expected)).toBe(true);
+      expect(stdout().subarray(9).equals(expected)).toBe(true);
+      const calls = seen.splice(0, seen.length);
+      expect(calls.map((entry) => `${entry.method} ${entry.path}`)).toEqual(["POST /containers/sand-builder-s1/exec", "POST /exec/x1/start"]);
+      expect(JSON.parse(calls[0]!.body.toString()).Cmd[2]).toEndWith("exec buildctl dial-stdio");
+      expect(JSON.parse(calls[1]!.body.toString())).toEqual({ Detach: false, Tty: false });
+      // Later bytes go on as they are (the ACK of the SETTINGS of buildkitd too).
+      const later = Buffer.concat([h2Frame(0x4, 0x1, 0), h2Frame(0x0, 0x1, 1, Buffer.from("data"))]);
+      socket.write(later);
+      await until(() => stdout().length >= 9 + expected.length + later.length);
+      expect(Buffer.concat(echoed).equals(Buffer.concat([expected, later]))).toBe(true);
+      // The inspect of the exec is the one of the engine, with the ID of the broker.
+      const inspectedExec = await send("GET", `/v1.47/exec/${id}/json`, []);
+      expect(JSON.parse(inspectedExec.body)).toMatchObject({ ID: id, ContainerID: "b1" });
+      socket.destroy();
+      // A later dial: the builder runs, the exec of the engine (no exec of the broker).
+      const again = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+      expect(JSON.parse(again.body)).toEqual({ Id: "x1" });
+    } finally {
+      open();
+      startGate = Promise.resolve();
+      atGate = () => {};
+      await slow.builderIdle();
+      port = own;
+      slow.close();
+      front.close();
+      take();
+    }
   });
 
   test("a mirror that the engine cannot pull: the builder uses the pinned Docker Hub image (the same content)", async () => {
@@ -753,6 +938,7 @@ describe("BuildKit: the request handler with a fake engine", () => {
     port = (await mirrored.ready).port!;
     try {
       expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+      await mirrored.builderIdle();
       const calls = seen.splice(0, seen.length);
       expect(calls.map((entry) => `${entry.method} ${entry.path}${entry.search}`)).toEqual([
         `POST /images/create?fromImage=${encodeURIComponent(MIRROR)}`,
@@ -769,7 +955,11 @@ describe("BuildKit: the request handler with a fake engine", () => {
       builder = null;
       hasImage = false;
       pullError = "connection refused";
+      await send("GET", "/containers/sand-builder/json", []);
+      await mirrored.builderIdle();
+      // The next inspect shows the message of that start.
       const answer = await send("GET", "/containers/sand-builder/json", []);
+      await mirrored.builderIdle();
       expect(answer.status).toBe(200);
       expect(JSON.parse(answer.body).State.Error).toBe(
         `sand: the BuildKit builder of the sandbox needs the image ${MIRROR}, and the engine cannot pull it: ${MIRROR}: unauthorized; ${BUILDKIT_IMAGE}: connection refused`,
@@ -791,9 +981,15 @@ describe("BuildKit: the request handler with a fake engine", () => {
     const archive = join(dir, "buildkit-image.tar.gz");
     writeFileSync(archive, PRELOAD);
     const own = port;
+    /** An inspect of the builder, and the end of the start that it began. */
+    let inspect: () => Promise<void> = async () => {};
     const withArchive = async (settings: typeof DEFAULT_BUILDER, run: () => Promise<void>) => {
       const other = startBroker({ scope: { ...scope, builder: settings }, engine: { host: "127.0.0.1", port: engine.port } }, "127.0.0.1:0");
       port = (await other.ready).port!;
+      inspect = async () => {
+        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        await other.builderIdle();
+      };
       try {
         await run();
       } finally {
@@ -803,7 +999,7 @@ describe("BuildKit: the request handler with a fake engine", () => {
     };
     try {
       await withArchive({ ...DEFAULT_BUILDER, archive }, async () => {
-        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        await inspect();
         const calls = seen.splice(0, seen.length);
         expect(calls.map((entry) => `${entry.method} ${entry.path}${entry.search}`)).toEqual([
           "POST /images/load?quiet=1",
@@ -816,21 +1012,21 @@ describe("BuildKit: the request handler with a fake engine", () => {
         expect(builder!.labels[LABEL_BUILDER_CONFIG]).toBe((builderContainer(scope, DEFAULT_BUILDER, null).Labels as Record<string, string>)[LABEL_BUILDER_CONFIG]);
         // A new builder: the engine has the image, no load and no pull.
         builder = null;
-        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        await inspect();
         expect(take()).toEqual(["POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
       });
       // The mirror of a deployment (the same digest): the archive too.
       builder = null;
       hasLocal = false;
       await withArchive({ ...DEFAULT_BUILDER, image: MIRROR, archive }, async () => {
-        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        await inspect();
         expect(take()[0]).toBe("POST /images/load?quiet=1");
       });
       // The archive is missing: the pull, as before.
       builder = null;
       hasLocal = false;
       await withArchive({ ...DEFAULT_BUILDER, archive: join(dir, "none.tar.gz") }, async () => {
-        expect((await send("GET", "/containers/sand-builder/json", [])).status).toBe(200);
+        await inspect();
         expect(take()[0]).toBe(`POST /images/create?fromImage=${encodeURIComponent(BUILDKIT_IMAGE)}`);
       });
       // Another image (another digest): the archive is not of it; the engine looks for that image (no load).
@@ -838,7 +1034,7 @@ describe("BuildKit: the request handler with a fake engine", () => {
       hasLocal = false;
       const other = `moby/buildkit@sha256:${"1".repeat(64)}`;
       await withArchive({ ...DEFAULT_BUILDER, image: other, archive }, async () => {
-        await send("GET", "/containers/sand-builder/json", []);
+        await inspect();
         const calls = take();
         expect(calls[0]).toBe(`GET /images/${other}/json`);
         expect(calls).not.toContain("POST /images/load?quiet=1");
