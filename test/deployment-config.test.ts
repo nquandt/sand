@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan } from "../scripts/deployment-config.ts";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -457,4 +459,33 @@ test("freshLogin: a no-op outside GitHub Actions", async () => {
   clock += 60 * 60_000;
   await ensure();
   expect(logins).toBe(0);
+});
+
+test("tarExtractCall gives tar only relative names (GNU tar of Git for Windows reads C:... as a remote host)", () => {
+  const parent = tmpdir();
+  const dir = join(parent, "sand-base-abc");
+  const call = tarExtractCall(`${dir}.tar`, dir);
+  expect(call).toEqual({ cwd: parent, args: ["tar", "-xf", "sand-base-abc.tar", "-C", "sand-base-abc"] });
+  for (const arg of call.args) {
+    expect(arg).not.toMatch(/^[A-Za-z]:/);
+    expect(arg).not.toMatch(/^[\/]/);
+    expect(arg).not.toContain(":");
+  }
+  expect(() => tarExtractCall(join(parent, "elsewhere", "x.tar"), dir)).toThrow("is not next to");
+});
+
+test("tarExtractCall unpacks an archive with the tar in PATH", async () => {
+  const parent = mkdtempSync(join(tmpdir(), "sand-tar-test-"));
+  try {
+    mkdirSync(join(parent, "src"));
+    writeFileSync(join(parent, "src", "hello.txt"), "hello");
+    await Bun.$`tar -cf base.tar -C src hello.txt`.cwd(parent).quiet();
+    const dir = join(parent, "base");
+    mkdirSync(dir);
+    const call = tarExtractCall(join(parent, "base.tar"), dir);
+    await Bun.$`${call.args}`.cwd(call.cwd).quiet();
+    expect(readFileSync(join(dir, "hello.txt"), "utf8")).toBe("hello");
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
 });

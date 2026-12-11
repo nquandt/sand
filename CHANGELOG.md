@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Fix (deploy, Windows): every disk image build from a Windows PC (`--stage-image`, `--base-image`, `--base-image-if-needed`) failed with `/usr/bin/tar: Cannot connect to C: resolve failed`: the tar of Git for Windows (GNU tar) comes before the bsdtar of System32 in PATH and reads an absolute `C:\...` path as a remote `host:path`. The build context is now unpacked with names relative to the temp folder (`tarExtractCall` in `scripts/deployment-config.ts`), which works with GNU tar and bsdtar. The other tar call of the scripts (`writeRelayContext`) already used a relative name. Tests: `test/deployment-config.test.ts`.
+- Feature (CLI): `sand show <name>` of a cloud sandbox also gives `dockerHost`: the Docker host of the sandbox on the control plane (`ref`, `createdAt`) and its disk image (`image`, the record field `cloud.dockerHost.image` of 0.31.0; null for a Docker host made before), or null when the sandbox has no Docker host now. A local sandbox, no control plane, or no answer of the control plane (a warning on stderr): the output is the record as before. Docs: `docs/cli.md`. Tests: `test/cli-show.test.ts`.
 - Docs: work context and the names of the owner's own Azure resources are out of the docs, the changelog, comments and test data: work item IDs (`AB#<n>`) and the owner's Azure DevOps organization are gone or are placeholders (`fabrikam`, `<registry>`, `<key vault>`, `<sand-app>`, `<prefix>-feeds-id`); "owner decision" notes are neutral. No change in behaviour.
 
 ## 0.31.0

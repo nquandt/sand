@@ -11,7 +11,8 @@ import { AZURE_RESOURCE } from "../backends/azure-api.ts";
 import { DockerBackend, PROXY_ADDRESS } from "../backends/docker.ts";
 import { FakeBackend } from "../backends/fake.ts";
 import { ApiError, type PromptWaitAnswer } from "@sand/client-core/api.ts";
-import { ControlClient, noUpdateNote, type ServiceVersion } from "../client/control.ts";
+import { type CloudSandbox, ControlClient, noUpdateNote, type ServiceVersion } from "../client/control.ts";
+import { isCloudRecord, showView } from "./show.ts";
 import { IMAGE_VERSION, RESTORE_IMAGE_VERSION, VERSION, compareVersions } from "../version.ts";
 import { currentTarget } from "../contract/release.ts";
 import {
@@ -1682,9 +1683,20 @@ export async function main(argv: string[]): Promise<number> {
         else for (const [key, value] of Object.entries(next)) console.log(`${key}=${value}`);
         return 0;
       }
-      case "show":
-        printJson(engine.get(need()));
+      case "show": {
+        // A cloud sandbox: the Docker host (and its disk image) is on the control plane (src/cli/show.ts).
+        const record = engine.get(need());
+        let cloud: CloudSandbox | undefined;
+        if (control && isCloudRecord(record)) {
+          try {
+            cloud = await control.getSandbox(record.id);
+          } catch (error) {
+            console.error(`sand: warning: the control plane did not give the Docker host of "${record.name}": ${(error as Error).message}`);
+          }
+        }
+        printJson(showView(record, cloud));
         return 0;
+      }
       case "exec": {
         const result = await engine.exec(need(), { argv: rest });
         process.stdout.write(result.stdout);
