@@ -160,7 +160,9 @@ Usage:
                                            List the sandboxes. --label: all must match.
   sand label <name> [KEY=VALUE | KEY-]...  Set (KEY=VALUE) or remove (KEY-) opaque labels. No
                                            change: show the labels.
-  sand show <name>
+  sand show <name>                         The record as JSON. A cloud sandbox also has
+                                           "dockerHost": its Docker host and the disk image
+                                           of it ("image"), or null.
   sand stop <name>
   sand start <name>
   sand suspend <name>

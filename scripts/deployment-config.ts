@@ -4,6 +4,7 @@ import { gatewayKeyVariable, type McpGateway, parseGateways } from "../src/contr
 import { parseMcpCatalog } from "../src/control/gateways.ts";
 import { parseTokenAudienceDeny } from "../src/control/agents.ts";
 import { parseArgs } from "node:util";
+import { basename, dirname } from "node:path";
 import { parseServices, parseWebOrigins } from "../src/control/identity.ts";
 import { parseGitRepositories, parseGitRepositoriesText } from "@sand/repo-key/pattern";
 
@@ -250,6 +251,18 @@ export function plannedGateways(value: string | undefined): McpGateway[] {
 /** The Key Vault secrets of the sharedKey gateways: secret `gateway-key-<name>` into SAND_GATEWAY_KEY_<NAME>. */
 export function gatewayKeySecrets(gateways: McpGateway[]): { name: string; env: string }[] {
   return gateways.filter((gateway) => gateway.auth.kind === "sharedKey").map((gateway) => ({ name: `gateway-key-${gateway.name}`, env: gatewayKeyVariable(gateway.name) }));
+}
+
+/**
+ * The `tar` call that unpacks `archive` into `dir` (both in one parent folder): names relative to the parent, never an
+ * absolute path. On Windows the tar of Git (GNU tar) comes before the bsdtar of System32 in PATH, and GNU tar reads
+ * `C:\...` as a remote `host:path` ("Cannot connect to C: resolve failed"); bsdtar has no `--force-local`. A relative
+ * name works with both.
+ */
+export function tarExtractCall(archive: string, dir: string): { cwd: string; args: string[] } {
+  const cwd = dirname(dir);
+  if (dirname(archive) !== cwd) throw new Error(`the archive ${archive} is not next to ${dir}`);
+  return { cwd, args: ["tar", "-xf", basename(archive), "-C", basename(dir)] };
 }
 
 /** The labels of a disk image of the sandbox group (`aca sandboxgroup disk list`). */

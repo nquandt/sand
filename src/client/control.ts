@@ -170,7 +170,14 @@ export interface CloudSandbox {
   endpoint: string | null;
   command: string[] | null;
   /** The placement that the control plane made. Null: the control plane has no placement of this sandbox. */
-  cloud: { ref: string; generation: number; image: string; harness: string | null } | null;
+  cloud: {
+    ref: string;
+    generation: number;
+    image: string;
+    harness: string | null;
+    /** The Docker host of the sandbox, when it has one. `image` since 0.31.0. */
+    dockerHost?: { ref: string; createdAt?: string; image?: string; network?: string };
+  } | null;
   /** The name of the agent identity. An old control plane does not give this field. */
   identity?: string | null;
   /** True: the sandbox holds no token (see docs/agent-identity.md). An old control plane does not give this field. */
