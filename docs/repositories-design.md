@@ -360,3 +360,22 @@ requests, the grants, `sand approve`) are built; the card in the session (A3) is
   record.
 - With egress `open`, the list is a guard rail for public reads. It fully limits private repositories and writes,
   because the credential stays in the control plane. Full enforcement of reads needs egress `deny`.
+
+### S7: the repositories of a run (built)
+
+Platform ADR 0015 (decision 4, gap 1) adds a list for each sandbox on top of the list of the deployment: the
+session policy `policy.repositories` ([git.md](git.md#the-policy-of-a-session)).
+
+- The field: at most 20 repository keys of `@sand/repo-key` (`src/contract/session.ts:195`), one repository each, no
+  wildcard or owner prefix, checked by `sessionPolicyProblem` (`src/contract/session.ts:219`). It is stored with the
+  policy of the sandbox (`sandbox_policies.repositories`, `src/control/sessions/schema.ts:179`).
+- The Git proxy: after the list of the deployment and before the approvals (`proxyDecision`,
+  `src/control/git-access.ts:400-407`). A key outside it is refused for read and write with no request; audit
+  `git.refused`, `reason: "not_in_run_policy"`, with `sessionId` (`src/control/service.ts:2251-2263`).
+- A clone at create (`repos`) must be in the list, else 400 (`src/control/sessions/api.ts:973-976`).
+- Required (with `git`) on a session with a sandbox that an app-only service or an agent host makes for a person
+  (`src/control/sessions/api.ts:918`); optional for a person's own session and for an agent owner.
+- A later policy (`PATCH /v1/sessions/<id>`) can only narrow it (`policyWidening`, `src/contract/session.ts:257`).
+- Not covered: a sandbox made with `sand new` or `POST /v1/sandboxes` has no session policy; the MCP tools of a
+  gateway (`github__*`) are not checked against the list by Sand (the relay sends the policy as `x-sand-policy`, so
+  the gateway can).

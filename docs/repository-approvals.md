@@ -367,7 +367,7 @@ A revocation takes effect at the next Git request of the sandbox. A clone that r
 
 | Event | When | Fields |
 |---|---|---|
-| `git.refused` | A request outside the list and the grants, with no new pending request (deny mode, agent owner, already denied, too many). Once for each sandbox, key and hour. | host, key, access, reason, credential type |
+| `git.refused` | A request outside the list and the grants, with no new pending request (deny mode, agent owner, already denied, too many), or outside `policy.repositories` of the session of the sandbox (S7, reason `not_in_run_policy`, checked after the list and before the grants: never a request; [git.md](git.md#the-policy-of-a-session)). Once for each sandbox, key and hour. | host, key, access, reason, credential type; `sessionId` for `not_in_run_policy` |
 | `git.access.requested` | A new pending request. | request ID, sandbox, key, access |
 | `git.access.approved` | A decision, or a grant `via: "create"`. | request ID, grant ID, scope, access, expiry, by |
 | `git.access.denied` | A deny. | request ID, by |

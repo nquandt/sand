@@ -5,7 +5,8 @@
  *
  * Where it is enforced:
  * - The Git proxy (`gitRefusal`, `outsidePrefix`): `none` refuses clone, fetch and push; `read` refuses a push;
- *   `push-branch` refuses a ref update outside `refs/heads/<branchPrefix>`.
+ *   `push-branch` refuses a ref update outside `refs/heads/<branchPrefix>`. S7: `repositories` refuses every other
+ *   repository, after the repository list of the deployment and with no approval request (`proxyDecision`).
  * - The MCP calls through `/relay/<name>` (gateways and service relays, `mcpRefusal`): Sand has no pull-request path of
  *   its own, so it refuses the `tools/call` of the pull-request and content-write tools of the GitHub and Azure DevOps
  *   MCP servers that the policy does not allow. The relay also sends the policy as `x-sand-policy`, so that a gateway

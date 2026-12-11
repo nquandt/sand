@@ -1,4 +1,5 @@
 import { displayKey, hostedKey, listAccess, type GitRepositories } from "@sand/repo-key/pattern";
+import { policyHasRepository } from "../contract/session.ts";
 import { isAgentOwner } from "../contract/service.ts";
 import { newGrantId } from "./docker-host.ts";
 import { decideGitAccess, type GitAccess as Access, type GitDecision, type RefusalReason } from "./git-list.ts";
@@ -381,6 +382,8 @@ const GO_AROUND = "sand: Do not try another way to get this repository. Tell the
  * The decision of the proxy (docs/repository-approvals.md, sections 5 and 6): no list or a listed key passes; with
  * `outside: "ask"`, a live grant of the sandbox passes, else the sandbox gets a pending request (or the open one, a
  * recent deny, too many). `outside: "deny"`, an agent owner, a caller that is not a sandbox: refused as in slice A1.
+ * S7: after the list and before the grants and requests, a key outside `repositories` (the policy of the session of
+ * the sandbox) is refused, for read and write, with no request: no person is there to approve it.
  */
 export async function proxyDecision(input: {
   list: GitRepositories | null;
@@ -391,13 +394,21 @@ export async function proxyDecision(input: {
   sandbox: { userId: string; sandboxId: string } | null;
   approvals: GitAccessStore | null;
   actor: string;
+  /** S7: `policy.repositories` of the sandbox. Null or not there: no limit of the session. */
+  repositories?: string[] | null;
 }): Promise<ProxyOutcome> {
   const listed: GitDecision = decideGitAccess(input);
+  const { key, sandbox, approvals, access, repositories } = input;
+  if ((listed.allow || listed.reason === "not_listed") && repositories && !(key && policyHasRepository(repositories, key))) {
+    return {
+      allow: false, code: "not_allowed", reason: "not_in_run_policy", refusedRecord: true, request: null,
+      lines: [`sand: The policy of this run does not include ${key ? displayKey(key) : "this Git address"}: this sandbox cannot use it.`, GO_AROUND],
+    };
+  }
   if (listed.allow) return { allow: true, grant: null };
   const refused = (decision: Extract<GitDecision, { allow: false }>): ProxyOutcome => ({
     allow: false, code: "not_allowed", reason: decision.reason, lines: decision.lines, refusedRecord: true, request: null,
   });
-  const { key, sandbox, approvals, access } = input;
   if (listed.reason !== "not_listed" || !key || !sandbox || !approvals) return refused(listed);
   const grant = await approvals.liveGrant(sandbox.userId, sandbox.sandboxId, key, access);
   if (grant) return { allow: true, grant: grant.id };

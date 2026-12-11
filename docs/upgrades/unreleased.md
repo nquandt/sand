@@ -3,7 +3,7 @@ version: unreleased
 from: 0.31.0
 deploy: same-flags
 image-recipe: 33
-database: none
+database: additive
 rollback: yes
 cli: any
 ---
@@ -12,7 +12,16 @@ cli: any
 
 ## Before the deploy
 
-Nothing.
+S7 (a repository list on the session policy, docs/git.md, "The policy of a session"): an app-only service
+(`SAND_SERVICES` mode `app`, with `x-sand-on-behalf-of`) that makes a session with a sandbox (`sandbox: { new: {} }`
+or `sandboxId`) must now send `policy` with `git` and `repositories`, else `400 policy_required`. The caller that
+breaks is Orchestra (`SAND_SERVICES` mode `app`; platform `docs/contracts.md`, "Orchestra → Sand") when it makes a
+session with a sandbox: before this deploy it must send, on each such create,
+`"policy": { "git": "read" | "push-branch", ("branchPrefix": "<prefix>/",) "repositories": ["<owner>/<name>", ...] }`
+with the repositories that the run uses (at most 20), and each `repos` entry in that list. An existing service
+sandbox with no policy cannot take a new session of an app-only service: make a new sandbox. Not changed: a person's
+own sessions (CLI, web), a service with a delegated token (mode `delegated`), and Agent Plane (`agent-host`, its
+sessions are owned by `agent:<identity>`). Check `SAND_SERVICES` for other entries with mode `app`.
 
 ## The deploy
 
@@ -41,9 +50,15 @@ has new rules, and a stopped one gets them at its start.
 - `GET /v1/version` gives the new version.
 - `aca sandbox list --query "[].{name:name}" -o table` only (never `-o json`). After 10 minutes the audit log has
   `sandbox.token` rows with `rules: set` and `reason: upgrade`, and a cloud sandbox still reaches the gateway, Git and Docker.
+- S7: `POST /v1/sessions` of an app-only service with `sandbox: { new: {} }` and no `policy` gets `400 policy_required`.
 
 ## Rollback
 
 A deploy of 0.31.0 is possible. 0.31.0 does not know the egress tickets: the requests of a cloud sandbox whose policy
 holds a ticket get `401` until `sand agent <name> --new-token` sets the sandbox token into its policy again (the same for
 the relay grant tokens after the relay of 0.31.0 runs again).
+
+S7: the column `sandbox_policies.repositories` (added at the start) stays; 0.31.0 does not read it, thus the sandboxes
+of a policy with `repositories` can again reach each repository that the deployment list and the login permit, and a
+create with `policy.repositories` gets 400 (`policy` is strict in 0.31.0). Stop the app-only service runs that need the
+list before a rollback.

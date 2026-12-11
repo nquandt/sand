@@ -17,7 +17,9 @@ export type RefusalReason =
   /** An agent owner: nobody can approve (D8). */
   | "agent_owner"
   /** No repository key for the path. */
-  | "no_key";
+  | "no_key"
+  /** S7: the key is not in `policy.repositories` of the session of the sandbox (no approval request). */
+  | "not_in_run_policy";
 
 export type GitDecision =
   | { allow: true }

@@ -71,10 +71,10 @@ If the branch is `main`, `master`, or the default branch, the command pushes to 
 ## The policy of a session
 
 The create call of a session with a new sandbox (`POST /v1/sessions` with `sandbox: { new: {} }`, from a person, a
-service or an agent host) can carry a policy for that sandbox (platform ADR 0013, R-15):
+service or an agent host) can carry a policy for that sandbox (platform ADR 0013, R-15; ADR 0015, S7):
 
 ```json
-{ "policy": { "git": "push-branch", "branchPrefix": "agent/builder/", "pullRequest": "draft" } }
+{ "policy": { "git": "push-branch", "branchPrefix": "agent/builder/", "pullRequest": "draft", "repositories": ["nquandt/sand"] } }
 ```
 
 | Field | Values | Effect |
@@ -84,6 +84,14 @@ service or an agent host) can carry a policy for that sandbox (platform ADR 0013
 | | `push-branch` | A push can update only `refs/heads/<branchPrefix>...`: no other branch, no default branch, no tag. A delete under the prefix is allowed. |
 | `branchPrefix` | 1 to 5 path parts, each followed by `/` | Required with `push-branch`, refused with another value. |
 | `pullRequest` | `none`, `draft`, `open` | The MCP calls through `/relay/<name>` (below). |
+| `repositories` | 0 to 20 repository keys | S7. The Git proxy refuses every other repository, for clone, fetch and push, with no approval request. A `repos` entry of the same call that is not in the list is a 400. |
+
+`repositories` takes the keys of `@sand/repo-key`: `owner/name` (GitHub, also `github.com/owner/name`),
+`dev.azure.com/<org>/<project>/<repo>`, `<host>/<path>`. Each entry is one repository: no empty entry, no wildcard
+(the patterns of the deployment list have none either), no owner prefix (`github.com/nquandt`), no URL, scheme or
+credential, no key two times (the comparison ignores case and the GitHub host). At most 20
+(`MAX_POLICY_REPOSITORIES`, the `MAX_REPOS` of a session; `src/contract/session.ts:189`). `[]` permits no
+repository. Validation: `sessionPolicyProblem` (`src/contract/session.ts:219`), 400 `invalid`.
 
 Not set: no limit, as before. The policy only narrows. The repository list of the deployment, the protected
 branches (a push to the default branch is still refused under the prefix rule and the rule of protected branches),
@@ -92,6 +100,19 @@ the Git policy of an identity and the login of the person still apply. A policy 
 `sandbox_policies`), also after its session is archived; a fresh start (`from`) does not take it. `GET` of the
 session shows it as `policy` (null when none).
 
+**Required for delegated sessions (S7).** A session with a sandbox (`sandbox: { new: {} }` or `sandboxId`) that an
+app-only service (`x-sand-on-behalf-of`) or an agent host makes for a person must carry `policy.git` and
+`policy.repositories` (for `sandboxId`: the policy that the sandbox has), else `400 policy_required`
+(`needsRunPolicy`, `src/control/sessions/api.ts:94`, `:918`). A person's own session (CLI, web), a delegated token
+of a service and an agent owner: optional, as before.
+
+**Updates only narrow (S7).** `PATCH /v1/sessions/<id>` with `policy` (the whole new policy) replaces the policy of
+the sandbox of the session when it is the same or narrower in each field (`policyWidening`,
+`src/contract/session.ts:257`): no repository added, `git` only down (`push-branch` → `read` → `none`), a
+`branchPrefix` only longer, `pullRequest` only down, no feed added, and no field dropped (not there is no limit).
+Else `403 policy_widening`; the store checks it in the transaction that writes it
+(`src/control/sessions/store.ts:857`). A sandbox with no policy takes any policy. A session with no sandbox: 409.
+
 **The Git proxy.** It reads the policy of the sandbox before the repository list and before it adds a credential,
 thus a refusal never reaches the Git host:
 
@@ -99,11 +120,22 @@ thus a refusal never reaches the Git host:
   `remote: sand: This sandbox has no Git access: the policy of its session is git "none".` (or `... can clone and
   fetch, but not push ... git "read".`) and `remote: sand: Do not try another way. Tell the user, and do other
   work.` Audit `git.refused` with `reason: "session_policy"` and `policy`, at most once an hour for each sandbox,
-  repository and access (as for the repository list).
+  repository and access (as for the repository list). Thus with `git: "read"` a push to a repository of
+  `repositories` is still refused.
 - `push-branch` refuses the whole push when one ref is outside the prefix. Git shows
   `! [remote rejected] <ref> (outside the branch prefix <prefix> of this session)` and the `remote: sand:` line
   `<ref>: this sandbox pushes only branches under "<prefix>" ...`. Audit `git.push.refused` with
   `reason: "branch_prefix"`, `refs` and `prefix`.
+- `repositories` (S7) applies after the repository list of the deployment and before the approvals
+  (`proxyDecision`, `src/control/git-access.ts:388`; called at `src/control/service.ts:2236`). A refusal of the list
+  (`deny`, an agent owner, no key) stays as it is. A key outside `repositories` gets `403`, for read and for write,
+  and no approval request: no person is there to approve. Git shows
+  `remote: sand: The policy of this run does not include github.com/<owner>/<name>: this sandbox cannot use it.` and
+  `remote: sand: Do not try another way to get this repository. Tell the user, and do other work.` Audit
+  `git.refused` with `reason: "not_in_run_policy"`, `repository`, `access`, `sandboxId` and `sessionId` (the
+  session that made the policy), at most once an hour for each sandbox, repository and access. A key in
+  `repositories` that the deployment list does not have still goes to the approvals of the person
+  (repository-approvals.md).
 
 **Pull requests.** Sand has no pull-request API of its own: an agent opens a pull request with an MCP tool of a
 gateway (Switchboard: `github__*`, `ado__*`) or of a relay. The relay reads each JSON-RPC `tools/call` (also in a
@@ -347,8 +379,8 @@ The deploy script gives `SAND_GITHUB_APP_ID` and `SAND_GITHUB_APP_KEY` from `--g
 
 | Step | Content |
 |---|---|
-| Limits for each sandbox (GIT-3, GIT-5) | The sandbox token gets a list of repositories and a "read-only" option. The proxy refuses all other requests. `sand new` sets the list from the repositories of `--from`. |
-| A list for the deployment, and approvals | A list of repositories for all sandboxes of a deployment, and an approval by the owner of the sandbox for a repository outside it. See `repository-approvals.md`. |
+| Limits for each sandbox (GIT-3, GIT-5) | Built for a sandbox made by a session: `policy.git: "read"` (R-15, the first check of the Git proxy, `src/control/service.ts:2211-2227`) and `policy.repositories` (S7: `src/contract/session.ts:195`; the proxy check in `proxyDecision`, `src/control/git-access.ts:400-407`, called at `src/control/service.ts:2236`), required for a session that an app-only service or an agent host makes for a person (`src/control/sessions/api.ts:918`), narrowing updates only (`src/contract/session.ts:257`). See "The policy of a session". Not built: a list for a sandbox made with `sand new` or `POST /v1/sandboxes` (no session policy), and `sand new` setting it from the repositories of `--from`. |
+| A list for the deployment, and approvals | Built (slices A1 and A2): a list of repositories for all sandboxes of a deployment, and an approval by the owner of the sandbox for a repository outside it. See `repository-approvals.md`. Not built: the card in the session (A3). |
 | Author identity (GIT-4) | `sand new` sets `user.name` and `user.email` in the sandbox from the GitHub account of the engineer. |
 | Azure DevOps (GIT-1, M2) | Slice 1 is built (preview): `sand login azure-devops`, the proxy and the gitconfig for all ADO URL forms. See `azure-devops-design.md` for the design and the next slices. |
 | Unattended jobs: tests (GIT-6, DEC-3) | Test the installation tokens against GitHub and Key Vault. Add a check of the branch for a push (the App installation cannot limit branches). |

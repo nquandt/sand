@@ -34,11 +34,12 @@ import {
   DEFAULT_SESSION_MAX_TURNS,
   type SessionEndReason,
   sessionPolicyProblem,
+  policyHasRepository,
 } from "../../contract/session.ts";
-import { SERVICE_EVENT_WAIT_MAX_SECONDS } from "../../contract/service.ts";
+import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS } from "../../contract/service.ts";
 import { Hub, sseResponse, type SessionSignal } from "./hub.ts";
 import { TURN_END } from "./reducer.ts";
-import type { SessionStore, TerminalSandbox } from "./store.ts";
+import { PolicyWideningError, type SessionStore, type TerminalSandbox } from "./store.ts";
 import type { ModelList } from "../../contract/models.ts";
 import { getHarness } from "../../harness/registry.ts";
 import { newSandboxId } from "../../engine/engine.ts";
@@ -86,6 +87,13 @@ export interface SessionUser {
 const actorOf = (user: SessionUser): string => user.host?.actor ?? user.id;
 /** The source of a prompt: `host:<appId>` for an agent host; else the default of the store. */
 const sourceOf = (user: SessionUser): string | undefined => (user.host && user.via ? `host:${user.via}` : undefined);
+/**
+ * S7: true when the session of this caller needs a policy with "git" and "repositories": an app-only service or an
+ * agent host that acts for a person. A person, a delegated token of a service and an agent owner: optional.
+ */
+const needsRunPolicy = (user: SessionUser): boolean => !isAgentOwner(user.id) && (user.app === true || user.host !== undefined);
+const RUN_POLICY_REQUIRED =
+  'a session that a service or an agent host makes for a person needs "policy" with "git" and "repositories" (the repositories that the run may use); docs/service-callers.md';
 
 /** An open stream of a person, or of a service for the person (`via`). A revoke or a removed person ends it. */
 interface OpenStream {
@@ -629,8 +637,24 @@ export class SessionApi {
             throw new SessionApiError(400, "invalid", `a session has ${MAX_REPOS} repositories at most`);
           }
         }
+        // S7: a new policy for the sandbox of the session. It is checked here; the store checks in its transaction that
+        // it only narrows the policy that the sandbox has (`policyWidening`).
+        if (patch.policy) {
+          const problem = sessionPolicyProblem(patch.policy);
+          if (problem) throw new SessionApiError(400, "invalid", problem);
+          if (!session.currentSandboxId) throw new SessionApiError(409, "conflict", '"policy" needs a session with a sandbox');
+          if (needsRunPolicy(user) && (patch.policy.git === undefined || patch.policy.repositories === undefined)) {
+            throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
+          }
+        }
         const others: string[] = [];
-        const changed = await this.store.patchSession(user.id, id, { ...patch, repos }, others);
+        let changed: Session | null;
+        try {
+          changed = await this.store.patchSession(user.id, id, { ...patch, repos }, others);
+        } catch (error) {
+          if (error instanceof PolicyWideningError) throw new SessionApiError(403, "policy_widening", error.message);
+          throw error;
+        }
         if (!changed) throw new SessionApiError(404, "not_found", "no such session");
         await this.changed(id, []);
         // The archive of a sandbox also archived its other sessions.
@@ -889,6 +913,14 @@ export class SessionApi {
       if (!sandbox || (user.via && sandbox.via !== user.via)) throw new SessionApiError(404, "not_found", "no such sandbox");
       if (sandbox.backend !== body.backend) throw new SessionApiError(400, "invalid", `the sandbox is on the backend "${sandbox.backend}", not "${body.backend}"`);
     }
+    // S7 (platform ADR 0015, decision 4): a session with a sandbox that an app-only service or an agent host makes for a
+    // person carries "git" and "repositories": the new policy, or the policy that the existing sandbox has.
+    if (needsRunPolicy(user) && (body.sandbox || body.sandboxId)) {
+      const policy = body.policy ?? (body.sandboxId ? await this.store.sandboxPolicy(user.id, body.sandboxId) : null);
+      if (policy?.git === undefined || policy.repositories === undefined) {
+        throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
+      }
+    }
     if (body.sandboxId && body.mode === "chat") {
       const holder = await this.store.chatSessionOnSandbox(user.id, body.sandboxId);
       // A retry with the same clientRequestId finds its own session in the receipt below.
@@ -938,6 +970,10 @@ export class SessionApi {
     if (body.policy?.git === "none" && clones.length > 0) {
       throw new SessionApiError(400, "invalid", '"policy.git": "none" cannot clone repositories; give no "repos"');
     }
+    // S7: the Git proxy would refuse the clone of a repository outside "policy.repositories".
+    const repositories = body.policy?.repositories;
+    const unlisted = repositories ? clones.find((spec) => !policyHasRepository(repositories, spec.repo)) : undefined;
+    if (unlisted) throw new SessionApiError(400, "invalid", `"repos": ${unlisted.repo} is not in "policy.repositories"`);
     // The model of a chat: the selection of the person, else the default. No model: refuse before the sandbox starts.
     let model = body.model;
     if (body.mode === "chat") {

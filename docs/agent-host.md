@@ -250,13 +250,13 @@ The `SAND_SERVICES` entry of the host can have its own relay:
   `AGENTPLANE_RUN_TOOLS_GATEWAY=agentplane` and needs no `SAND_GATEWAYS` entry for the run tools (before, the entry
   `agentplane-runs` made the run tools a gateway that each sandbox could reach).
 
-### The policy of a run (R-15)
+### The policy of a run (R-15, S7)
 
 The create call of a session with a new sandbox can carry `policy` ([git.md](git.md#the-policy-of-a-session)):
 
 ```json
 { "sandbox": { "new": {} },
-  "policy": { "git": "push-branch", "branchPrefix": "agent/<agent>/", "pullRequest": "draft" } }
+  "policy": { "git": "push-branch", "branchPrefix": "agent/<agent>/", "pullRequest": "draft", "repositories": ["<owner>/<name>"] } }
 ```
 
 Agent Plane computes the capabilities of the run (platform guard, then the identity's Git policy, then the agent
@@ -268,10 +268,21 @@ definition, then the persona, then the profile; each level only narrows) and sen
 | `git: read` | `git: "read"` |
 | `git: push-branch` | `git: "push-branch"`, `branchPrefix: "agent/<agent>/"` |
 | `pullRequest: none`, `draft`, `open` | `pullRequest`, the same value |
+| The repositories of the run (S7) | `repositories`: at most 20 repository keys; each `repos` entry must be one of them |
 
 Sand cannot widen the policy: the repository list of the deployment, the protected branches and the Git policy of
 the identity still apply. A sandbox keeps its policy for its life (also when its session is archived); `GET` of the
 session shows it as `policy`. Agent Plane also leaves out the MCP servers that the persona does not need.
+
+S7 (built; platform ADR 0015, decision 4): with `repositories`, the Git proxy refuses every other repository of the
+sandbox, after the repository list of the deployment, for read and for write (`proxyDecision`,
+`src/control/git-access.ts:400-407`). An agent owner never gets an approval request, with or without the list
+(`agent_owner`, `not_in_run_policy`; `test/git-access.test.ts`). For an agent owner (`agent:<identity>`) the field
+is optional, as before; a session that the host makes for a person (R-7, not built yet: the host path refuses
+`x-sand-on-behalf-of`) must carry `git` and `repositories`, else `400 policy_required`
+(`needsRunPolicy`, `src/control/sessions/api.ts:94`). The host can narrow the policy of a running session with
+`PATCH /v1/sessions/<id>` and `policy`; a wider policy (a new repository, `read` to `push-branch`) is
+`403 policy_widening`.
 
 ### One identity for the agent and for the caller of Agent Plane
 
