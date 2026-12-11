@@ -193,3 +193,56 @@ export class SettingsAckFilter {
     return Buffer.concat(out);
   }
 }
+
+// == The held dial, shared by the broker and the tunnel client of a cloud sandbox
+
+/** The name of the builder for the agent: `docker-container://sand-builder` (builder.ts re-exports it). */
+export const BUILDER_NAME = "sand-builder";
+/** The only command of an exec in the builder: the buildx remote driver runs it through `docker exec -i`. */
+export const DIAL_STDIO = ["buildctl", "dial-stdio"];
+/** The longest `sand:` message in a gRPC answer (one HTTP/2 frame). */
+export const MAX_DIAL_MESSAGE = 4000;
+
+/**
+ * The header of the two layers of the held dial (docs/docker-design.md, "A slow start of the builder"). The tunnel
+ * client in a cloud sandbox (src/docker-host/held-dial.ts) answers the dial itself while the Docker host starts: it
+ * sent the SETTINGS of a server to the client and takes out the client's ACK of them. When it then starts the exec in
+ * the broker, it sends `X-Sand-Dial: answered`: the broker holds that start as before, but sends no SETTINGS of its
+ * own and takes out no ACK (the bytes that it gets are the ones for buildkitd). With no header (the Docker backend, a
+ * direct request) the broker answers as the only layer.
+ */
+export const DIAL_ANSWERED_HEADER = "X-Sand-Dial";
+export const DIAL_ANSWERED = "answered";
+
+/** True if the request head has `X-Sand-Dial: answered` (any case of the name). */
+export function dialAnswered(headers: string[]): boolean {
+  return headers.some((header) => /^x-sand-dial:\s*answered\s*$/i.test(header));
+}
+
+/**
+ * True for the exec body of `buildctl dial-stdio` as the buildx remote driver sends it: exactly that command, with no
+ * user, no environment, no working directory, no TTY and no privilege.
+ */
+export function isDialStdio(spec: Record<string, unknown>): boolean {
+  const cmd = spec.Cmd;
+  const exact = Array.isArray(cmd) && cmd.length === DIAL_STDIO.length && cmd.every((part, index) => part === DIAL_STDIO[index]);
+  const empty = (value: unknown) => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+  return exact && spec.Privileged !== true && spec.Tty !== true && empty(spec.User) && empty(spec.Env) && empty(spec.WorkingDir);
+}
+
+/** The answer head of an exec start (no TTY): 101 for a hijack (`Upgrade: tcp`), else 200 and the stream. */
+export function execStreamHead(upgrade: boolean): string {
+  return upgrade
+    ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+    : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n";
+}
+
+/** The answer of an inspect of the builder while it starts: it is there, not running yet (and the last error). */
+export function startingBuilderInspect(error = ""): Record<string, unknown> {
+  return { Id: "", Name: `/${BUILDER_NAME}`, State: { Status: "created", Running: false, ExitCode: 0, Error: error }, Config: { Labels: {} } };
+}
+
+/** The inspect of a held exec that has no exec of the engine: running while held, else ended with the code 1. */
+export function heldExecInspect(id: string, failed: boolean, stdin: boolean): Record<string, unknown> {
+  return { ID: id, Running: !failed, ExitCode: failed ? 1 : 0, ContainerID: "", OpenStdin: stdin, ProcessConfig: { entrypoint: "buildctl", arguments: ["dial-stdio"], tty: false } };
+}

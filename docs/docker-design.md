@@ -1893,18 +1893,57 @@ Since recipe 31 the broker holds the dial instead (`src/docker-broker/broker.ts`
 - A second request during the start joins the same start (it does not queue behind it).
 
 So the first build works with no step of the person and with no warm-up of the Docker host at each sandbox start
-(rejected: the Docker host costs while it runs, and most sandboxes do not build). Other options: a longer deadline
-(not a setting of buildx), and a tunnel client in the sandbox that reads the HTTP of the dial (the tunnel passes bytes
-only; the broker is the place that knows the builder).
+(rejected: the Docker host costs while it runs, and most sandboxes do not build). Another option was a longer deadline
+(not a setting of buildx).
 
-The limit: the held dial starts when the broker answers. The cold start of the Docker host itself (the tunnel waits for
-the Docker host and its broker) still counts in the 20 s of the first connect. If that alone takes more than 20 s,
-buildx bootstraps, and the start of the builder has the 20 s of the bootstrap.
+With recipe 31 alone the held dial started when the broker answered: the cold start of the Docker host itself (the
+tunnel waits for the Docker host and its broker) still counted in the 20 s of the first connect. Since recipe 32 the
+tunnel client of the sandbox (`sand-docker-tunnel`, `src/docker-host/tunnel.ts`) holds the dial too, in front of the
+Docker host (`src/docker-host/held-dial.ts`):
+
+- The tunnel reads the head of the first request of each connection (the Docker API is plain HTTP on
+  127.0.0.1:2375). It answers here only the requests of the dial of buildx, and only while the Docker host does not
+  answer: the ping (`/_ping`, with the API version of the last ping of the broker, else 1.52, the API of Docker 29),
+  the inspect of `sand-builder` (there, not running), the exec create of `buildctl dial-stdio` (the command that the
+  broker checks, with stdin; an exec ID of the tunnel, `sand-dial-held-...`), its inspect and its start. Each other
+  request (a `docker exec` of a person too) waits for the Docker host, as before.
+- "Does not answer": the connection of the tunnel has no "ready" yet (the exec tunnel: the control plane sends it when
+  the port in the Docker host is connected; the relay: the connection is there). A request waits up to 1.5 s for it
+  (less than the 2.5 s of the first ping of the docker CLI); after one such wait with no answer, the next requests of
+  the dial are answered at once until a connection is ready. A Docker host that runs is never answered for.
+- The start answers 101 at once with the SETTINGS frame of an HTTP/2 server, and the tunnel keeps each byte of the
+  client. When the Docker host answers, the tunnel sends the exec create of the client to the broker and starts that
+  exec with the header `X-Sand-Dial: answered`, then gives it the kept bytes and pipes both ways. The broker holds it
+  as above if the builder must be made.
+- The hold has a limit of 5 minutes. A Docker host that cannot start, an exec that the broker refuses, or the end of
+  the limit gives the answer of "Errors of the builder": the `sand:` message on stderr and `FAILED_PRECONDITION`.
+- The Docker host still starts at the first connection (the control plane starts it for the tunnel; the closed
+  connection of an answered request does not stop that). No warm-up at the sandbox start.
+
+The two layers never send two SETTINGS frames or take out two ACKs. The layer that sends the SETTINGS takes out the ACK
+of the client for it (`SettingsAckFilter`):
+
+- The tunnel answered the start: it sent the SETTINGS and takes out its ACK. Its start to the broker has
+  `X-Sand-Dial: answered`, so the broker sends no SETTINGS (also not in the answer of a failed builder) and takes
+  out nothing. buildkitd gets the client preface with no ACK; the ACK for the SETTINGS of buildkitd goes on.
+- The Docker host answered (it runs): the tunnel passes the bytes, and the broker holds as in recipe 31.
+- A broker of recipe 31 (a Docker host not made again yet) does not know the header: it sends its own SETTINGS and
+  takes out the first ACK that it sees. The client sends its ACKs in the order of the SETTINGS frames, so the tunnel
+  takes out the ACK of its own SETTINGS and the broker the ACK of its own; buildkitd still gets no ACK. No double
+  filter.
+
+What remains: a Docker host (and its builder) that takes more than 5 minutes fails with the `sand:` message. The docker
+CLI of the dial must reach the tunnel (`DOCKER_HOST=tcp://127.0.0.1:2375`); the Docker backend has no tunnel, and its
+broker answers at once. buildx must dial with `docker exec -i sand-builder buildctl dial-stdio` (the builder `sand` of
+`/etc/sand-env`); another builder of the person is not held.
 
 CI (`buildkit`, sandbox E) puts a slow engine in front of the engine: it delays the start of the builder container by
 45 s (more than 20 s and 20 s). The first `docker build` works, with no `context deadline exceeded`, and the delay was
-there once. Unit tests (`test/docker-broker-buildkit.test.ts`) hold the start of the fake engine until the test opens
-it, and check the bytes that buildkitd gets.
+there once. Sandbox F runs the tunnel client with the held dial (in the test process) in front of its broker; its fake
+Docker host answers 50 s after the first connection. The first `docker build` works, and the tunnel held the dial
+once. Unit tests (`test/docker-broker-buildkit.test.ts`) hold the start of the fake engine until the test opens it,
+check the bytes that buildkitd gets, and run both layers together; `test/docker-tunnel-held-dial.test.ts` checks the
+tunnel (the exec tunnel and the relay, a Docker host that runs, a failed start, the limit, a broker of recipe 31).
 
 ### Tested on a real engine (CI)
 
@@ -1924,7 +1963,8 @@ of the first; `docker pull` and `docker tag` of alpine, then `FROM` the tag; a l
 Docker Hub; the Compose `FROM` with and without `additional_contexts`; and in sandbox B, `FROM` a tag of A fails with
 the answer of Docker Hub, and a step of B that asks the registry of A is refused. Since recipe 31 also a slow start of
 the builder (sandbox E: a slow engine in front of the engine delays the start of the builder container by 45 s): the
-first `docker build` works.
+first `docker build` works. Since recipe 32 also a slow start of the Docker host (sandbox F: the tunnel client of the
+sandbox with the held dial, and a Docker host that answers after 50 s): the first `docker build` works.
 
 ### Refused
 

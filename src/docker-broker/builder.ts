@@ -17,13 +17,14 @@
  * - the local registry of the sandbox (registry.ts) as the first mirror of the registry hosts of `REGISTRY_MIRRORS`
  *   (a buildkitd.toml), so that `FROM <an image of this sandbox>` resolves as on a laptop.
  *
- * The file uses only the built-in modules and seccomp-default.ts, thus it compiles with broker.ts.
+ * The file uses only the built-in modules, dial-error.ts and seccomp-default.ts, thus it compiles with broker.ts.
  */
 import { createHash } from "node:crypto";
+import { BUILDER_NAME, DIAL_STDIO, isDialStdio } from "./dial-error.ts";
 import { SECCOMP_DEFAULT } from "./seccomp-default.ts";
 
-/** The name of the builder for the agent: `docker-container://sand-builder`. */
-export const BUILDER_NAME = "sand-builder";
+/** The name of the builder for the agent (`docker-container://sand-builder`), and the one command of its execs. */
+export { BUILDER_NAME, DIAL_STDIO };
 /** On the builder container and volume: the sandbox. */
 export const LABEL_BUILDER = "sand.builder";
 /** On the builder container: the hash of its settings. A change makes the container again (the volume stays). */
@@ -102,8 +103,6 @@ export function isBuilderImage(settings: BuilderSettings, names: string[]): bool
 }
 /** The cap of the build cache (MB): buildkitd collects the old records above it. */
 export const BUILDKIT_KEEP_MB = 10240;
-/** The only command of an exec in the builder: the buildx remote driver runs it through `docker exec -i`. */
-export const DIAL_STDIO = ["buildctl", "dial-stdio"];
 /** The socket of rootless buildkitd in the image. */
 const BUILDKIT_SOCKET = "/run/user/1000/buildkit/buildkitd.sock";
 /** The cache of rootless buildkitd in the image. */
@@ -341,11 +340,7 @@ export function builderContainer(scope: BuilderScope, settings: BuilderSettings,
  * builder starts in about a second), then is `buildctl dial-stdio`.
  */
 export function builderExec(spec: Record<string, unknown>): Record<string, unknown> {
-  const cmd = spec.Cmd;
-  const exact = Array.isArray(cmd) && cmd.length === DIAL_STDIO.length && cmd.every((part, index) => part === DIAL_STDIO[index]);
-  const empty = (value: unknown) => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
-  const plain = spec.Privileged !== true && spec.Tty !== true && empty(spec.User) && empty(spec.Env) && empty(spec.WorkingDir);
-  if (!exact || !plain) {
+  if (!isDialStdio(spec)) {
     throw new Error(`the builder ${BUILDER_NAME} runs only "buildctl dial-stdio" (docker buildx with the builder "sand")`);
   }
   return {
