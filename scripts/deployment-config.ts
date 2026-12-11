@@ -616,6 +616,32 @@ export function relayGroupPlan(current: { image?: string; restartPolicy?: string
   if ((current.restartPolicy ?? "Always").toLowerCase() !== RELAY_RESTART_POLICY.toLowerCase()) return "recreate";
   return current.image === image ? "keep" : "update";
 }
+/**
+ * Wait for an Azure Container Instance operation to finish. For `properties.provisioningState`, ACI's terminal values
+ * are `Succeeded` and `Failed`; `Stopped` is a container-group instance state, not a provisioning state. See
+ * https://learn.microsoft.com/azure/container-instances/container-state.
+ */
+export async function waitForRelayProvisioningState(
+  read: () => Promise<string>,
+  options: { timeoutMs?: number; pollMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 5 * 60_000;
+  const pollMs = options.pollMs ?? 5_000;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const deadline = now() + timeoutMs;
+  let state = "unknown";
+  for (;;) {
+    state = (await read()).trim() || "unknown";
+    const remaining = deadline - now();
+    const terminal = /^(succeeded|failed)$/i.test(state);
+    if (remaining < 0 || (!terminal && remaining <= 0)) {
+      throw new Error(`the relay container group did not reach a terminal provisioning state within ${timeoutMs / 1000}s (last state: ${state}; expected Succeeded or Failed)`);
+    }
+    if (terminal) return state;
+    await sleep(Math.min(pollMs, remaining));
+  }
+}
 
 /** The answer of the Azure Artifacts feed API that the deploy reads: the IDs of the feed and of its project. */
 export interface AzureFeedIds {

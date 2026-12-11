@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall } from "../scripts/deployment-config.ts";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall, waitForRelayProvisioningState } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -402,6 +402,38 @@ test("the relay image tag follows the content of images/relay and tools/sand-rel
   // The group of 0.21 and 0.22 (restart policy Always): Azure changes a restart policy only with a delete.
   expect(relayGroupPlan({ image, restartPolicy: "Always" }, image)).toBe("recreate");
   expect(relayGroupPlan({ image: "r.azurecr.io/iroh-relay:1.6.0" }, image)).toBe("recreate");
+});
+
+test("the relay deploy polls az until ACI provisioning reaches Succeeded or Failed", async () => {
+  const states = ["Updating", "Repairing", "Succeeded"];
+  const commands: string[][] = [];
+  let clock = 0;
+  const fakeAz = async (...args: string[]) => {
+    commands.push(args);
+    return states.shift() ?? "unexpected extra poll";
+  };
+  const state = await waitForRelayProvisioningState(
+    () => fakeAz("container", "show", "--query", "provisioningState", "-o", "tsv"),
+    { timeoutMs: 20_000, pollMs: 5_000, now: () => clock, sleep: async (ms) => { clock += ms; } },
+  );
+  expect(state).toBe("Succeeded");
+  expect(commands).toHaveLength(3);
+  expect(commands[0]).toEqual(["container", "show", "--query", "provisioningState", "-o", "tsv"]);
+  expect(clock).toBe(10_000);
+
+  expect(await waitForRelayProvisioningState(async () => "Failed", { now: () => clock, sleep: async () => {} })).toBe("Failed");
+});
+
+test("the relay deploy wait times out with the last ACI state", async () => {
+  let clock = 0;
+  let polls = 0;
+  const fakeAz = async (..._args: string[]) => (polls += 1, "Creating");
+  await expect(waitForRelayProvisioningState(
+    () => fakeAz("container", "show", "--query", "provisioningState", "-o", "tsv"),
+    { timeoutMs: 10_000, pollMs: 6_000, now: () => clock, sleep: async (ms) => { clock += ms; } },
+  )).rejects.toThrow('last state: Creating');
+  expect(clock).toBe(10_000);
+  expect(polls).toBe(3);
 });
 
 test("the profile key feeds: a valid catalog becomes the JSON text of SAND_FEEDS; a bad one stops the deploy", () => {

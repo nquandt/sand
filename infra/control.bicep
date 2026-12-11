@@ -411,7 +411,9 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
     type: 'UserAssigned'
     userAssignedIdentities: union({ '${identity.id}': {} }, gitIdentities)
   }
-  dependsOn: [vaultRead, registryPull, replica, replicaWrite]
+  // Deploy the relay first: its ACI PUT can restart the group. RelayLife treats nonterminal provisioning states as
+  // starting and does not send start/stop while the group is changing.
+  dependsOn: [vaultRead, registryPull, replica, replicaWrite, relay]
   properties: {
     environmentId: environment.id
     configuration: {
