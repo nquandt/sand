@@ -5,32 +5,42 @@
 // internal network (the Docker backend with an egress that is not open), the refusals, and a second sandbox.
 //
 // It needs a Linux engine, the docker CLI with the buildx plugin in /usr/local/lib/docker/cli-plugins (as in the
-// base image) and the Compose plugin, and SAND_TEST_BUILDKIT=1 (it pulls images and builds). CI runs it in the job
-// `buildkit` on a GitHub-hosted runner. Each wait is on a signal (a log line, the end of a command), not on a time.
+// base image) and the Compose plugin, and SAND_TEST_BUILDKIT=1 (it pulls images and builds). It pulls no image from
+// Docker Hub: the pinned images come from mirror.gcr.io by the same digests. CI runs it in the job `buildkit` on a
+// GitHub-hosted runner. Each wait is on a signal (a log line, the end of a command), not on a time.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
-import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
-import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
+import { BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, BUILDKIT_REPOSITORY, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { connectHalfOpen, type HalfOpenSocket, listenHalfOpen } from "../src/docker-broker/half-open.ts";
 import { serveTunnel } from "../src/docker-host/tunnel.ts";
 import { fakeDialer } from "./fake-tunnel.ts";
 
-/** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
-const MITM_HOST = "auth.docker.io";
+/**
+ * The registry of the pinned images: mirror.gcr.io, the Docker Hub mirror of Google, by the same digests as Docker Hub.
+ * A slow Docker Hub failed the job (a pull of the engine timed out).
+ */
+const MIRROR = "mirror.gcr.io";
+/** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd go there. */
+const MITM_HOST = MIRROR;
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const enabled = process.env.SAND_TEST_BUILDKIT === "1" && process.platform === "linux";
 const root = join(import.meta.dir, "..");
 
 /** The images of the test, by digest (alpine 3.22, and oven/bun 1.3.14 alpine for the egress proxy). */
-const ALPINE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
-const BUN = "oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0";
+const ALPINE = `${MIRROR}/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`;
+const BUN = `${MIRROR}/oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0`;
 /** A `# syntax=` frontend, by digest (docker/dockerfile 1.29.0). */
-const FRONTEND = "docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183";
-/** A builder image that no registry has: the builder cannot run. */
-const MISSING_IMAGE = `moby/buildkit@sha256:${"0".repeat(64)}`;
+const FRONTEND = `${MIRROR}/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183`;
+/**
+ * The builder image of the brokers (SAND_BROKER_BUILDKIT_IMAGE, as the mirror of a deployment): BUILDKIT_IMAGE on the
+ * mirror, the same digest.
+ */
+const BUILDKIT_MIRROR = `${MIRROR}/${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}`;
+/** A builder image that no registry has (a `.invalid` registry: no name lookup succeeds): the builder cannot run. */
+const MISSING_IMAGE = `registry.invalid/${BUILDKIT_REPOSITORY}@sha256:${"0".repeat(64)}`;
 /**
  * The archive of the preloaded builder image, as the base image has it (the CI step builds the stage buildkit-image of
  * images/base/Dockerfile). Required in CI.
@@ -48,15 +58,8 @@ const SLOW_START_MS = 45_000;
  * buildx together. A delay of the fake Docker host, not a wait of the test.
  */
 const HOST_START_MS = 50_000;
-/**
- * The egress allow list of sandbox A: Docker Hub (the content hosts of src/control/feeds.ts, and the other blob hosts
- * of the Docker allow list: Docker Hub picks one) and the Alpine packages.
- */
-const ALLOW_HOSTS = [...new Set([
-  "registry-1.docker.io", "auth.docker.io", ...KNOWN_CONTENT_HOSTS["registry-1.docker.io"]!,
-  "production.cloudflare.docker.com", "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
-  "dl-cdn.alpinelinux.org",
-])];
+/** The egress allow list of sandbox A: the mirror (its tokens, manifests and blobs) and the Alpine packages. */
+const ALLOW_HOSTS = [MIRROR, "dl-cdn.alpinelinux.org"];
 
 interface Result {
   code: number;
@@ -212,9 +215,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     // openssl (the base image has it; this image gets it first).
     const proxyDir = join(dir, "proxy");
     mkdirSync(proxyDir);
-    // A rule on auth.docker.io (a harmless header): the proxy reads its HTTPS requests with its authority, as it does
-    // for a host with credentials (a package feed). The pulls of buildkitd get their tokens there: they work only if
-    // the builder trusts the authority of the sandbox (SAND_BROKER_BUILDKIT_CA).
+    // A rule on the mirror (a harmless header): the proxy reads its HTTPS requests with its authority, as it does for a
+    // host with credentials (a package feed). The pulls of buildkitd go there: they work only if the builder trusts the
+    // authority of the sandbox (SAND_BROKER_BUILDKIT_CA).
     const rules = [{ host: MITM_HOST, scheme: "https", headers: { "x-sand-test": "buildkit" } }];
     writeFileSync(join(proxyDir, "rules.json"), JSON.stringify({ forwardHeaders: { host: "x-sand-forward-host", target: "x-sand-forward-target" }, rules }));
     const created = await engine([
@@ -239,20 +242,24 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const authority = await engine(["exec", proxyName, "cat", "/proxy/ca.crt"]);
     expect(authority.out).toContain("BEGIN CERTIFICATE");
     proxyCa = `${authority.out}\n`;
-    const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa);
-    const hostB = await startBroker(sandboxB, networkB, {}, false);
+    const mirror = { SAND_BROKER_BUILDKIT_IMAGE: BUILDKIT_MIRROR };
+    const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa, mirror);
+    const hostB = await startBroker(sandboxB, networkB, {}, false, undefined, mirror);
     const hostC = await startBroker(sandboxC, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_IMAGE: MISSING_IMAGE });
-    const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
+    // The mirror setting too: all brokers of one engine have the same builder image (as on a Docker host), so the image
+    // that the other sandboxes pulled from the mirror is the builder's for D as well, and D's list leaves it out.
+    const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { ...mirror, SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
     // Sandbox E: the broker reaches the engine through the slow engine (TCP: the broker does not read the AppArmor
     // restriction of the host then, so it gets the profile that the broker of a Unix socket picks).
     const restricted = existsSync(USERNS_RESTRICTION) && readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
     const hostE = await startBroker(sandboxE, networkB, {}, false, undefined, {
+      ...mirror,
       SAND_BROKER_ENGINE: startSlowEngine(),
       SAND_BROKER_BUILDKIT_APPARMOR: restricted ? "sand-builder" : "unconfined",
     });
     // Sandbox F: the tunnel of the sandbox with the held dial, as the base image runs it (sand-docker-tunnel), in front of
     // the broker of F. Its Docker host starts at the first connection and runs HOST_START_MS later.
-    const brokerF = Number(new URL((await startBroker(sandboxF, networkB, {}, false)).replace(/^tcp:/, "http:")).port);
+    const brokerF = Number(new URL((await startBroker(sandboxF, networkB, {}, false, undefined, mirror)).replace(/^tcp:/, "http:")).port);
     let hostUp: Promise<void> | null = null;
     const hostOfF = () =>
       (hostUp ??= new Promise<void>((resolve) => {
@@ -348,7 +355,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         "RUN apk add --no-cache curl >/dev/null",
         "RUN --mount=type=secret,id=sand-ca \\",
         "    if [ -f /run/secrets/sand-ca ]; then export SSL_CERT_FILE=/run/secrets/sand-ca NODE_EXTRA_CA_CERTS=/run/secrets/sand-ca; fi; \\",
-        `    curl -fsS -o /dev/null "https://${MITM_HOST}/token?service=registry.docker.io&scope=repository:library/alpine:pull" && echo ca-step-ok`,
+        `    curl -fsS -o /dev/null "https://${MITM_HOST}/v2/token?service=${MITM_HOST}&scope=repository:library/alpine:pull" && echo ca-step-ok`,
         "",
       ].join("\n"),
     };
@@ -405,9 +412,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(built.err).toContain('building with "sand" instance using remote driver');
     const images = await docker("a", ["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     expect(images.out.split("\n")).toContain(`bk-features-${id}:latest`);
-    // The image of the builder is Sand's: the engine has it, the image list of the sandbox does not (other images of
-    // the repository, as moby/buildkit:buildx-stable-1 of the runner, can be there).
-    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE])).out;
+    // The image of the builder is Sand's (the mirror of BUILDKIT_IMAGE): the engine has it, the image list of the
+    // sandbox does not (other images of the repository, as moby/buildkit:buildx-stable-1 of the runner, can be there).
+    const builderId = (await engine(["image", "inspect", "--format", "{{.Id}}", BUILDKIT_MIRROR])).out;
     expect(builderId).toMatch(/^sha256:[0-9a-f]{64}$/);
     const listed = (await docker("a", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
     expect(listed).not.toContain(builderId);
@@ -495,7 +502,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   }, 600_000);
 
   test("the authority of the sandbox: buildkitd trusts it for its pulls; a step trusts it with the secret sand-ca", async () => {
-    // The pulls of the builds above got their tokens from MITM_HOST through the proxy: buildkitd trusted the authority.
+    // The pulls of the builds above went to MITM_HOST through the proxy: buildkitd trusted the authority.
     const file = await engine(["exec", builderName(sandboxA), "cat", "/etc/ssl/certs/sand-ca.crt"]);
     expect(file.out).toBe(proxyCa.trim());
     // A step with no secret: the proxy's certificate is not trusted.

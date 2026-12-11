@@ -120,7 +120,8 @@ jobs:
   # the engine of the runner, the docker CLI, Compose and buildx of the base image (the versions and checksums of
   # images/base/Dockerfile), the builder `sand` of /etc/sand-env, builds, Compose, the egress proxy of Sand on an
   # internal network, the refusals and a second sandbox; a slow start of the builder (sandbox E) and of the Docker host
-  # (sandbox F: the tunnel client of the sandbox with the held dial).
+  # (sandbox F: the tunnel client of the sandbox with the held dial). No image comes from Docker Hub (a slow Docker Hub
+  # timed out a pull and failed the job): the images come from mirror.gcr.io by the same digests (docs/ci.md).
   buildkit:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -160,11 +161,17 @@ jobs:
       # the AppArmor profile of the builder. The sysctl stays 1.
       - name: AppArmor profile of the builder
         run: sudo apparmor_parser -r infra/apparmor/sand-builder
-      # The archive of the preloaded builder image, as the base image has it (the stage buildkit-image).
+      # The archive of the preloaded builder image, as the base image has it (the stage buildkit-image). From
+      # mirror.gcr.io, not Docker Hub: moby/buildkit by the digest of the Dockerfile, and ubuntu:24.04 of the stage.
       - name: preloaded builder image
         run: |
           mkdir -p "$RUNNER_TEMP/empty"
+          buildkit=$(sed -n 's|^ARG BUILDKIT_IMAGE=docker\.io/|mirror.gcr.io/|p' images/base/Dockerfile)
+          [ -n "$buildkit" ] || { echo "::error::no ARG BUILDKIT_IMAGE=docker.io/... in images/base/Dockerfile"; exit 1; }
+          echo "the builder image: $buildkit"
           docker buildx build --target buildkit-image -f images/base/Dockerfile \
+            --build-arg "BUILDKIT_IMAGE=$buildkit" \
+            --build-context ubuntu:24.04=docker-image://mirror.gcr.io/library/ubuntu:24.04 \
             --output "type=local,dest=$RUNNER_TEMP/preload" "$RUNNER_TEMP/empty"
           ls -l "$RUNNER_TEMP/preload/buildkit-image.tar.gz"
       - run: bun test test/buildkit-engine.test.ts
