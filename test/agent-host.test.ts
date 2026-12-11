@@ -262,7 +262,7 @@ describe("the agent host", () => {
     expect(bob.status).toBe(202);
     expect(bob.body.prompt.author).toBe(`user:${BOB}`);
     expect((await call("POST", `/v1/sessions/${sessionId}/prompts`, host, { clientRequestId: "p-3-request", content: "Review" }, as("agent:reviewer"))).body.prompt.author).toBe("agent:reviewer");
-    const prompts = db.query("SELECT author, source FROM prompts WHERE session_id = ? ORDER BY created_at, id").all(sessionId);
+    const prompts = db.query("SELECT author, source FROM prompts WHERE session_id = ? ORDER BY created_at, rowid").all(sessionId);
     expect(prompts).toEqual([
       { author: `user:${ALICE}`, source: `host:${HOST}` },
       { author: `user:${BOB}`, source: `host:${HOST}` },

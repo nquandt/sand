@@ -1484,9 +1484,13 @@ export class SessionStore {
     return sumUsageEvents(rows.map((row) => JSON.parse(row.data) as UsageEventData));
   }
 
+  /**
+   * The queue in arrival order. Two prompts can have the same `created_at` (one millisecond); the `rowid` (the order of
+   * the inserts, one write at a time) breaks the tie, never the random `id`.
+   */
   async queue(sessionId: string): Promise<Prompt[]> {
     const rows = await this.db.all<PromptRow>(
-      "SELECT * FROM prompts WHERE session_id = ? AND status IN ('queued', 'processing') ORDER BY created_at, id", sessionId,
+      "SELECT * FROM prompts WHERE session_id = ? AND status IN ('queued', 'processing') ORDER BY created_at, rowid", sessionId,
     );
     return rows.map(toPrompt);
   }
@@ -1499,7 +1503,7 @@ export class SessionStore {
     return this.db.tx(async (tx) => {
       const busy = await tx.get("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId);
       if (busy) return null;
-      const next = await tx.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1", sessionId);
+      const next = await tx.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, rowid LIMIT 1", sessionId);
       if (!next) return null;
       return this.startIn(tx, sessionId, next);
     });
@@ -2014,7 +2018,7 @@ export class SessionStore {
           },
         });
       }
-      const queued = await tx.all<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, id", sessionId);
+      const queued = await tx.all<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, rowid", sessionId);
       for (const prompt of queued) {
         await tx.run("UPDATE prompts SET status = 'canceled', error = ?, completed_at = ? WHERE id = ?", reason, at, prompt.id);
         events.push({ type: "prompt.canceled", actor: "control", promptId: prompt.id, data: { promptId: prompt.id, reason } });
@@ -2148,7 +2152,7 @@ export class SessionStore {
 
   /** The last prompt if it failed: the person can retry it. Null if a later prompt exists or the last one did not fail. */
   async lastFailure(sessionId: string): Promise<{ promptId: string; content: string; error: string; recovery: string; model?: string } | null> {
-    const row = await this.db.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", sessionId);
+    const row = await this.db.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", sessionId);
     if (!row || row.status !== "failed") return null;
     const error = redact(row.error ?? "") || "no reason";
     const model = await this.modelIn(this.db, sessionId);
