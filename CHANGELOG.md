@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+## 0.27.1
+
 - Fix (deploy, GitHub Actions): the deploy of the 0.27.0 release stopped before the service update. The federated assertion of the OIDC login (azure/login) lives about 5 minutes, and `scripts/deploy-control.ts` made a new login only after a new disk image. The `Release` step (the upload of the programs) took about 10 minutes, so the read of the feed IDs failed (AADSTS700024, a warning), `aca sandboxgroup disk list` failed with "Not authenticated", and `--base-image-if-needed` stopped the deploy. The script now makes the login fresh (a new one when the last is 4 minutes old or older, `freshLogin` in `scripts/deployment-config.ts`) before and after the release upload, before the feed IDs, before the disk image list, in the wait for the data role, before and after a disk image build, before the relay container group and before the service. Outside GitHub Actions (the az login of a person) nothing changes. Tests: `test/deployment-config.test.ts`.
 
 ## 0.27.0
