@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt, presets};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, RelayStatus, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMode, RelayUrl, SecretKey, Watcher};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -138,8 +138,8 @@ pub fn parse_allow(text: &str) -> Vec<EndpointId> {
 async fn listen(args: ListenArgs) -> Result<()> {
     let secret = key::load_or_create(&args.key)?;
     let endpoint = relay_endpoint(secret, &args.relay, vec![ALPN.to_vec()]).await?;
-    if !wait_online(&endpoint, &args.relay, args.online_timeout).await {
-        bail!("no connection to the relay {} in {} s: {}", args.relay, args.online_timeout.as_secs_f64(), offline_reason(&endpoint));
+    if let Err(reason) = wait_online(&endpoint, &args.relay, args.online_timeout).await {
+        bail!("no connection to the relay {} in {} s: {reason}", args.relay, args.online_timeout.as_secs_f64());
     }
     println!("ready {}", endpoint.id());
     let allow = Arc::new(Allow::new(args.allow, args.allow_file));
@@ -179,7 +179,7 @@ async fn listen(args: ListenArgs) -> Result<()> {
     Ok(())
 }
 
-/// Wait for the home relay; false after `timeout`.
+/// Wait for the home relay; after `timeout`, the reason there is none (`offline_reason`).
 ///
 /// iroh takes its home relay only from a net report that reached the relay (an HTTP GET of `<relay>/ping`). Its first
 /// report sends its probes within 0.4 s, each with a 3 s timeout, and the next report comes only from a timer of 20 to
@@ -188,35 +188,51 @@ async fn listen(args: ListenArgs) -> Result<()> {
 /// and there is no new report before the timeout: no home relay, and the listener fails (docs/docker-design.md, "The
 /// first connection of a new Docker host"). A change of the relay map makes iroh run a new report at once (after the
 /// one in progress), thus the same relay is set again each `REPORT_AGAIN` until the endpoint is online.
-pub async fn wait_online(endpoint: &Endpoint, relay: &RelayUrl, timeout: Duration) -> bool {
+///
+/// The status of the home relay keeps a failure only until the next attempt: each attempt (a retry with a backoff, or
+/// a new home relay) sets it to "connecting" again. Thus the wait keeps the last failure it saw, and a deadline in the
+/// middle of an attempt still gives the reason (the relay denied the token), not "did not complete".
+pub async fn wait_online(endpoint: &Endpoint, relay: &RelayUrl, timeout: Duration) -> Result<(), String> {
     let config: Arc<RelayConfig> = Arc::new(relay.clone().into());
     let deadline = tokio::time::Instant::now() + timeout;
     let online = endpoint.online();
     tokio::pin!(online);
     let mut again = tokio::time::interval_at(tokio::time::Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut status = endpoint.home_relay_status();
+    // The last status with a failure (the relay denied the token, or another error).
+    let mut failed = Vec::new();
+    let mut watching = true;
     loop {
         tokio::select! {
-            _ = &mut online => return true,
-            _ = tokio::time::sleep_until(deadline) => return false,
+            _ = &mut online => return Ok(()),
+            _ = tokio::time::sleep_until(deadline) => return Err(offline_reason(&status.get(), &failed)),
             _ = again.tick() => {
                 endpoint.insert_relay(relay.clone(), config.clone()).await;
             }
+            changed = status.updated(), if watching => match changed {
+                Ok(relays) if relays.iter().any(|relay| relay.last_error().is_some()) => failed = relays,
+                Ok(_) => (),
+                // Only when the endpoint is dropped; the status at the deadline is then the last one.
+                Err(_) => watching = false,
+            },
         }
     }
 }
 
-/// Why the endpoint has no home relay: the relay denied the token (no header of the egress proxy, or a token that the
-/// relay does not take), another error of the relay connection, or no home relay at all (no answer to the probes).
-pub fn offline_reason(endpoint: &Endpoint) -> String {
-    let status = endpoint.home_relay_status().get();
+/// Why the endpoint has no home relay at the deadline: the failure in its status now, else the last failure that the
+/// wait saw (`failed`), else no home relay at all (no answer to the probes), else an attempt still in progress. A
+/// failure is the relay that denied the token (no header of the egress proxy, or a token that the relay does not take),
+/// or another error of the relay connection.
+pub fn offline_reason(now: &[RelayStatus], failed: &[RelayStatus]) -> String {
+    let status = if now.iter().any(|relay| relay.last_error().is_some()) { now } else { failed };
     if let Some(reason) = status.iter().find_map(|relay| relay.auth_denied_reason()) {
         return format!("the relay denied the authentication ({reason})");
     }
     if let Some(error) = status.iter().find_map(|relay| relay.last_error()) {
         return format!("the last error of the relay connection: {error}");
     }
-    if status.is_empty() {
+    if now.is_empty() {
         return "no home relay (no answer to the probes of /ping)".to_string();
     }
     "the relay connection did not complete".to_string()

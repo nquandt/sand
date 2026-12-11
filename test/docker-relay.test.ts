@@ -1087,9 +1087,11 @@ async function lineOf(child: Bun.Subprocess<"ignore", "pipe", "pipe">, match: Re
  * The egress proxy in a test: a TCP proxy to the relay that adds `Authorization: Bearer <token>` to the first request
  * of each connection (the relay WebSocket and the ping), as the Transform rule of the egress proxy does. sand-iroh
  * never holds the token. `hold(line)`: true holds the connection of that first request line (no answer, never closed),
- * as the path to the relay of a new sandbox on Azure did for a few seconds.
+ * as the path to the relay of a new sandbox on Azure did for a few seconds. `answerMs`: each answer of the relay (and
+ * its end) reaches the client this late, as on a slow path.
  */
-function headerProxy(relayPort: number, token: string, hold: (line: string) => boolean = () => false) {
+function headerProxy(relayPort: number, token: string, hold: (line: string) => boolean = () => false, answerMs = 0) {
+  const later = (send: () => void) => (answerMs > 0 ? void setTimeout(send, answerMs) : send());
   type State = { upstream: Bun.Socket<undefined> | null; pending: Uint8Array[]; head: string | null; ended: boolean; held: boolean };
   return Bun.listen<State>({
     hostname: "127.0.0.1",
@@ -1103,9 +1105,12 @@ function headerProxy(relayPort: number, token: string, hold: (line: string) => b
           port: relayPort,
           allowHalfOpen: true,
           socket: {
-            data: (_up, chunk) => void socket.write(chunk),
-            end: () => void socket.shutdown(),
-            close: () => void socket.end(),
+            data: (_up, chunk) => {
+              const bytes = new Uint8Array(chunk);
+              later(() => void socket.write(bytes));
+            },
+            end: () => later(() => void socket.shutdown()),
+            close: () => later(() => void socket.end()),
             error: () => void socket.end(),
           },
         } as Bun.TCPSocketConnectOptions<undefined>).then(
@@ -1345,6 +1350,16 @@ describe.skipIf(missing.length > 0)("the relay path with a local sand-relay and 
     await refusedThrough(through(relayPort, `sr1.${GRANT}.${Number(end) + 60}.${mac}`), "other-end.key");
     await refusedThrough(through(relayPort, await relayGrantToken(crypto.randomUUID(), GRANT, Date.now() + 3_600_000)), "other-master.key");
   }, 60_000);
+
+  test("a refusal on a slow path to the relay is a refusal, also when the wait ends in the middle of an attempt", async () => {
+    // iroh tries again after a denial (a backoff from 10 ms), and each attempt sets the relay status to "connecting":
+    // with each answer 150 ms late, an attempt is in progress at the end of the 2 s. The listener keeps the last
+    // failure it saw; before, it gave the status at the end ("the relay connection did not complete"). The delay is
+    // real time on purpose: sand-iroh and sand-relay are other processes, with their own clocks.
+    const slow = headerProxy(relayPort, await relayGrantToken(token, GRANT, Date.now() - 1_000), undefined, 150);
+    stops.push(() => slow.stop(true));
+    await refusedThrough(`http://127.0.0.1:${slow.port}`, "slow.key");
+  }, 30_000);
 
   test("the master secret itself (the egress rules of 0.31) is admitted until SAND_RELAY_LEGACY_TOKEN=0", async () => {
     const legacy = await listenOn("legacy.key", [idOf("agent.key")], echo.port, through(relayPort, token));

@@ -1312,7 +1312,9 @@ The check of 0.21.1 with `--docker-relay` found these. The fixes are in the next
   the last error of the relay connection, or "no home relay" (no answer to the probes). The listener still waits the
   15 s after a denial: on Azure the rule of the egress proxy that adds the token can arrive 1 to 3 s after the listener
   starts, and iroh tries again with a backoff. The wait is the option `--online-timeout <seconds>` (default 15; the
-  start script waits 20 s for "ready"); the tests use 2 s (recipe 21).
+  start script waits 20 s for "ready"); the tests use 2 s (recipe 21). The cause is the last failure that the wait saw,
+  not the status at its end: each new attempt of iroh sets the status to "connecting", so a deadline in the middle of
+  an attempt (a slow path to the relay) gave "the relay connection did not complete" in place of the denial.
 - **An answer `exec` had no reason.** The answer is now `{ mode: "exec", reason }`; the client logs "the control plane
   answers exec (<reason>)", and in the relay mode the control plane logs "the sandbox <ID> gets the exec tunnel:
   <reason>".
