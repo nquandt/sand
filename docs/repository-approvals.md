@@ -9,7 +9,7 @@ and the grant model of platform ADR 0012 (a connection is a grant, capabilities 
 ask for access and a person approves it).
 
 The owner asked for it (2026-12-08): "add limits on what repos are cloneable in sandbox. And any repos agents try to
-clone outside those filters are elicitation or approvals. I.e we would require either dev.azure.com/nquandt or
+clone outside those filters are elicitation or approvals. I.e we would require either dev.azure.com/<org> or
 github.com/nquandt in our sand deployment and maybe some others like microsoft or others we might decide to trust."
 
 Marks: **[code]** means read in the code of `origin/main` (5240169), not run. **[not verified]** means a statement
@@ -61,8 +61,8 @@ The deploy profile gets the key `gitRepositories`. The flag is `--git-repositori
 
 ```json
 "gitRepositories": {
-  "read": ["github.com/nquandt", "dev.azure.com/nquandt", "github.com/microsoft"],
-  "write": ["github.com/nquandt", "dev.azure.com/nquandt"],
+  "read": ["github.com/nquandt", "dev.azure.com/fabrikam", "github.com/microsoft"],
+  "write": ["github.com/nquandt", "dev.azure.com/fabrikam"],
   "outside": "ask"
 }
 ```
@@ -87,14 +87,14 @@ and does not see a difference of case. The proxy removes `.git` at the end.
 |---|---|---|
 | `github.com/nquandt` | `github.com/nquandt/sand`, `github.com/NQuandt/Footing` | `github.com/nquandt-tools/x`, `gitlab.com/nquandt/x` |
 | `github.com/microsoft/vscode` | That repository only | `github.com/microsoft/vscode-docs` |
-| `dev.azure.com/nquandt` | All projects and repositories of the organization | Other organizations |
-| `dev.azure.com/nquandt/Platform` | All repositories of the project `Platform` | Other projects |
-| `dev.azure.com/nquandt/Platform/sand` | That repository only | — |
+| `dev.azure.com/fabrikam` | All projects and repositories of the organization | Other organizations |
+| `dev.azure.com/fabrikam/Platform` | All repositories of the project `Platform` | Other projects |
+| `dev.azure.com/fabrikam/Platform/sand` | That repository only | — |
 | `gitlab.com/group` | `gitlab.com/group/x`, `gitlab.com/group/sub/x` (subgroups) | `gitlab.com/group2/x` |
 | `github.com` | All repositories on the host | Other hosts |
 
-- All URL forms of one repository give one key (`@sand/repo-key`). Thus `nquandt.visualstudio.com/...`,
-  `ssh.dev.azure.com:v3/...` and `dev.azure.com/nquandt/_git/...` all match `dev.azure.com/nquandt`.
+- All URL forms of one repository give one key (`@sand/repo-key`). Thus `fabrikam.visualstudio.com/...`,
+  `ssh.dev.azure.com:v3/...` and `dev.azure.com/fabrikam/_git/...` all match `dev.azure.com/fabrikam`.
 - A pattern with only a host (`github.com`) is permitted. Use it with care: it trusts all public repositories of
   the host.
 - `*`, `?`, a regular expression, a URL with a scheme, or a credential in the pattern makes the start fail.
@@ -390,7 +390,7 @@ A revocation takes effect at the next Git request of the sandbox. A clone that r
   organizations) and no `gitRepositories`: "All repositories that a login can read are open to sandboxes. Set
   gitRepositories to limit them." `deploy-new-tenant.md` gets the example of section 3.
 - **The POC.** At the next deploy after slice A2, set the example of section 3 (`github.com/nquandt` and
-  `dev.azure.com/nquandt` for read and write, `github.com/microsoft` for read, `outside: "ask"`).
+  `dev.azure.com/fabrikam` for read and write, `github.com/microsoft` for read, `outside: "ask"`).
 - **Upgrade note** (`docs/upgrades/`, with the release of A1): the profile key, the flag, the variable, the default
   (no limit), the pattern rules, and that existing sandboxes get the catch-all rewrite (A4) at their next prepare
   (`connectSandbox`), not before.

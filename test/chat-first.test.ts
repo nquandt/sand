@@ -278,7 +278,7 @@ test("new compute keeps the mcp servers and the instructions of the create call"
 });
 
 for (const first of ["start", "prompt"] as const) {
-  test(`AB#25: a start and a queued prompt at once make one new compute with the kept spec (${first} first)`, async () => {
+  test(`a start and a queued prompt at once make one new compute with the kept spec (${first} first)`, async () => {
     const { link, cloud, call, sessions, service } = await setup();
     const made = await call("POST", "/v1/sessions", {
       harness: "omp", backend: "azure", title: "web", sandbox: { new: { name: "web" } },
@@ -538,7 +538,7 @@ test("roll: new compute on the current image keeps the work; hold and allow set 
   expect((await call("PUT", `/v1/sandboxes/nope/roll`, { hold: true })).status).toBe(404);
 });
 
-// AB#37: sandbox labels, the name and label filters, the deprecated project, and "start fresh".
+// Sandbox labels, the name and label filters, the deprecated project, and "start fresh".
 
 test("sandbox labels: set at create, changed with PATCH, no sand. key, and the list filters by name and label", async () => {
   const { call } = await setup();

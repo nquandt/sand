@@ -56,7 +56,7 @@ const PREFERRED = [
 ];
 
 /**
- * The largest context window (tokens) that a model gets in a sandbox (owner decision 2026-12-03). omp keeps the
+ * The largest context window (tokens) that a model gets in a sandbox (decided 2026-12-03). omp keeps the
  * window of a model with a larger window (for example 1M) to this value: its compaction and the context meter of
  * the web app then use it. The control plane can change it with SAND_MAX_CONTEXT_WINDOW ("0": no limit).
  */

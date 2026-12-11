@@ -117,7 +117,7 @@ const ADAPTERS: HarnessAdapter[] = [
     title: "Claude Code",
     sessionArgv: ["sand-harness-claude"],
     loginHint: "Claude Code shows a login link at the first start.",
-    // Disabled for now (owner decision 2026-11-30): not supported, not in the docs. The adapter stays for a later return.
+    // Disabled for now (decided 2026-11-30): not supported, not in the docs. The adapter stays for a later return.
     disabled: true,
   },
 ];

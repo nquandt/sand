@@ -349,7 +349,7 @@ questions Q1 to Q6 on 2026-12-08 (section 10 there). Slice A1 (the list and the 
 requests, the grants, `sand approve`) are built; the card in the session (A3) is not. In short:
 
 - The deploy profile key `gitRepositories` has a `read` list and a `write` list of patterns (a host and a path prefix
-  on segment boundaries, for example `github.com/nquandt` or `dev.azure.com/nquandt`). Not set: no limit, as today.
+  on segment boundaries, for example `github.com/nquandt` or `dev.azure.com/fabrikam`). Not set: no limit, as today.
 - The Git proxy checks each request against the list and the Git grants of the sandbox, before it adds a credential.
   The most restrictive layer wins: the list never adds to the App installation, the person's rights or the Git
   policy of an identity.

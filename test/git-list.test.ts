@@ -23,7 +23,7 @@ import { REAL_PROCESSES_TIMEOUT } from "./real-processes.ts";
 setDefaultTimeout(REAL_PROCESSES_TIMEOUT);
 
 const list = (value: object): GitRepositories => parseGitRepositories(value)!;
-const POC = list({ read: ["github.com/nquandt", "dev.azure.com/nquandt", "github.com/microsoft"], write: ["github.com/nquandt", "dev.azure.com/nquandt"], outside: "ask" });
+const POC = list({ read: ["github.com/nquandt", "dev.azure.com/fabrikam", "github.com/microsoft"], write: ["github.com/nquandt", "dev.azure.com/fabrikam"], outside: "ask" });
 
 describe("the pattern", () => {
   test("the canonical form: lower case, the GitHub host, the Azure DevOps forms", () => {
@@ -31,11 +31,11 @@ describe("the pattern", () => {
     expect(repoPattern("www.github.com/nquandt/")).toBe("github.com/nquandt");
     expect(repoPattern("github.com/microsoft/vscode.git")).toBe("github.com/microsoft/vscode");
     expect(repoPattern("github.com")).toBe("github.com");
-    expect(repoPattern("nquandt.visualstudio.com/Platform")).toBe("dev.azure.com/nquandt/platform");
-    expect(repoPattern("nquandt.visualstudio.com/DefaultCollection/Platform/_git/sand")).toBe("dev.azure.com/nquandt/platform/sand");
-    expect(repoPattern("dev.azure.com/nquandt/Platform/_git/sand")).toBe("dev.azure.com/nquandt/platform/sand");
-    expect(repoPattern("dev.azure.com/nquandt/_git/tools")).toBe("dev.azure.com/nquandt/tools/tools");
-    expect(repoPattern("dev.azure.com/nquandt/My Project")).toBe("dev.azure.com/nquandt/my project");
+    expect(repoPattern("fabrikam.visualstudio.com/Platform")).toBe("dev.azure.com/fabrikam/platform");
+    expect(repoPattern("fabrikam.visualstudio.com/DefaultCollection/Platform/_git/sand")).toBe("dev.azure.com/fabrikam/platform/sand");
+    expect(repoPattern("dev.azure.com/fabrikam/Platform/_git/sand")).toBe("dev.azure.com/fabrikam/platform/sand");
+    expect(repoPattern("dev.azure.com/fabrikam/_git/tools")).toBe("dev.azure.com/fabrikam/tools/tools");
+    expect(repoPattern("dev.azure.com/fabrikam/My Project")).toBe("dev.azure.com/fabrikam/my project");
     expect(repoPattern("gitlab.com/group/sub")).toBe("gitlab.com/group/sub");
   });
 
@@ -64,18 +64,18 @@ describe("the pattern", () => {
   });
 
   test("Azure DevOps: organization, project and repository patterns; every URL form is one key", () => {
-    const org = repoPattern("dev.azure.com/nquandt")!;
-    const project = repoPattern("dev.azure.com/nquandt/Platform")!;
-    const repo = repoPattern("dev.azure.com/nquandt/Platform/sand")!;
-    const key = gitReadKey("dev.azure.com", "nquandt/Platform/_git/sand")!;
-    expect(key).toBe("dev.azure.com/nquandt/Platform/sand");
+    const org = repoPattern("dev.azure.com/fabrikam")!;
+    const project = repoPattern("dev.azure.com/fabrikam/Platform")!;
+    const repo = repoPattern("dev.azure.com/fabrikam/Platform/sand")!;
+    const key = gitReadKey("dev.azure.com", "fabrikam/Platform/_git/sand")!;
+    expect(key).toBe("dev.azure.com/fabrikam/Platform/sand");
     for (const pattern of [org, project, repo]) expect(matchesPattern(key, pattern)).toBe(true);
-    expect(matchesPattern("dev.azure.com/nquandt/Other/sand", project)).toBe(false);
-    expect(matchesPattern("dev.azure.com/nquandt-x/Platform/sand", org)).toBe(false);
-    expect(matchesPattern("dev.azure.com/nquandt/Platform/sand-docs", repo)).toBe(false);
+    expect(matchesPattern("dev.azure.com/fabrikam/Other/sand", project)).toBe(false);
+    expect(matchesPattern("dev.azure.com/fabrikam-x/Platform/sand", org)).toBe(false);
+    expect(matchesPattern("dev.azure.com/fabrikam/Platform/sand-docs", repo)).toBe(false);
     // A visualstudio.com pattern and a key from an SSH address.
-    expect(matchesPattern(repoKey("git@ssh.dev.azure.com:v3/nquandt/Platform/sand")!, repoPattern("NQUANDT.visualstudio.com")!)).toBe(true);
-    expect(matchesPattern(repoKey("https://nquandt.visualstudio.com/Platform/_git/sand")!, org)).toBe(true);
+    expect(matchesPattern(repoKey("git@ssh.dev.azure.com:v3/fabrikam/Platform/sand")!, repoPattern("FABRIKAM.visualstudio.com")!)).toBe(true);
+    expect(matchesPattern(repoKey("https://fabrikam.visualstudio.com/Platform/_git/sand")!, org)).toBe(true);
   });
 
   test("a host-only pattern trusts the host, and only that host; GitHub Enterprise keys have their host", () => {
@@ -128,8 +128,8 @@ describe("the setting", () => {
     const profile = JSON.stringify({ gitRepositories: { read: ["github.com/NQuandt"], write: [], outside: "deny" } });
     const fromProfile = parseDeploymentArgs(base, profile).values;
     expect(JSON.parse(fromProfile["git-repositories"]!)).toEqual({ read: ["github.com/nquandt"], write: [], outside: "deny" });
-    const fromFlag = parseDeploymentArgs([...base, "--git-repositories", '{"write":["dev.azure.com/nquandt"]}'], profile).values;
-    expect(JSON.parse(fromFlag["git-repositories"]!)).toEqual({ read: [], write: ["dev.azure.com/nquandt"], outside: "ask" });
+    const fromFlag = parseDeploymentArgs([...base, "--git-repositories", '{"write":["dev.azure.com/fabrikam"]}'], profile).values;
+    expect(JSON.parse(fromFlag["git-repositories"]!)).toEqual({ read: [], write: ["dev.azure.com/fabrikam"], outside: "ask" });
     expect(() => parseDeploymentArgs(base, JSON.stringify({ gitRepositories: { read: ["*"] } }))).toThrow("is not a pattern");
     expect(() => parseDeploymentArgs([...base, "--git-repositories", "nope"])).toThrow("--git-repositories must be JSON");
     expect(parseDeploymentArgs(base, JSON.stringify({ gitRepositories: null })).values["git-repositories"]).toBeUndefined();
@@ -170,7 +170,7 @@ describe("the decision of the proxy", () => {
     ["deny, read, listed", deny, "microsoft/vscode", "read", true, null],
     ["deny, read, unlisted", deny, "contoso/tool", "read", false, "deny"],
     ["deny, write, read pattern", deny, "microsoft/vscode", "write", false, "deny"],
-    ["ask, read, Azure DevOps listed", POC, "dev.azure.com/nquandt/Platform/sand", "read", true, null],
+    ["ask, read, Azure DevOps listed", POC, "dev.azure.com/fabrikam/Platform/sand", "read", true, null],
     ["ask, read, Azure DevOps unlisted", POC, "dev.azure.com/contoso/Platform/sand", "read", false, "not_listed"],
     ["ask, read, nquandt-x", POC, "nquandt-x/sand", "read", false, "not_listed"],
   ];
@@ -304,7 +304,7 @@ describe("the Git proxy with the list", () => {
       store, sessions, verifier, allowedUsers: new Set([A]), sealer, providers: [],
       gitHosts: [
         new GitHubHost({ clientId: "app", host: "github.com", upstream: origin }),
-        new AzureDevOpsHost({ tenantId: "t", clientId: "c", assertion: async () => "x", organizations: ["nquandt", "contoso"], upstream: origin }),
+        new AzureDevOpsHost({ tenantId: "t", clientId: "c", assertion: async () => "x", organizations: ["fabrikam", "contoso"], upstream: origin }),
       ],
       gitRepositories: { ...POC, outside },
       now: () => clock,
@@ -374,7 +374,7 @@ describe("the Git proxy with the list", () => {
     }
     expect((await ask("github.com/contoso/tool.git", "git-receive-pack")).status).toBe(403);
     expect((await ask("dev.azure.com/contoso/Platform/_git/api")).status).toBe(403);
-    expect((await ask("dev.azure.com/nquandt/Platform/_git/api")).status).toBe(200);
+    expect((await ask("dev.azure.com/fabrikam/Platform/_git/api")).status).toBe(200);
     expect((await refusals()).map((entry) => entry.detail).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))).toEqual([
       { host: "dev.azure.com", repository: "dev.azure.com/contoso/Platform/api", access: "read", reason: "deny", credential: "login", sandboxId: "sbx-a" },
       { host: "github.com", repository: "contoso/tool", access: "read", reason: "deny", credential: "login", sandboxId: "sbx-a" },
