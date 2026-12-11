@@ -4,7 +4,8 @@
     { "title": "Use sand", "pages": ["cli.md", "agents.md", "turns.md", "web.md", "git.md", "mcp.md"] },
     { "title": "Set up and deploy", "pages": ["deploy-new-tenant.md", "deploy-github-actions.md", "upgrade.md", "agent-identity.md", "service-callers.md", "agent-host.md"] },
     { "title": "Configure", "pages": ["configuration.md", "stable-surface.md"] },
-    { "title": "Architecture", "pages": ["architecture.md", "control-plane.md", "session-architecture.md", "session-state.md", "ui-architecture.md", "mcp-design.md", "azure-devops-design.md", "docker-design.md", "package-feeds.md", "sandbox-updates-and-names.md", "repositories-design.md", "repository-approvals.md"] },
+    { "title": "Architecture", "pages": ["architecture.md", "control-plane.md", "session-architecture.md", "session-state.md", "ui-architecture.md", "mcp-design.md", "azure-devops-design.md", "docker-design.md", "package-feeds.md", "sandbox-updates-and-names.md", "repositories-design.md", "repository-approvals.md", "inference-gateway.md"] },
+    { "title": "Decisions", "pages": ["adr/0001-one-login-inference-gateway.md"] },
     { "title": "Develop sand", "pages": ["../README.md", "monorepo.md", "ci.md", "release.md", "requirements.md", "ui-plan.md"] },
     { "title": "Upgrade notes", "pages": [], "dir": "upgrades" }
   ]

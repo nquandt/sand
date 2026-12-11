@@ -108,6 +108,9 @@ An agent session must not use a person's model logins. Two options:
 
 Phase 1 can start with option 2 behind a flag, if option 1 needs more work. Decide in review.
 
+Direction (2026-12-11): option 1 becomes an `endpoint` provider with `entra` auth, assigned to the agent identity.
+See [inference-gateway.md](inference-gateway.md#9-the-owner-pays).
+
 ## 8. Records and schema
 
 - No new columns for the owner. `user_id` and `owner_user_id` hold `agent:<identity>`.
