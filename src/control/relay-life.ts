@@ -356,7 +356,7 @@ export function aciState(body: unknown): RelayGroupState {
   const instance = properties.instanceView?.state ?? "";
   const ip = properties.ipAddress?.ip;
   const detail = [instance || "no instance state", provisioning && `provisioning ${provisioning}`].filter(Boolean).join(", ");
-  const busy = /^(pending|creating|updating|repairing|starting|waiting)$/i;
+  const busy = /^(pending|creating|updating|unhealthy|repairing|starting|waiting)$/i;
   if (busy.test(provisioning)) return { state: "starting", detail };
   if (/^running$/i.test(instance)) return usable(ip) ? { state: "running", ip, detail } : { state: "starting", detail };
   if (/^(stopped|succeeded|failed|terminated)$/i.test(instance)) return { state: "stopped", detail };

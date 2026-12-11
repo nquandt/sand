@@ -112,7 +112,7 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, tarExtractCall } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, tarExtractCall, waitForRelayProvisioningState } from "./deployment-config.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
@@ -1140,6 +1140,13 @@ async function relayGroupChange(image: string): Promise<boolean> {
     current = null;
   }
   const plan = relayGroupPlan(current, image);
+  if (plan !== "keep" && current) {
+    console.log("waiting for the relay container group to finish its current operation");
+    const state = await waitForRelayProvisioningState(() =>
+      az(["container", "show", "--subscription", subscription, "--resource-group", group, "--name", name, "--query", "provisioningState", "-o", "tsv"]),
+    );
+    console.log(`the relay container group provisioning state is ${state}`);
+  }
   if (plan === "recreate") {
     console.log(`the relay container group has the restart policy ${current?.restartPolicy ?? "Always"}, not OnFailure: it is deleted and made again`);
     await az(["container", "delete", "--subscription", subscription, "--resource-group", group, "--name", name, "--yes", "-o", "none"]);

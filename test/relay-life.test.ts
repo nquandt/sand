@@ -309,6 +309,7 @@ describe("the ACI state", () => {
     expect(aciState(body("Stopped", "Pending")).state).toBe("starting");
     expect(aciState(body("Pending", "Pending", "0.0.0.0")).state).toBe("starting");
     expect(aciState(body(undefined, "Creating")).state).toBe("starting");
+    expect(aciState(body("Running", "Unhealthy", "10.61.1.5")).state).toBe("starting");
     expect(aciState(body("Failed", "Failed")).state).toBe("stopped");
     expect(aciState(body("Terminated", "Succeeded")).state).toBe("stopped");
     // The supervisor of the relay exited 0 (restart policy OnFailure): the group ends as Succeeded, or Stopped.
