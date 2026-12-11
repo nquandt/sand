@@ -35,8 +35,9 @@ import {
   type SessionEndReason,
   sessionPolicyProblem,
   policyHasRepository,
+  type SessionPolicy,
 } from "../../contract/session.ts";
-import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS } from "../../contract/service.ts";
+import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS, viaOrigin } from "../../contract/service.ts";
 import { Hub, sseResponse, type SessionSignal } from "./hub.ts";
 import { TURN_END } from "./reducer.ts";
 import { PolicyWideningError, type SessionStore, type TerminalSandbox } from "./store.ts";
@@ -78,9 +79,20 @@ export interface SessionUser {
   app?: boolean;
   /**
    * An agent host (docs/agent-host.md): `id` is the agent owner (`agent:<identity>`) and `via` the host. The actor is
-   * who acts (x-sand-actor); the host authorized it, sand records it.
+   * who acts (x-sand-actor); the host authorized it, sand records it. Also set when the host acts for a person (R-7):
+   * then `id` is the person.
    */
   host?: { actor: string | null; actorName: string | null };
+  /**
+   * The chain of services of an agent host call with `x-via` (docs/agent-host.md, section 15): principals, the origin
+   * first and the host last. The session keeps it (`viaChain`).
+   */
+  chain?: string[];
+  /**
+   * R-7: an agent host acts for the person (a carrier). The app ID of the service whose grant of the person holds: the
+   * first service of `chain`. The carrier sees only the sessions of this origin.
+   */
+  origin?: string;
 }
 
 /** Who acts: the actor of an agent host, else the user. */
@@ -107,9 +119,13 @@ const inRunPolicyWindow = (user: SessionUser): boolean => user.app === true && u
 const RUN_POLICY_REQUIRED =
   'a session that a service or an agent host makes for a person needs "policy" with "git" and "repositories" (the repositories that the run may use); docs/service-callers.md';
 
-/** An open stream of a person, or of a service for the person (`via`). A revoke or a removed person ends it. */
+/**
+ * An open stream of a person, or of a service for the person (`via`). `origin`: the service whose grant a carrier
+ * acts on (R-7). A revoke or a removed person ends it.
+ */
 interface OpenStream {
   via: string | null;
+  origin: string | null;
   close: () => void;
 }
 
@@ -161,10 +177,11 @@ export interface SessionApiOptions {
   models?: (userId: string, harness: string) => Promise<ModelList | null>;
   /**
    * Whether a service may still act for the person (`via`): still allowed, the grant holds (app-only), the person is
-   * admitted (docs/service-callers.md). A stream checks it after it is tracked; a bridge of a session of a service
-   * checks it when it connects. Not there: always.
+   * admitted (docs/service-callers.md). `origin`: the app ID of the first service of the chain of the session (R-7):
+   * for an agent host that acts for the person, the grant of the origin holds. A stream checks it after it is tracked;
+   * a bridge of a session of a service checks it when it connects. Not there: always.
    */
-  serviceAllowed?: (userId: string, via: string, app: boolean | null) => Promise<boolean>;
+  serviceAllowed?: (userId: string, via: string, app: boolean | null, origin?: string | null) => Promise<boolean>;
   /** The backend kind to keep alive, and the control-plane request for its sandbox. */
   keepAliveBackend?: string;
   keepAlive?: (userId: string, sandboxId: string) => Promise<void>;
@@ -246,6 +263,12 @@ export interface SandboxHost {
    * (docs/repository-approvals.md, section 4). Null or not there: the list permits it, or there is no list.
    */
   repoListProblem?(repo: string): { code: string; message: string } | null;
+  /**
+   * R-7 (docs/agent-host.md, section 15): why the owner cannot pay for a new session with a sandbox and this policy
+   * (no model login; no Git login for a host of the repositories), or null. Not there: no check. The owner's logins
+   * only: never those of the agent.
+   */
+  loginProblem?(policy: SessionPolicy | null): Promise<string | null>;
   /** Start a stopped cloud sandbox and prepare it. The prepare starts the bridge again. */
   startSandbox(sandboxId: string): Promise<void>;
   /**
@@ -479,7 +502,13 @@ export class SessionApi {
   /** A service that acts for the person may still do so. The person: always. */
   private async allowed(user: SessionUser): Promise<boolean> {
     if (!user.via || !this.serviceAllowed) return true;
-    return this.serviceAllowed(user.id, user.via, user.app ?? null);
+    return this.serviceAllowed(user.id, user.via, user.app ?? null, user.origin ?? null);
+  }
+
+  /** The caller that a session of a service stands for, with no request: its owner, its service and its origin. */
+  private sessionUser(session: Session): SessionUser {
+    const origin = isAgentOwner(session.ownerUserId) ? null : viaOrigin(session.viaChain);
+    return { id: session.ownerUserId, tenant: "", ...(session.via ? { via: session.via } : {}), ...(origin ? { origin } : {}) };
   }
   private async recoverProcessing(): Promise<void> {
     if (this.recoveryStopped || this.recoveryRunning) return;
@@ -525,7 +554,7 @@ export class SessionApi {
         if (!this.startBridgeIn || this.recoveryInFlight.has(id) || now - (this.recoveryAttempt.get(id) ?? 0) < this.bridgeRetryMs) continue;
         this.recoveryAttempt.set(id, now);
         this.recoveryInFlight.add(id);
-        const user: SessionUser = { id: session.ownerUserId, tenant: "", ...(session.via ? { via: session.via } : {}) };
+        const user = this.sessionUser(session);
         void this.restartBridge(id, user, session).finally(() => this.recoveryInFlight.delete(id));
       }
     } catch (error) {
@@ -622,8 +651,10 @@ export class SessionApi {
     }
 
     const session = await this.store.getSession(user.id, id);
-    // A service sees only the sessions that it made.
-    if (!session || (user.via && session.via !== user.via)) throw new SessionApiError(404, "not_found", "no such session");
+    // A service sees only the sessions that it made; a host that acts for a person, only those of the same origin (R-7).
+    if (!session || (user.via && session.via !== user.via) || (user.origin && viaOrigin(session.viaChain) !== user.origin)) {
+      throw new SessionApiError(404, "not_found", "no such session");
+    }
     // An agent host: each actor that changes the session is a participant with the role `actor` (docs/agent-host.md).
     if (user.host?.actor && method !== "GET") await this.store.addActor(id, user.host.actor);
 
@@ -936,6 +967,12 @@ export class SessionApi {
         policyMissing = true;
       }
     }
+    // R-7 (docs/agent-host.md, section 15): the person pays with their own logins, never with those of the agent.
+    if (host?.loginProblem && (body.sandbox || body.sandboxId)) {
+      const policy = body.policy ?? (body.sandboxId ? await this.store.sandboxPolicy(user.id, body.sandboxId) : null);
+      const problem = await host.loginProblem(policy);
+      if (problem) throw new SessionApiError(409, "login_required", problem);
+    }
     if (body.sandboxId && body.mode === "chat") {
       const holder = await this.store.chatSessionOnSandbox(user.id, body.sandboxId);
       // A retry with the same clientRequestId finds its own session in the receipt below.
@@ -1022,6 +1059,7 @@ export class SessionApi {
         source: "bridge",
         repos,
         via: user.via ?? null,
+        ...(user.chain?.length ? { viaChain: user.chain } : {}),
         labels: body.labels,
         ...(plan && body.policy ? { policy: body.policy } : {}),
         // The deadline is absolute from the create, on the clock of the control plane: a restart does not move it.
@@ -1184,7 +1222,7 @@ export class SessionApi {
    * The control plane calls it when it prepares a cloud sandbox (after "new" and "start").
    * A failure of the bridge is in the answer, not an error.
    */
-  async ensureChat(user: SessionUser, sandbox: { sandboxId: string; name: string; backend: string; harness: string; via?: string | null }): Promise<{ sessionId: string; bridge: BridgeStart }> {
+  async ensureChat(user: SessionUser, sandbox: { sandboxId: string; name: string; backend: string; harness: string; via?: string | null; viaChain?: string[] }): Promise<{ sessionId: string; bridge: BridgeStart }> {
     let id = await this.store.chatSessionOnSandbox(user.id, sandbox.sandboxId);
     if (id) {
       // A chat session of a service on a sandbox that is not (or no longer) of that service, for example after a move
@@ -1205,8 +1243,9 @@ export class SessionApi {
         backend: sandbox.backend,
         mode: "chat",
         source: "bridge",
-        // The chat session of a sandbox takes the service of the sandbox.
+        // The chat session of a sandbox takes the service of the sandbox, and the chain of an agent host call (R-7).
         via: sandbox.via ?? null,
+        ...(sandbox.viaChain?.length ? { viaChain: sandbox.viaChain } : {}),
       });
       id = session.id;
       await this.changed(id, []);
@@ -1575,7 +1614,7 @@ export class SessionApi {
    */
   private track(user: SessionUser, close: () => void): () => void {
     const key = user.id.toLowerCase();
-    const entry: OpenStream = { via: user.via ?? null, close };
+    const entry: OpenStream = { via: user.via ?? null, origin: user.origin ?? null, close };
     let set = this.streams.get(key);
     if (!set) this.streams.set(key, (set = new Set()));
     set.add(entry);
@@ -1588,20 +1627,25 @@ export class SessionApi {
     };
   }
 
-  /** End the open streams of a person: all, or only those of one service (`via`). */
-  closeStreams(userId: string, via?: string): void {
+  /**
+   * End the open streams of a person: all, or only those on the grant of one app (`origin`): the streams of that
+   * service, and those of an agent host that acts for the person with that app first in `x-via` (R-7).
+   */
+  closeStreams(userId: string, origin?: string): void {
     const set = this.streams.get(userId.toLowerCase());
     if (!set) return;
-    for (const entry of [...set]) if (via === undefined || entry.via === via) entry.close();
+    for (const entry of [...set]) if (origin === undefined || (entry.origin ?? entry.via) === origin) entry.close();
   }
 
   /**
-   * A service may no longer act for the person (a revoke): its client streams and the bridge streams of its sessions
-   * end. A bridge that connects again is refused while the service may not act (docs/service-callers.md).
+   * A service may no longer act for the person (a revoke of the grant of `appId`): the client streams and the bridge
+   * streams of the sessions on that grant end: those of the service, and those that an agent host made for the person
+   * with the service first in `x-via` (R-7). A bridge that connects again is refused while the grant does not hold
+   * (docs/service-callers.md).
    */
-  async closeService(userId: string, via: string): Promise<void> {
-    this.closeStreams(userId, via);
-    for (const id of await this.store.sessionIdsVia(userId, via)) this.hub.closeBridge(id);
+  async closeService(userId: string, appId: string): Promise<void> {
+    this.closeStreams(userId, appId);
+    for (const id of await this.store.sessionIdsOfOrigin(userId, appId)) this.hub.closeBridge(id);
   }
 
   /**
@@ -1756,7 +1800,7 @@ export class SessionApi {
     // person (docs/service-callers.md).
     if (session.via) {
       const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === sandboxId);
-      if (!sandbox || sandbox.via !== session.via || !(await this.allowed({ id: userId, tenant: "", via: session.via }))) {
+      if (!sandbox || sandbox.via !== session.via || !(await this.allowed(this.sessionUser(session)))) {
         throw new SessionApiError(404, "not_found", "no such session for this sandbox");
       }
     }

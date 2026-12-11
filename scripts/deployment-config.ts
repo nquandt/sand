@@ -166,7 +166,10 @@ function profileServices(value: unknown): ProfileService[] {
       throw new Error("services entries allow only appId, mode, name, relay, and agentHost");
     }
     if (typeof item.appId !== "string" || !uuid.test(item.appId)) throw new Error("services appId must be an Entra app client-ID GUID");
-    if (item.mode !== "app" && item.mode !== "delegated" && item.mode !== "agent-host") throw new Error('services mode must be "app", "delegated" or "agent-host"');
+    // An agent host that also acts for people (R-7, docs/agent-host.md section 15): "mode": ["agent-host", "app"].
+    const hostModes = Array.isArray(item.mode) && item.mode.length === 2 && item.mode.includes("agent-host") && item.mode.includes("app");
+    if (Array.isArray(item.mode) && !hostModes) throw new Error('services mode can be a list only as ["agent-host", "app"]');
+    if (!hostModes && item.mode !== "app" && item.mode !== "delegated" && item.mode !== "agent-host") throw new Error('services mode must be "app", "delegated", "agent-host" or ["agent-host", "app"]');
     if (item.name !== undefined && (typeof item.name !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(item.name))) {
       throw new Error("services name must match [a-z][a-z0-9-]{0,39}");
     }
@@ -175,10 +178,11 @@ function profileServices(value: unknown): ProfileService[] {
     seen.add(appId);
     const name = typeof item.name === "string" ? item.name : `service-${appId.slice(0, 8)}`;
     // An agent host (docs/agent-host.md): the same check as at the start of the control plane (SAND_SERVICES).
-    if (item.mode === "agent-host" || item.agentHost !== undefined) {
+    if (hostModes || item.mode === "agent-host" || item.agentHost !== undefined) {
+      const modes = (hostModes ? ["agent-host", "app"] : [item.mode]) as ("agent-host" | "app")[];
       try {
-        const [checked] = parseServices(JSON.stringify([{ appId, name, modes: [item.mode], agentHost: item.agentHost, ...(item.relay !== undefined ? { relay: item.relay } : {}) }]));
-        return { appId, name, modes: ["agent-host"], agentHost: checked!.agentHost!, ...(checked!.relay ? { relay: checked!.relay } : {}) };
+        const [checked] = parseServices(JSON.stringify([{ appId, name, modes, agentHost: item.agentHost, ...(item.relay !== undefined ? { relay: item.relay } : {}) }]));
+        return { appId, name, modes, agentHost: checked!.agentHost!, ...(checked!.relay ? { relay: checked!.relay } : {}) };
       } catch (error) {
         const message = error instanceof Error ? error.message.replace(/^SAND_SERVICES: /, "") : String(error);
         throw new Error(`services agentHost of ${name}: ${message.startsWith("SAND_SERVICES must") ? "agentHost must be { identities: [...] }" : message}`);

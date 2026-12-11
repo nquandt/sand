@@ -1,6 +1,6 @@
 # Agent host: sandboxes and sessions owned by an agent
 
-Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0). Accepted 2026-12-04. The decisions of the review are in section 12. Section 13 gives
+Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0; section 15, a host that acts for a person (R-7): unreleased). Accepted 2026-12-04. The decisions of the review are in section 12. Section 13 gives
 the settings, the admin path and the clarifications of the build. Cross-product decisions: platform
 [ADR 0006](https://github.com/nquandt/platform/blob/main/docs/adr/0006-private-work-is-the-person-shared-work-is-the-agent.md)
 and [ADR 0007](https://github.com/nquandt/platform/blob/main/docs/adr/0007-agent-plane-owns-agents.md), and
@@ -60,8 +60,8 @@ A new entry kind in `SAND_SERVICES`:
    "agentHost": { "identities": ["supply-dev", "platform-dev"] } }]
 ```
 
-- Mode `agent-host` needs an app-only token with the role `Sand.AgentHost`. It has no person header and no person
-  grant.
+- Mode `agent-host` needs an app-only token with the role `Sand.AgentHost`. On this path it has no person header and
+  no person grant. With the mode `app` too, the host can also act for a person (section 15).
 - `agentHost.identities` lists the identities in `SAND_IDENTITIES` that this host may own. `["*"]` allows all of
   them. An identity in the list is no longer usable by a person (section 9).
 - The owner of each call is named by `x-sand-owner: agent:<identity>`. Sand checks that the identity is in the list.
@@ -145,7 +145,7 @@ that has the role `Sand.AgentHost`. These headers are on each call:
 
 | Header | Value |
 | --- | --- |
-| `x-sand-owner` | `agent:<identity>`. Required on each call. No `x-sand-on-behalf-of`. |
+| `x-sand-owner` | `agent:<identity>`. Required on each call of the agent path. No `x-sand-on-behalf-of` (that header is the person path, section 15). |
 | `x-sand-actor` | `user:<object ID>` or `agent:<agent id>`. Required on each call that changes a session or a sandbox. |
 | `x-sand-actor-name` | Optional. The display name of the actor, for the transcript and audit. At most 200 characters. |
 
@@ -195,7 +195,7 @@ The host never gets an `x-sand-owner` that is not in its `agentHost.identities`,
 Settings:
 
 - `SAND_SERVICES` takes an entry with `"modes": ["agent-host"]` and `"agentHost": { "identities": [...] }`. `["*"]`
-  means all identities of `SAND_IDENTITIES`. Such an entry has no other mode. It can have its own `relay` (section
+  means all identities of `SAND_IDENTITIES`. Such an entry has only one other mode: `app` (section 15). It can have its own `relay` (section
   14), but not a platform relay. Each identity has one host. The start stops when a host names an identity that is not in `SAND_IDENTITIES`, or when two hosts name one
   identity.
 - The host's app needs the app role `Sand.AgentHost` (an app-only token). `scripts/deploy-control.ts` adds the role
@@ -207,8 +207,8 @@ identity must be in a host's list, else 404. The CLI is `sand admin agent-login 
 
 Clarifications of the build:
 
-1. Refusals of the owner (`x-sand-owner` missing, a person, not in the host's list, or with
-   `x-sand-on-behalf-of`) get 403, with an audit row. A malformed `x-sand-actor` or `x-sand-actor-name` gets 400.
+1. Refusals of the owner (`x-sand-owner` missing, a person, not in the host's list, or `x-sand-on-behalf-of` from a
+   host without the mode `app`) get 403, with an audit row. A malformed `x-sand-actor` or `x-sand-actor-name` gets 400.
    A call that changes something (not GET) with no `x-sand-actor` gets 400.
 2. `backend: "cloud"` names the cloud backend of the control plane. The name of the backend (for example `azure`)
    is also accepted.
@@ -278,9 +278,8 @@ S7 (built; platform ADR 0015, decision 4): with `repositories`, the Git proxy re
 sandbox, after the repository list of the deployment, for read and for write (`proxyDecision`,
 `src/control/git-access.ts:400-407`). An agent owner never gets an approval request, with or without the list
 (`agent_owner`, `not_in_run_policy`; `test/git-access.test.ts`). For an agent owner (`agent:<identity>`) the field
-is optional, as before; a session that the host makes for a person (R-7, not built yet: the host path refuses
-`x-sand-on-behalf-of`) must carry `git` and `repositories`, else `400 policy_required`
-(`needsRunPolicy`, `src/control/sessions/api.ts:94`). The host can narrow the policy of a running session with
+is optional, as before; a session that the host makes for a person (R-7, section 15) must carry `git` and
+`repositories`, else `400 policy_required` (`needsRunPolicy`, `src/control/sessions/api.ts:106`). The host can narrow the policy of a running session with
 `PATCH /v1/sessions/<id>` and `policy`; a wider policy (a new repository, `read` to `push-branch`) is
 `403 policy_widening`.
 
@@ -311,3 +310,104 @@ Sand does not need two principals:
   A refusal is `403 token_audience` and an audit row `token.refused`. A separate identity for production is still
   the clean split; Agent Plane can also refuse a token of an agent identity as a service caller.
 
+## 15. A host that acts for a person (R-7)
+
+Platform [ADR 0015](https://github.com/nquandt/platform/blob/main/docs/adr/0015-one-identity-model.md), gap 2. A
+Footing Draft is the engineer's work: Footing asks Agent Plane, and Agent Plane asks Sand for a session that **the
+person owns**, with the person's logins. Agent Plane is a carrier: the person grants Footing (the origin), not Agent
+Plane.
+
+### The setting
+
+The host entry of `SAND_SERVICES` also has the mode `app`:
+
+```json
+{ "appId": "<Agent Plane app>", "name": "agentplane", "modes": ["agent-host", "app"],
+  "agentHost": { "identities": ["*"] } }
+```
+
+In a deploy profile: `"mode": ["agent-host", "app"]` (`scripts/deployment-config.ts`). Only `app` can be next to
+`agent-host`; `delegated` stops the start (`parseServices`, `src/control/identity.ts:247`). An entry with only
+`["agent-host"]` works as before and refuses `x-sand-on-behalf-of`. The token is the same app-only token with the role
+`Sand.AgentHost`; no `Sand.Service` role is needed.
+
+### Dispatch on the owner
+
+| Headers of the host | Path | Owner | What must hold |
+|---|---|---|---|
+| `x-sand-owner: agent:<identity>`, no `x-sand-on-behalf-of` | the agent path (sections 3 to 14), unchanged | `agent:<identity>` | the identity is in the host's list; no grant, no person |
+| `x-sand-on-behalf-of: <object ID>` | the person path | the person | the host has the mode `app`; the grant of the origin holds; the person is admitted and signed in once |
+
+`hostCaller` and `carrierCaller` (`src/control/service.ts:2675`, `:2719`). With `x-sand-on-behalf-of`,
+`x-sand-owner` must be missing or `user:<the same object ID>` (else 403).
+
+### `x-via` and the grant
+
+- `x-via: service:<app ID>[,service:<app ID>...]`: the services before the host, first to last (ADR 0015, decision 2).
+  At most 8, each `service:<GUID>`; another value is `400 invalid` (`parseVia`, `src/contract/service.ts:150`;
+  `hostChain`, `src/control/service.ts:5569`).
+- Sand takes `x-via` only from an agent host (both paths). From a person, a sandbox, a delegated token or a service
+  with `Sand.Service` it is dropped: such a service is itself the origin, and its own grant holds.
+- The chain is `x-via` and then the host (`service:<host app ID>`, not twice). Its first service is the **origin**.
+  On the person path, the grant of the person to the origin must hold (`grantProblem`,
+  `src/control/service.ts:2610`): the origin is in `SAND_SERVICES` with the mode `app` (else `403 forbidden`), and the
+  person granted it, did not revoke it, and it did not end (else `403 grant_required`). Without `x-via` the host is
+  the origin and needs the person's grant itself; `GET /v1/services` then lists the host, and the person grants it as
+  any service. The grant of the host never stands in for the grant of the origin.
+- On the agent path `x-via` is only recorded.
+- Records: the session keeps the chain (`sessions.via_chain`, in the API `viaChain`, for example
+  `["service:<footing>", "service:<agentplane>"]`); `via` stays the host's app ID (a host sees what it made). The audit
+  `via` of each call with a chain is the chain, comma-separated. A refusal (`service.refused`) has `via` the host, and
+  `code` and the chain in the detail.
+- A host on the person path sees only the sessions of the same origin: a session that it made through Footing is
+  `404` for a call through another origin.
+
+### The person path
+
+- The session, its sandbox and its usage are the person's: `ownerUserId` and the sandbox `userId` are the object ID,
+  the sandbox has no agent identity, and `via` is the host. The rules of a service sandbox apply (rule 7 of
+  docs/service-callers.md: allowed images, no `identity`, `spec.env` or `spec.egress`); the session rules of section
+  12 apply too (chat only, the cloud backend, labels `agentplane.*`).
+- `x-sand-actor` is optional and recorded (the prompt author, the participants, the audit `actor`); without it the
+  actor is the person. `x-sand-actor-name` as in section 11.
+- **S7:** a session with a sandbox needs `policy.git` and `policy.repositories`, else `400 policy_required`. No window.
+- **The person pays** (ADR 0015, decision 7). Before it makes the session, Sand checks the person's own logins
+  (`ownerLoginProblem`, `src/control/service.ts:4028`): a valid model login when the control plane has a model gateway,
+  and with `git` other than `none` a Git login for the host of each repository of `policy.repositories`. Missing:
+  `409 login_required` (`src/control/sessions/api.ts:974`). The login of the agent is never used for a person.
+- **Revoke.** `DELETE /v1/services/<origin>/grant` by the person ends the sessions on that grant: those that the
+  origin made, and those that the host made for the person with the origin first in `x-via`. Their open streams and
+  bridge streams end, a bridge that connects again is refused, the relay of the host refuses the sandbox, and the next
+  call of the host for those sessions gets `403 grant_required` (`closeService`, `src/control/sessions/api.ts:1646`;
+  `sessionIdsOfOrigin`, `src/control/sessions/store.ts:999`). The sessions of another origin go on.
+
+### Errors
+
+| Status, code | When |
+|---|---|
+| `403 forbidden` | the host has no mode `app`; no object ID in `x-sand-on-behalf-of`; `x-sand-owner` names another owner; the origin is not a service with the mode `app`; the person is not admitted or never signed in |
+| `403 grant_required` | the person has no grant of the origin that holds (never granted, revoked or ended) |
+| `409 login_required` | the person has no valid model login, or no Git login for a host of the policy's repositories |
+| `400 policy_required` | a session with a sandbox without `policy.git` and `policy.repositories` |
+| `400 invalid` | a malformed `x-via`, `x-sand-actor` or `x-sand-actor-name` |
+
+### What Agent Plane sends (its R-7 slice, ADR 0015 gaps 3 and 4)
+
+```http
+POST /v1/sessions
+authorization: Bearer <app-only token of Agent Plane, role Sand.AgentHost>
+x-sand-on-behalf-of: <object ID of the person>
+x-via: service:<app ID of the caller of Agent Plane, for example Footing>
+x-sand-actor: user:<object ID of requestedBy>
+x-sand-actor-name: <display name>
+
+{ "harness": "omp", "backend": "cloud", "sandbox": { "new": {} }, "title": "...", "labels": { "agentplane.run": "..." },
+  "clientRequestId": "...", "mcp": { ... }, "instructions": "...",
+  "policy": { "git": "read", "repositories": ["<owner>/<name>"] } }
+```
+
+No `x-sand-owner` on these calls. The same `x-sand-on-behalf-of` and `x-via` on every later call of the run
+(prompts, items, wait, interrupt, archive, `DELETE /v1/sandboxes/<id>`): the origin of a call must be the origin of the
+session. A run that Agent Plane starts itself (its own form) leaves out `x-via`; the person then grants Agent Plane.
+
+Tests: `test/agent-host.test.ts`, "R-7: an agent host that acts for a person".

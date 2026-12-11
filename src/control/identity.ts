@@ -209,7 +209,7 @@ export function checkServices(services: ServiceApp[], reserved: Record<string, s
 export function parseServices(value: string | undefined): ServiceApp[] {
   if (value === undefined || value.trim() === "") return [];
   const message =
-    'SAND_SERVICES must be a JSON array of {"appId": "<client ID>", "name": "<label>", "modes": ["delegated" | "app"]} or {"appId": "<client ID>", "name": "<label>", "modes": ["agent-host"], "agentHost": {"identities": ["<identity>" | "*"]}}';
+    'SAND_SERVICES must be a JSON array of {"appId": "<client ID>", "name": "<label>", "modes": ["delegated" | "app"]} or {"appId": "<client ID>", "name": "<label>", "modes": ["agent-host"] or ["agent-host", "app"], "agentHost": {"identities": ["<identity>" | "*"]}}';
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -241,11 +241,12 @@ export function parseServices(value: string | undefined): ServiceApp[] {
         ...(entry.relay.platform !== undefined ? { platform: entry.relay.platform } : {}),
       };
     }
-    // An agent host (docs/agent-host.md) owns records for agent identities. It is not a service of a person: it has
-    // only this mode. Its relay (R-12) serves only the sandboxes of the host, never every sandbox: no platform relay.
+    // An agent host (docs/agent-host.md) owns records for agent identities. It can also have the mode `app` (R-7,
+    // section 15): then it also acts for a person, as a carrier of the service first in `x-via`. Never `delegated`.
+    // Its relay (R-12) serves only the sandboxes of the host, never every sandbox: no platform relay.
     if (service.modes.includes("agent-host") || entry.agentHost) {
-      if (service.modes.length !== 1 || service.modes[0] !== "agent-host") {
-        throw new Error(`SAND_SERVICES: the service "${entry.name}" with the mode "agent-host" can have no other mode`);
+      if (!service.modes.includes("agent-host") || service.modes.some((mode) => mode !== "agent-host" && mode !== "app")) {
+        throw new Error(`SAND_SERVICES: the service "${entry.name}" with the mode "agent-host" can have only the other mode "app"`);
       }
       if (!entry.agentHost) throw new Error(`SAND_SERVICES: the agent host "${entry.name}" needs "agentHost": {"identities": [...]}`);
       if (entry.relay?.platform === true) throw new Error(`SAND_SERVICES: the relay of the agent host "${entry.name}" cannot be a platform relay`);

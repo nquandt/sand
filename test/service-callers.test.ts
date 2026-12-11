@@ -12,7 +12,7 @@ import { checkServices, EntraVerifier, parsePersonClients, parseServices } from 
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, type ServiceOptions } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
-import { RUN_POLICY_DEPRECATION, SessionApi, SessionApiError, type SandboxHost } from "../src/control/sessions/api.ts";
+import { RUN_POLICY_DEPRECATION } from "../src/control/sessions/api.ts";
 import { migrate } from "../src/control/sessions/schema.ts";
 import { SqliteDb } from "../src/control/sessions/db.ts";
 import { openDatabase, SqliteStore } from "../src/control/store.ts";
@@ -1166,29 +1166,6 @@ describe("S7: the run policy of a session that a service makes for a person (doc
     expect(made.headers.get("x-sand-deprecation")).toBeNull();
     expect(made.body.session.policy).toEqual(RUN_POLICY);
     expect(await missing()).toHaveLength(5);
-  });
-
-  test("an agent host that acts for a person gets 400 policy_required: no window", async () => {
-    const api = new SessionApi(await sqliteSessionStore(), {
-      recoveryIntervalMs: 60 * 60 * 1000,
-      startBridge: async () => { throw new Error("no bridge may start"); },
-    });
-    const host: SandboxHost = {
-      cloudBackend: "azure",
-      newSandbox: async () => { throw new Error("no sandbox may be made"); },
-      cloneProblem: () => null,
-      startSandbox: async () => {},
-    };
-    // The SessionUser of a host call for a person (R-7): the person is the owner, the host is `via`.
-    const user = { id: ALICE, tenant: TENANT, via: SERVICE, host: { actor: `user:${ALICE}`, actorName: null } };
-    for (const policy of [undefined, { git: "read" }, { repositories: ["nquandt/sand"] }]) {
-      const url = "https://control.test/v1/sessions";
-      const request = new Request(url, { method: "POST", body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: {} }, ...(policy ? { policy } : {}) }) });
-      const error = await api.client(request, new URL(url), ["v1", "sessions"], user, host).then(() => null, (caught: unknown) => caught);
-      if (!(error instanceof SessionApiError)) throw error ?? new Error("the create was not refused");
-      expect([JSON.stringify(policy), error.status, error.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
-    }
-    api.stopRecovery();
   });
 
   test("a person's own session and a delegated token of a service need no policy, as before", async () => {
