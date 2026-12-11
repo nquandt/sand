@@ -383,7 +383,9 @@ const GO_AROUND = "sand: Do not try another way to get this repository. Tell the
  * `outside: "ask"`, a live grant of the sandbox passes, else the sandbox gets a pending request (or the open one, a
  * recent deny, too many). `outside: "deny"`, an agent owner, a caller that is not a sandbox: refused as in slice A1.
  * S7: after the list and before the grants and requests, a key outside `repositories` (the policy of the session of
- * the sandbox) is refused, for read and write, with no request: no person is there to approve it.
+ * the sandbox) is refused, for read and write, with no request: no person is there to approve it. For the same reason
+ * a sandbox with `repositories` gets no request for a key outside the list of the deployment: refused
+ * (`not_in_deployment_list`, platform ADR 0015 decision 4).
  */
 export async function proxyDecision(input: {
   list: GitRepositories | null;
@@ -406,6 +408,15 @@ export async function proxyDecision(input: {
     };
   }
   if (listed.allow) return { allow: true, grant: null };
+  if (listed.reason === "not_listed" && repositories && key) {
+    return {
+      allow: false, code: "not_allowed", reason: "not_in_deployment_list", refusedRecord: true, request: null,
+      lines: [
+        `sand: ${displayKey(key)} is not on the repository list of this deployment, and this run has no person to approve it: this sandbox cannot use it.`,
+        GO_AROUND,
+      ],
+    };
+  }
   const refused = (decision: Extract<GitDecision, { allow: false }>): ProxyOutcome => ({
     allow: false, code: "not_allowed", reason: decision.reason, lines: decision.lines, refusedRecord: true, request: null,
   });

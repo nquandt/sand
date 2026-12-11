@@ -142,8 +142,21 @@ describe("the decision of the proxy with the approvals", () => {
     }
     expect(f.records).toEqual([]);
     expect(await f.approvals.requests(A)).toEqual([]);
-    // A key in the policy that the list does not have keeps the approval of the person.
-    expect(await decide({ key: "contoso/allowed" })).toMatchObject({ allow: false, reason: "requested" });
+    // A key in the policy that the list does not have: refused too, no request (ADR 0015, decision 4: no person is
+    // there to approve a run), for read and write.
+    for (const access of ["read", "write"] as const) {
+      const outside = await decide({ key: "contoso/allowed", access });
+      expect(outside).toMatchObject({ allow: false, code: "not_allowed", reason: "not_in_deployment_list", refusedRecord: true, request: null });
+      if (outside.allow) throw new Error("allowed");
+      expect(outside.lines).toEqual([
+        "sand: github.com/contoso/allowed is not on the repository list of this deployment, and this run has no person to approve it: this sandbox cannot use it.",
+        "sand: Do not try another way to get this repository. Tell the user, and do other work.",
+      ]);
+    }
+    expect(await f.approvals.requests(A)).toEqual([]);
+    // The same sandbox with no run policy (a person's own session): the approval flow, as before.
+    const own = await proxyDecision({ list: ASK, key: "contoso/allowed", access: "read", agentOwner: false, sandbox, approvals: f.approvals, actor: "sandbox:sbx-1" });
+    expect(own).toMatchObject({ allow: false, code: "needs_approval", reason: "requested" });
   });
 
   test("the messages: requested, open, denied, too many", async () => {

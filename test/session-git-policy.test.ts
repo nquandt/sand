@@ -201,8 +201,11 @@ describe("the policy in the Git proxy: a real git", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  /** A control plane, a GitHub login, and the sandbox sbx-a with a session that has the policy (or none). Gives the session ID. */
-  async function setup(policy: SessionPolicy | null): Promise<string> {
+  /**
+   * A control plane, a GitHub login, and the sandbox sbx-a with a session that has the policy (or none). Gives the
+   * session ID. `outside`: the deployment list permits only nquandt/sand, and asks the owner for others.
+   */
+  async function setup(policy: SessionPolicy | null, list: "nquandt" | "ask" = "nquandt"): Promise<string> {
     seen.length = 0;
     control?.stop(true);
     store = new SqliteStore();
@@ -211,7 +214,9 @@ describe("the policy in the Git proxy: a real git", () => {
     const service = new ControlPlane({
       store, sessions, verifier, allowedUsers: new Set([A]), sealer, providers: [],
       gitHosts: [new GitHubHost({ clientId: "app", host: "github.com", upstream: `http://localhost:${upstream.port}` })],
-      gitRepositories: parseGitRepositories({ read: ["github.com/nquandt"], write: ["github.com/nquandt"], outside: "deny" })!,
+      gitRepositories: parseGitRepositories(list === "ask"
+        ? { read: ["github.com/nquandt/sand"], write: ["github.com/nquandt/sand"], outside: "ask" }
+        : { read: ["github.com/nquandt"], write: ["github.com/nquandt"], outside: "deny" })!,
       now: () => clock,
     });
     control = Bun.serve({ port: 0, fetch: service.fetch });
@@ -320,6 +325,27 @@ describe("the policy in the Git proxy: a real git", () => {
     expect(push.code).not.toBe(0);
     expect(push.err).toContain('remote: sand: This sandbox can clone and fetch, but not push: the policy of its session is git "read".');
     expect((await git(["clone", remote("other"), "read-other"])).err).toContain("does not include github.com/nquandt/other");
+    expect(seen).toEqual([]);
+  });
+
+  test("a run policy outside the deployment list (outside \"ask\"): refused with remote: sand: lines and no approval request; with no policy the person is asked", async () => {
+    const sessionId = await setup({ git: "read", repositories: ["nquandt/sand", "nquandt/other"] }, "ask");
+    const clone = await git(["clone", remote("other"), "run-other"]);
+    expect(clone.code).not.toBe(0);
+    expect(clone.err).toContain(
+      "remote: sand: github.com/nquandt/other is not on the repository list of this deployment, and this run has no person to approve it: this sandbox cannot use it.",
+    );
+    expect(clone.err).toContain("remote: sand: Do not try another way to get this repository. Tell the user, and do other work.");
+    expect(seen).toEqual([]);
+    expect((await audit("git.refused")).map((row) => row.detail)).toEqual([
+      expect.objectContaining({ repository: "nquandt/other", access: "read", reason: "not_in_deployment_list", sessionId, sandboxId: "sbx-a" }),
+    ]);
+    expect(await audit("git.access.requested")).toEqual([]);
+    // The person's own session (no run policy) keeps the approval flow.
+    await setup(null, "ask");
+    const own = await git(["clone", remote("other"), "own-other"]);
+    expect(own.code).not.toBe(0);
+    expect(own.err).toContain("remote: sand: Sand asked the owner of this sandbox to approve read access");
     expect(seen).toEqual([]);
   });
 });

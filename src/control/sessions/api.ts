@@ -260,9 +260,10 @@ export interface SandboxHost {
   cloneProblem(repo: string): string | null;
   /**
    * Why the repository list of the deployment refuses a clone of this key at creation
-   * (docs/repository-approvals.md, section 4). Null or not there: the list permits it, or there is no list.
+   * (docs/repository-approvals.md, section 4). `runPolicy`: the new sandbox gets `policy.repositories`, thus no person
+   * can approve a key outside the list. Null or not there: the list permits it, or there is no list.
    */
-  repoListProblem?(repo: string): { code: string; message: string } | null;
+  repoListProblem?(repo: string, runPolicy: boolean): { code: string; message: string } | null;
   /**
    * R-7 (docs/agent-host.md, section 15): why the owner cannot pay for a new session with a sandbox and this policy
    * (no model login; no Git login for a host of the repositories), or null. Not there: no check. The owner's logins
@@ -924,7 +925,7 @@ export class SessionApi {
           const problem = host.cloneProblem(spec.repo);
           if (problem) throw new SessionApiError(400, "invalid", problem);
           // The list of the deployment: before the sandbox is made, for a clear error (the Git proxy also refuses it).
-          const refused = host.repoListProblem?.(spec.repo);
+          const refused = host.repoListProblem?.(spec.repo, body.policy?.repositories !== undefined);
           if (refused) throw new SessionApiError(403, refused.code, refused.message);
         }
       }

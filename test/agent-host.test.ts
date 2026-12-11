@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { parseGitRepositories, type GitRepositories } from "@sand/repo-key/pattern";
 import { FakeBackend } from "../src/backends/fake.ts";
 import type { ExecRequest, ExecResult, Placement } from "../src/contract/types.ts";
 import { AGENT_HOST_ROLE, ON_BEHALF_OF_HEADER, parseActor, SERVICE_ROLE, type ServiceApp } from "../src/contract/service.ts";
@@ -101,7 +102,7 @@ const fakeProvider: ProviderAdapter<{ account: string }, string> = {
   },
 };
 
-async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?: ServiceApp[]; identities?: string; gitHosts?: GitHost[] } = {}) {
+async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?: ServiceApp[]; identities?: string; gitHosts?: GitHost[]; gitRepositories?: GitRepositories } = {}) {
   const db = openDatabase(":memory:");
   const source = { read: () => db, write: async () => db };
   const store = new SqliteStore(source);
@@ -145,6 +146,7 @@ async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?
     gateway,
     agents: { tenantId: TENANT, settings: parseAgentSettings(options.identities ?? IDENTITIES), tokens },
     ...(options.gitHosts ? { gitHosts: options.gitHosts } : {}),
+    ...(options.gitRepositories ? { gitRepositories: options.gitRepositories } : {}),
     relayTokens: { token: async () => "mi-token" },
     relayFetch,
     gateways: [{ name: "switchboard", url: "https://switchboard.example.test", auth: { kind: "entra", audience: "api://switchboard" }, tokenResources: ["api://upstream"] }],
@@ -810,7 +812,7 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
     }
   };
 
-  async function personSetup(options: { services?: ServiceApp[]; gitHosts?: GitHost[] } = {}) {
+  async function personSetup(options: { services?: ServiceApp[]; gitHosts?: GitHost[]; gitRepositories?: GitRepositories } = {}) {
     const env = await setup({ services: carrierServices(), ...options });
     const alice = await userToken(ALICE);
     expect((await env.call("GET", "/v1/me", alice)).status).toBe(200);
@@ -968,6 +970,23 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
       expect([JSON.stringify(policy), answer.status, answer.body.error?.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
     }
     expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 1 });
+  });
+
+  test("a repository outside the deployment list (outside \"ask\"): 403 not_allowed, no approval request; a person's own session keeps the approval", async () => {
+    const github = new GitHubHost({ clientId: "app", host: "github.com", upstream: "http://127.0.0.1:9" });
+    const list = parseGitRepositories({ read: ["github.com/nquandt/sand"], outside: "ask" })!;
+    const { create, login, grant, call, alice, db } = await personSetup({ gitHosts: [github], gitRepositories: list });
+    await login();
+    await grant(FOOTING);
+    const refused = await create({ policy: { git: "read", repositories: ["nquandt/sand", "contoso/tool"] }, repos: [{ repo: "contoso/tool" }] });
+    expect([refused.status, refused.body.error.code]).toEqual([403, "not_allowed"]);
+    expect(refused.body.error.message).toContain("github.com/contoso/tool is not on the repository list of this deployment");
+    expect(refused.body.error.message).toContain("no person to approve it");
+    expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM git_access_requests").get()).toEqual({ n: 0 });
+    // The person's own session with no run policy: the selection approves it (as before), no refusal.
+    const own = await call("POST", "/v1/sessions", alice, { harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "mine", repos: [{ repo: "contoso/tool" }] });
+    expect([own.status, own.status === 201 ? null : own.body]).toEqual([201, null]);
   });
 });
 

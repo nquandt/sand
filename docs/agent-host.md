@@ -371,6 +371,15 @@ In a deploy profile: `"mode": ["agent-host", "app"]` (`scripts/deployment-config
 - `x-sand-actor` is optional and recorded (the prompt author, the participants, the audit `actor`); without it the
   actor is the person. `x-sand-actor-name` as in section 11.
 - **S7:** a session with a sandbox needs `policy.git` and `policy.repositories`, else `400 policy_required`. No window.
+- **The repository list of the deployment** (ADR 0015, decision 4). No person is there to approve, thus a repository
+  outside the list is refused, never a `needs_approval` request: a `repos` clone at the create gets
+  `403 not_allowed` before the sandbox is made (`repoListProblem`, `src/control/service.ts:4110`, called at
+  `src/control/sessions/api.ts:928`), and a Git request of the sandbox gets the `remote: sand:` lines
+  `sand: github.com/<owner>/<name> is not on the repository list of this deployment, and this run has no person to
+  approve it: this sandbox cannot use it.` and `sand: Do not try another way to get this repository. Tell the user,
+  and do other work.` (`proxyDecision`, `src/control/git-access.ts:411`), with the audit `git.refused`,
+  `reason: "not_in_deployment_list"` and the `sessionId`. The same holds for every session with
+  `policy.repositories`; a person's own session with no run policy keeps the approval flow.
 - **The person pays** (ADR 0015, decision 7). Before it makes the session, Sand checks the person's own logins
   (`ownerLoginProblem`, `src/control/service.ts:4028`): a valid model login when the control plane has a model gateway,
   and with `git` other than `none` a Git login for the host of each repository of `policy.repositories`. Missing:
@@ -378,7 +387,7 @@ In a deploy profile: `"mode": ["agent-host", "app"]` (`scripts/deployment-config
 - **Revoke.** `DELETE /v1/services/<origin>/grant` by the person ends the sessions on that grant: those that the
   origin made, and those that the host made for the person with the origin first in `x-via`. Their open streams and
   bridge streams end, a bridge that connects again is refused, the relay of the host refuses the sandbox, and the next
-  call of the host for those sessions gets `403 grant_required` (`closeService`, `src/control/sessions/api.ts:1646`;
+  call of the host for those sessions gets `403 grant_required` (`closeService`, `src/control/sessions/api.ts:1647`;
   `sessionIdsOfOrigin`, `src/control/sessions/store.ts:999`). The sessions of another origin go on.
 
 ### Errors
@@ -386,6 +395,7 @@ In a deploy profile: `"mode": ["agent-host", "app"]` (`scripts/deployment-config
 | Status, code | When |
 |---|---|
 | `403 forbidden` | the host has no mode `app`; no object ID in `x-sand-on-behalf-of`; `x-sand-owner` names another owner; the origin is not a service with the mode `app`; the person is not admitted or never signed in |
+| `403 not_allowed` | a `repos` entry outside the repository list of the deployment (no approval request) |
 | `403 grant_required` | the person has no grant of the origin that holds (never granted, revoked or ended) |
 | `409 login_required` | the person has no valid model login, or no Git login for a host of the policy's repositories |
 | `400 policy_required` | a session with a sandbox without `policy.git` and `policy.repositories` |
@@ -410,4 +420,12 @@ No `x-sand-owner` on these calls. The same `x-sand-on-behalf-of` and `x-via` on 
 (prompts, items, wait, interrupt, archive, `DELETE /v1/sandboxes/<id>`): the origin of a call must be the origin of the
 session. A run that Agent Plane starts itself (its own form) leaves out `x-via`; the person then grants Agent Plane.
 
-Tests: `test/agent-host.test.ts`, "R-7: an agent host that acts for a person".
+Tests: `test/agent-host.test.ts`, "R-7: an agent host that acts for a person"; the Git proxy with a real `git`:
+`test/session-git-policy.test.ts`, "a run policy outside the deployment list".
+
+### Next steps
+
+- **Known gap: origin scoping of lists.** A host reaches a single session only through the origin that made it
+  (`x-via`). The lists are scoped by the host alone, not by the origin: `GET /v1/sessions`, the sandboxes
+  (`/v1/sandboxes`), the event feed (`GET /v1/events`) and the usage of a person show the records that the host
+  made for that person through any origin.

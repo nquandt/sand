@@ -2271,8 +2271,8 @@ export class ControlPlane {
       const key = listKey ?? `${host.host}/?`;
       const owner = caller.kind === "sandbox" ? `${caller.user.id}/${caller.token.sandboxId}` : caller.user.id;
       if (outcome.refusedRecord && this.gitRefusals.shouldRecord(owner, key, access)) {
-        // S7: the session whose policy refused the repository.
-        const sessionId = outcome.reason === "not_in_run_policy" && caller.kind === "sandbox"
+        // S7: the session whose policy refused the repository, or whose run policy left no person to approve it.
+        const sessionId = (outcome.reason === "not_in_run_policy" || outcome.reason === "not_in_deployment_list") && caller.kind === "sandbox"
           ? await this.sessionStore?.policySession(caller.user.id, caller.token.sandboxId)
           : null;
         await this.audit(caller, "git.refused", {
@@ -4104,14 +4104,21 @@ export class ControlPlane {
    * (docs/repository-approvals.md, section 4). With `outside: "ask"`, a person who selects the key approves it for
    * the new sandbox (Q4: a grant `via: "create"` before the clone); a service for a person gets `needs_approval`
    * (the person approves; nobody approves for a person). An agent host, and each caller with `outside: "deny"`:
-   * refused.
+   * refused. `runPolicy` (the new sandbox gets `policy.repositories`), and an agent host that acts for a person
+   * (R-7): refused too, as the Git proxy refuses them (`not_in_deployment_list`; platform ADR 0015, decision 4).
    */
-  private repoListProblem(caller: Caller, repo: string): { code: string; message: string } | null {
+  private repoListProblem(caller: Caller, repo: string, runPolicy = false): { code: string; message: string } | null {
     const access = this.listOf(repo);
     if (!access || access.read) return null;
     const shown = displayKey(this.listKey(repo));
     if (caller.kind === "service" && caller.host) {
       return { code: "forbidden", message: `${shown} is not on the repository list of this deployment (gitRepositories); an operator can add it` };
+    }
+    if (runPolicy || (caller.kind === "service" && caller.carrier)) {
+      return {
+        code: "not_allowed",
+        message: `${shown} is not on the repository list of this deployment (gitRepositories), and a run with "policy.repositories" has no person to approve it; an operator can add it`,
+      };
     }
     if (access.outside === "ask" && caller.kind === "user" && !isAgentOwner(caller.user.id)) return null;
     if (access.outside === "ask" && caller.kind === "service") {
@@ -4362,7 +4369,7 @@ export class ControlPlane {
         const target = this.cloneTarget(repo);
         return typeof target === "string" ? target : null;
       },
-      repoListProblem: (repo) => this.repoListProblem(caller, repo),
+      repoListProblem: (repo, runPolicy) => this.repoListProblem(caller, repo, runPolicy),
       // R-7: a host that acts for a person; the person pays with their own logins (docs/agent-host.md, section 15).
       ...(caller.kind === "service" && caller.carrier ? { loginProblem: (policy: SessionPolicy | null) => this.ownerLoginProblem(user, policy) } : {}),
       newSandbox: async ({ repos, progress, instructions, from, labels, feeds, ...input }) => {

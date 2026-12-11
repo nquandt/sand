@@ -140,7 +140,11 @@ thus a refusal never reaches the Git host:
   `remote: sand: Do not try another way to get this repository. Tell the user, and do other work.` Audit
   `git.refused` with `reason: "not_in_run_policy"`, `repository`, `access`, `sandboxId` and `sessionId` (the
   session that made the policy), at most once an hour for each sandbox, repository and access. A key in
-  `repositories` that the deployment list does not have still goes to the approvals of the person
+  `repositories` that the deployment list does not have (with `outside: "ask"`) is refused too, with no approval
+  request (platform ADR 0015, decision 4): `remote: sand: github.com/<owner>/<name> is not on the repository list of
+  this deployment, and this run has no person to approve it: this sandbox cannot use it.`, the same second line, and
+  `git.refused` with `reason: "not_in_deployment_list"` and the `sessionId`. A `repos` clone of such a key at the
+  create is `403 not_allowed`. A sandbox with no run policy (a person's own session) keeps the approvals
   (repository-approvals.md).
 
 **Pull requests.** Sand has no pull-request API of its own: an agent opens a pull request with an MCP tool of a

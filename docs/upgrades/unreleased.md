@@ -27,6 +27,13 @@ service without `policy.git` and `policy.repositories` still gets its session, w
 `x-sand-deprecation: policy-required-next-minor` and the audit record `session.policy_missing`. A host that acts for a
 person (R-7) has no window: `400 policy_required`.
 
+A session with `policy.repositories` (S7) gets no approval request for a repository outside the repository list of the
+deployment (`outside: "ask"`): `403 not_allowed` for a `repos` clone at the create, and a Git refusal (audit
+`git.refused`, `reason: "not_in_deployment_list"`) in the sandbox (platform ADR 0015, decision 4). In 0.32.0 such a
+key went to the approvals of the person. No known caller sends `policy.repositories` yet (Orchestra does not; an
+agent owner was already refused), thus none changes; an operator adds such a repository to `gitRepositories` before a
+run needs it. A person's own sessions and a service session with no run policy keep the approvals.
+
 ## The deploy
 
 The usual command.

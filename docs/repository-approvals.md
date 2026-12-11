@@ -131,6 +131,7 @@ sandbox is made:
 |---|---|---|
 | A person (CLI, web `/new`) | Clone. | The person typed the key. That is the approval. The control plane makes a sandbox grant (`read`, or `write` if the spec has `access: "write"`) with `via: "create"` and the audit record `git.access.approved`. The web `/new` shows a line "Not on the list of this deployment: Sand will give this sandbox access" before the person selects Create. |
 | A service caller for a person | Clone. | `403 needs_approval`, before the sandbox is made. The message names the key and the list. The person can approve it ahead with `sand approve --remember <key>` (Q2). |
+| A run with `policy.repositories` (S7), and an agent host that acts for a person (R-7) | Clone. | `403 not_allowed`, before the sandbox is made: no person is there to approve (platform ADR 0015, decision 4). |
 | An agent owner (agent host) | Clone, if the Git policy also has it. | `403 forbidden`. |
 
 - `--from <path>` copies a local checkout. It is not a clone, thus the list does not apply to the copy. The remote of
@@ -151,6 +152,8 @@ The proxy finds the repository key of each request (`parseGitPath`, then `repoKe
 2. A write (`info/refs?service=git-receive-pack`, `git-receive-pack`): the key must match `write`, or a live grant
    of the sandbox with `write`.
 3. Else: `403` with the code `needs_approval` (when `outside` is `ask` and the caller can ask) or `not_allowed`.
+   A sandbox with `policy.repositories` (a run, S7) cannot ask: `not_allowed`, audit reason `not_in_deployment_list`
+   ([git.md](git.md#the-policy-of-a-session)).
    The check is on `info/refs`, the first request of each Git command, thus Git stops before it sends data.
 
 ### All Git to the proxy (D5)
