@@ -38,6 +38,7 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | Know the parts and how they connect | [Architecture](architecture.md) |
 | Know the control plane | [The control plane](control-plane.md) |
 | Know the sessions and the chat | [Session architecture](session-architecture.md) |
+| Know how the questions of an agent reach a person or a caller (design) | [Elicitation](elicitation.md) |
 | Know the web app | [The architecture of the sand UI](ui-architecture.md) |
 | Know Docker, Compose and BuildKit in a sandbox | [Docker in a sandbox](docker-design.md) |
 | Build, test, and release | [Project README](../README.md), [Monorepo layout](monorepo.md), [Releases and updates](release.md) |
