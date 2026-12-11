@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseGitRepositories } from "@sand/repo-key/pattern";
-import { SessionPolicy, sessionPolicyProblem } from "../src/contract/session.ts";
+import { MAX_POLICY_REPOSITORIES, policyWidening, SessionPolicy, sessionPolicyProblem } from "../src/contract/session.ts";
 import { GitHubHost } from "../src/control/git.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -42,6 +42,41 @@ describe("the policy: the contract", () => {
     }
     expect(SessionPolicy.safeParse({ git: "write" }).success).toBe(false);
     expect(SessionPolicy.safeParse({ git: "read", other: 1 }).success).toBe(false);
+  });
+
+  test("S7 repositories: one repository key each; no empty entry, wildcard, prefix, URL or repeat; at most the limit", () => {
+    const problem = (repositories: string[]) => sessionPolicyProblem(SessionPolicy.parse({ git: "read", repositories }));
+    expect(problem(["nquandt/sand", "github.com/NQuandt/Other", "dev.azure.com/fabrikam/p/r", "gitlab.example.com/group/name"])).toBeNull();
+    expect(problem([])).toBeNull();
+    expect(sessionPolicyProblem(SessionPolicy.parse({ repositories: ["nquandt/sand"] }))).toBeNull();
+    expect(problem([""])).toContain("empty entry");
+    expect(problem([" "])).toContain("empty entry");
+    for (const bad of ["*", "nquandt/*", "github.com/nquandt", "nquandt", "dev.azure.com/fabrikam/p", "https://github.com/nquandt/sand", "x:y@github.com/a/b", " nquandt/sand"]) {
+      expect([bad, problem([bad])]).toEqual([bad, expect.stringContaining("is not a repository key")]);
+    }
+    expect(problem(["nquandt/sand", "github.com/NQuandt/Sand"])).toContain("two times");
+    const many = Array.from({ length: MAX_POLICY_REPOSITORIES + 1 }, (_, index) => `o/r${index}`);
+    expect(SessionPolicy.safeParse({ git: "read", repositories: many }).success).toBe(false);
+    expect(SessionPolicy.safeParse({ git: "read", repositories: many.slice(1) }).success).toBe(true);
+  });
+
+  test("S7 the narrowing rule: an update can drop, never add; git and pullRequest only go down; the prefix only gets longer", () => {
+    const current: SessionPolicy = { git: "push-branch", branchPrefix: PREFIX, pullRequest: "draft", repositories: ["nquandt/sand", "nquandt/other"] };
+    const same: SessionPolicy = { ...current };
+    expect(policyWidening(current, same)).toBeNull();
+    expect(policyWidening(current, { git: "read", pullRequest: "none", repositories: ["github.com/NQuandt/Sand"] })).toBeNull();
+    expect(policyWidening(current, { ...same, branchPrefix: `${PREFIX}one/` })).toBeNull();
+    expect(policyWidening(current, { ...same, repositories: [] })).toBeNull();
+    expect(policyWidening(current, { ...same, repositories: ["nquandt/sand", "contoso/tool"] })).toContain("cannot add contoso/tool");
+    expect(policyWidening(current, { git: "push-branch", branchPrefix: PREFIX, pullRequest: "draft" })).toContain("every repository");
+    expect(policyWidening(current, { ...same, branchPrefix: "agent/" })).toContain("must stay under");
+    expect(policyWidening(current, { ...same, pullRequest: "open" })).toContain('"policy.pullRequest" cannot go');
+    const read: SessionPolicy = { git: "read", repositories: ["nquandt/sand"] };
+    expect(policyWidening(read, { git: "push-branch", branchPrefix: PREFIX, repositories: ["nquandt/sand"] })).toContain('from "read" to "push-branch"');
+    expect(policyWidening(read, { repositories: ["nquandt/sand"] })).toContain("no limit");
+    expect(policyWidening(read, { git: "none", repositories: ["nquandt/sand"] })).toBeNull();
+    // A sandbox with no policy: each policy narrows it.
+    expect(policyWidening(null, { git: "push-branch", branchPrefix: PREFIX })).toBeNull();
   });
 
   test("the Git proxy: none refuses every request, read refuses a push, push-branch refuses refs outside the prefix", () => {
@@ -131,13 +166,13 @@ describe("the policy in the Git proxy: a real git", () => {
 
   beforeAll(async () => {
     writeFileSync(join(dir, "gitconfig"), "[init]\n\tdefaultBranch = main\n");
-    expect((await git(["init", "--bare", join(dir, "upstream", "nquandt/sand.git")])).code).toBe(0);
+    for (const name of ["sand", "other"]) expect((await git(["init", "--bare", join(dir, "upstream", `nquandt/${name}.git`)])).code).toBe(0);
     const seed = join(dir, "seed");
     expect((await git(["init", seed])).code).toBe(0);
     writeFileSync(join(seed, "a.txt"), "a\n");
     expect((await git(["-C", seed, "add", "."])).code).toBe(0);
     expect((await git(["-C", seed, "commit", "-m", "one"])).code).toBe(0);
-    expect((await git(["-C", seed, "push", join(dir, "upstream", "nquandt/sand.git"), "HEAD:refs/heads/main"])).code).toBe(0);
+    for (const name of ["sand", "other"]) expect((await git(["-C", seed, "push", join(dir, "upstream", `nquandt/${name}.git`), "HEAD:refs/heads/main"])).code).toBe(0);
     // A copy of GitHub: the smart HTTP protocol with the `git` program.
     upstream = Bun.serve({
       port: 0,
@@ -166,8 +201,8 @@ describe("the policy in the Git proxy: a real git", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  /** A control plane, a GitHub login, and the sandbox sbx-a with a session that has the policy (or none). */
-  async function setup(policy: SessionPolicy | null): Promise<void> {
+  /** A control plane, a GitHub login, and the sandbox sbx-a with a session that has the policy (or none). Gives the session ID. */
+  async function setup(policy: SessionPolicy | null): Promise<string> {
     seen.length = 0;
     control?.stop(true);
     store = new SqliteStore();
@@ -187,13 +222,14 @@ describe("the policy in the Git proxy: a real git", () => {
     });
     token = `sbt_${crypto.randomUUID().replaceAll("-", "")}`;
     await store.putSandboxToken({ hash: await hashToken(token), userId: A, sandboxId: "sbx-a", parentHash: null, createdAt: clock.toISOString(), revokedAt: null });
-    await sessions.createSession({
+    const session = await sessions.createSession({
       ownerUserId: A, tenantId: "t", title: "run", harness: "omp", backend: "azure", mode: "chat", source: "bridge", currentSandboxId: "sbx-a",
       ...(policy ? { policy } : {}),
     });
+    return session.id;
   }
 
-  const remote = () => `http://sand:${token}@localhost:${control!.port}/git/github.com/nquandt/sand.git`;
+  const remote = (name = "sand") => `http://sand:${token}@localhost:${control!.port}/git/github.com/nquandt/${name}.git`;
   const audit = async (action: string) => (await store.listAudit(100)).filter((entry) => entry.action === action);
 
   /** A clone (with the proxy) and a new commit in it. */
@@ -253,5 +289,37 @@ describe("the policy in the Git proxy: a real git", () => {
     await setup(null);
     const work = await cloned("free");
     expect((await git(["-C", work, "push", "origin", "HEAD:refs/heads/feature"])).code).toBe(0);
+  });
+
+  test("S7 repositories: a listed repository clones and pushes; another is refused for read and push, with no call to the Git host", async () => {
+    const sessionId = await setup({ git: "push-branch", branchPrefix: PREFIX, repositories: ["nquandt/sand"] });
+    const work = await cloned("listed");
+    expect((await git(["-C", work, "push", "origin", `HEAD:refs/heads/${PREFIX}s7`])).code).toBe(0);
+    expect(seen.some((line) => line === "POST /nquandt/sand.git/git-receive-pack")).toBe(true);
+    seen.length = 0;
+    // The deployment list permits nquandt/other; the policy of the run does not.
+    const clone = await git(["clone", remote("other"), "other"]);
+    expect(clone.code).not.toBe(0);
+    expect(clone.err).toContain("remote: sand: The policy of this run does not include github.com/nquandt/other: this sandbox cannot use it.");
+    expect(clone.err).toContain("remote: sand: Do not try another way to get this repository. Tell the user, and do other work.");
+    const push = await git(["-C", work, "push", remote("other"), `HEAD:refs/heads/${PREFIX}fix`]);
+    expect(push.code).not.toBe(0);
+    expect(push.err).toContain("remote: sand: The policy of this run does not include github.com/nquandt/other");
+    expect(seen).toEqual([]);
+    const rows = (await audit("git.refused")).map((row) => row.detail);
+    expect(rows).toHaveLength(2);
+    for (const access of ["read", "write"]) {
+      expect(rows).toContainEqual(expect.objectContaining({ repository: "nquandt/other", access, reason: "not_in_run_policy", sessionId, sandboxId: "sbx-a" }));
+    }
+  });
+
+  test("S7 repositories with git read: the listed repository clones, its push is still refused as git \"read\"", async () => {
+    await setup({ git: "read", repositories: ["github.com/NQuandt/Sand"] });
+    const work = await cloned("read-listed");
+    const push = await git(["-C", work, "push", "origin", `HEAD:refs/heads/${PREFIX}x`]);
+    expect(push.code).not.toBe(0);
+    expect(push.err).toContain('remote: sand: This sandbox can clone and fetch, but not push: the policy of its session is git "read".');
+    expect((await git(["clone", remote("other"), "read-other"])).err).toContain("does not include github.com/nquandt/other");
+    expect(seen).toEqual([]);
   });
 });

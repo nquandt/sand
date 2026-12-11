@@ -6,6 +6,7 @@
  * A change here is a change of the wire format: keep old fields readable.
  */
 import { z } from "zod";
+import { isRepoKey, MAX_REPOS } from "@sand/repo-key";
 
 // ---------------------------------------------------------------- the transcript
 
@@ -169,6 +170,12 @@ export type SessionLimits = z.infer<typeof SessionLimits>;
  *   pull request). Merge tools are refused with each value. Not there: no limit of the session.
  * - `feeds` (docs/package-feeds.md, section 5.2): the names of the feeds that the sandbox can keep; `[]` gives none. A
  *   name that the catalog does not have is no error: the policy only narrows. Not there: no limit of the session.
+ * - `repositories` (S7, platform ADR 0015, decision 4): the repository keys that the Git proxy lets the sandbox clone,
+ *   fetch and push, after the repository list of the deployment; another key is refused with no approval request. A
+ *   key in the form of `@sand/repo-key`: `owner/name` (GitHub; also `github.com/owner/name`),
+ *   `dev.azure.com/<org>/<project>/<repo>`, `<host>/<path>`. One repository each: no wildcard and no prefix (the
+ *   deployment list has no wildcard either). At most `MAX_POLICY_REPOSITORIES`; `[]` gives none. Not there: no limit.
+ *   Required, with `git`, on a session that an app-only service or an agent host makes for a person.
  */
 export const SESSION_GIT_POLICIES = ["none", "read", "push-branch"] as const;
 export const SESSION_PULL_REQUEST_POLICIES = ["none", "draft", "open"] as const;
@@ -178,18 +185,54 @@ export const SessionPullRequestPolicy = z.enum(SESSION_PULL_REQUEST_POLICIES);
 export type SessionPullRequestPolicy = z.infer<typeof SessionPullRequestPolicy>;
 /** A branch prefix: letters, digits, `.`, `_`, `-` in parts separated by `/`, ending with `/`; at most 100 characters. */
 export const BRANCH_PREFIX_PATTERN = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,49}\/){1,5}$/;
+/** S7: the most repositories in `policy.repositories` (the most repositories of a session, `MAX_REPOS`). */
+export const MAX_POLICY_REPOSITORIES = MAX_REPOS;
 export const SessionPolicy = z.object({
   git: SessionGitPolicy.optional(),
   branchPrefix: z.string().max(100).optional(),
   pullRequest: SessionPullRequestPolicy.optional(),
   feeds: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/)).max(50).optional(),
+  repositories: z.array(z.string().max(300)).max(MAX_POLICY_REPOSITORIES).optional(),
 }).strict();
 export type SessionPolicy = z.infer<typeof SessionPolicy>;
 
+/**
+ * S7: the canonical form of an entry of `policy.repositories`, or null when it is not one repository key: the key
+ * with its host, in lower case (`owner/name` and `github.com/owner/name` give `github.com/owner/name`). The Git proxy
+ * compares the key of a request in the same form. No scheme, credential, wildcard or prefix of an owner.
+ */
+export function policyRepositoryKey(text: string): string | null {
+  const value = text.trim();
+  if (value !== text) return null;
+  const key = value.replace(/^(?:www\.)?github\.com\//i, "");
+  if (!isRepoKey(key)) return null;
+  return (key.split("/").length === 2 ? `github.com/${key}` : key).toLowerCase();
+}
+
+/** S7: true when the repository key (the key of a Git request) is in `repositories`. */
+export function policyHasRepository(repositories: string[], key: string): boolean {
+  const wanted = policyRepositoryKey(key);
+  return wanted !== null && repositories.some((entry) => policyRepositoryKey(entry) === wanted);
+}
+
 /** Why a session policy is not valid, or null. The create call answers 400 `invalid` with it. */
 export function sessionPolicyProblem(policy: SessionPolicy): string | null {
-  if (policy.git === undefined && policy.pullRequest === undefined && policy.feeds === undefined) return '"policy" needs "git", "pullRequest" or "feeds"';
+  if (policy.git === undefined && policy.pullRequest === undefined && policy.feeds === undefined && policy.repositories === undefined) {
+    return '"policy" needs "git", "pullRequest", "feeds" or "repositories"';
+  }
   if (policy.feeds && new Set(policy.feeds).size !== policy.feeds.length) return '"policy.feeds" has a name two times';
+  if (policy.repositories) {
+    const seen = new Set<string>();
+    for (const entry of policy.repositories) {
+      if (entry.trim() === "") return '"policy.repositories" has an empty entry';
+      const key = policyRepositoryKey(entry);
+      if (!key) {
+        return `"policy.repositories": ${JSON.stringify(entry.slice(0, 100))} is not a repository key (owner/name, dev.azure.com/<org>/<project>/<repo> or <host>/<path>; one repository, no wildcard, scheme or credential)`;
+      }
+      if (seen.has(key)) return `"policy.repositories" has ${key} two times`;
+      seen.add(key);
+    }
+  }
   if (policy.git === "push-branch") {
     if (policy.branchPrefix === undefined) return '"policy.git": "push-branch" needs "policy.branchPrefix", for example "agent/<name>/"';
     const parts = policy.branchPrefix.split("/").slice(0, -1);
@@ -198,6 +241,41 @@ export function sessionPolicyProblem(policy: SessionPolicy): string | null {
     }
   } else if (policy.branchPrefix !== undefined) {
     return '"policy.branchPrefix" needs "policy.git": "push-branch"';
+  }
+  return null;
+}
+
+/** The order of the levels, from the narrowest. A field that is not there is no limit: wider than each level. */
+const GIT_RANK: Record<SessionGitPolicy, number> = { none: 0, read: 1, "push-branch": 2 };
+const PULL_REQUEST_RANK: Record<SessionPullRequestPolicy, number> = { none: 0, draft: 1, open: 2 };
+
+/**
+ * S7, the narrowing rule (platform ADR 0015, decision 4): why `next` would widen `current`, or null when it is the
+ * same or narrower in each field. `current` null: the sandbox has no policy, thus each policy narrows it. A field that
+ * `current` has and `next` leaves out widens: not there means no limit.
+ */
+export function policyWidening(current: SessionPolicy | null, next: SessionPolicy): string | null {
+  if (!current) return null;
+  const rank = <T extends string>(ranks: Record<T, number>, value: T | undefined) => (value === undefined ? Infinity : ranks[value]);
+  const shown = (value: string | undefined) => (value === undefined ? "no limit" : `"${value}"`);
+  if (rank(GIT_RANK, next.git) > rank(GIT_RANK, current.git)) {
+    return `"policy.git" cannot go from ${shown(current.git)} to ${shown(next.git)}: a policy can only narrow`;
+  }
+  if (current.git === "push-branch" && next.git === "push-branch" && !(next.branchPrefix ?? "").startsWith(current.branchPrefix ?? "")) {
+    return `"policy.branchPrefix" must stay under "${current.branchPrefix}": a policy can only narrow`;
+  }
+  if (rank(PULL_REQUEST_RANK, next.pullRequest) > rank(PULL_REQUEST_RANK, current.pullRequest)) {
+    return `"policy.pullRequest" cannot go from ${shown(current.pullRequest)} to ${shown(next.pullRequest)}: a policy can only narrow`;
+  }
+  if (current.feeds) {
+    const added = next.feeds ? next.feeds.filter((name) => !current.feeds!.includes(name)) : null;
+    if (!added || added.length > 0) return `"policy.feeds" cannot add ${added ? added.join(", ") : "every feed"}: a policy can only narrow`;
+  }
+  if (current.repositories) {
+    const added = next.repositories ? next.repositories.filter((entry) => !policyHasRepository(current.repositories!, entry)) : null;
+    if (!added || added.length > 0) {
+      return `"policy.repositories" cannot add ${added ? added.join(", ") : "every repository"}: a policy can only narrow`;
+    }
   }
   return null;
 }
@@ -678,6 +756,12 @@ export const PatchSessionBody = z.object({
    * key). They become repositories of the owner (`repos`), after the ones that the session has.
    */
   repos: z.array(z.string().min(1).max(2000)).min(1).max(20).optional(),
+  /**
+   * S7: a new policy for the sandbox of the session, the whole policy. It can only narrow the policy that the sandbox
+   * has (`policyWidening`): no repository added, no `git` from `read` to `push-branch`. A wider one is 403
+   * `policy_widening`. docs/git.md, "The policy of a session".
+   */
+  policy: SessionPolicy.optional(),
 });
 
 export const ImportBody = z.object({

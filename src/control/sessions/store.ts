@@ -27,11 +27,15 @@ import type {
   SessionSource,
   SessionStatus,
 } from "../../contract/session.ts";
+import { policyWidening } from "../../contract/session.ts";
 import { SERVICE_EVENT_PAGE_SIZE, SERVICE_EVENT_RETENTION_DAYS, type ServiceEvent, type ServiceEventType } from "../../contract/service.ts";
 import { cleanRepoKey, MAX_REPOS, type RepoRef } from "../../contract/repo.ts";
 import { sumUsageEvents, type UsageEventData, type UsageTotals } from "@sand/client-core/usage.ts";
 import type { Db, Tx } from "./db.ts";
 import { attentionOf, failureNotice, failureNotices, itemText, recoveryOf, redact, statusAfter, TURN_END, type NoticeItem } from "./reducer.ts";
+
+/** S7: a policy update that would widen the policy of the sandbox (the API answers 403 `policy_widening`). */
+export class PolicyWideningError extends Error {}
 
 /** Limit the process-local skip cache; rerunning the idempotent backfill for an evicted session is safe. */
 const MAX_BACKFILLED_SESSIONS = 256;
@@ -97,6 +101,10 @@ interface PolicyRow {
   pull_request: string | null;
   /** The feed names as JSON. Null: no limit. */
   feeds?: string | null;
+  /** S7: the repository keys as JSON. Null: no limit. */
+  repositories?: string | null;
+  /** The session that made the policy. */
+  session_id: string;
 }
 
 const toPolicy = (row: PolicyRow | undefined): SessionPolicy | null =>
@@ -106,6 +114,7 @@ const toPolicy = (row: PolicyRow | undefined): SessionPolicy | null =>
         ...(row.branch_prefix ? { branchPrefix: row.branch_prefix } : {}),
         ...(row.pull_request ? { pullRequest: row.pull_request as SessionPolicy["pullRequest"] } : {}),
         ...(row.feeds ? { feeds: JSON.parse(row.feeds) as string[] } : {}),
+        ...(row.repositories ? { repositories: JSON.parse(row.repositories) as string[] } : {}),
       }
     : null;
 
@@ -423,14 +432,7 @@ export class SessionStore {
         await tx.run("INSERT INTO session_labels (session_id, key, value) VALUES (?, ?, ?)", id, key, value);
       }
       // R-15: the policy of the new sandbox. Written once; a second session of the sandbox does not change it.
-      if (input.policy && input.currentSandboxId) {
-        await tx.run(
-          `INSERT INTO sandbox_policies (user_id, sandbox_id, git, branch_prefix, pull_request, session_id, created_at, feeds)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-          input.ownerUserId, input.currentSandboxId, input.policy.git ?? null, input.policy.branchPrefix ?? null,
-          input.policy.pullRequest ?? null, id, at, input.policy.feeds ? JSON.stringify(input.policy.feeds) : null,
-        );
-      }
+      if (input.policy && input.currentSandboxId) await this.putPolicyIn(tx, input.ownerUserId, input.currentSandboxId, input.policy, id, at, false);
       if (input.limits) {
         await tx.run(
           "INSERT INTO session_limits (session_id, deadline_at, max_turns, turns) VALUES (?, ?, ?, 0)",
@@ -497,6 +499,11 @@ export class SessionStore {
    */
   async sandboxPolicy(userId: string, sandboxId: string): Promise<SessionPolicy | null> {
     return toPolicy((await this.db.get<PolicyRow>("SELECT * FROM sandbox_policies WHERE user_id = ? AND sandbox_id = ?", userId, sandboxId)) ?? undefined);
+  }
+
+  /** S7: the session that made the policy of a sandbox (for the audit of a refusal). Null: no policy. */
+  async policySession(userId: string, sandboxId: string): Promise<string | null> {
+    return (await this.db.get<{ session_id: string }>("SELECT session_id FROM sandbox_policies WHERE user_id = ? AND sandbox_id = ?", userId, sandboxId))?.session_id ?? null;
   }
 
   /** S5: the limits rows of sessions. A session with no limits is not in the map. */
@@ -607,6 +614,21 @@ export class SessionStore {
       }
     }
     return out;
+  }
+
+  /**
+   * R-15, S7: write the policy of a sandbox. `replace` false: a sandbox that has a policy keeps it (create). `replace`
+   * true: a checked narrower policy replaces it (`patchSession`); the row keeps its session and time.
+   */
+  private async putPolicyIn(tx: Tx, userId: string, sandboxId: string, policy: SessionPolicy, sessionId: string, at: string, replace: boolean): Promise<void> {
+    await tx.run(
+      `INSERT INTO sandbox_policies (user_id, sandbox_id, git, branch_prefix, pull_request, session_id, created_at, feeds, repositories)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, sandbox_id) DO ${replace
+         ? "UPDATE SET git = excluded.git, branch_prefix = excluded.branch_prefix, pull_request = excluded.pull_request, feeds = excluded.feeds, repositories = excluded.repositories"
+         : "NOTHING"}`,
+      userId, sandboxId, policy.git ?? null, policy.branchPrefix ?? null, policy.pullRequest ?? null, sessionId, at,
+      policy.feeds ? JSON.stringify(policy.feeds) : null, policy.repositories ? JSON.stringify(policy.repositories) : null,
+    );
   }
 
   private async insertRepos(tx: Tx, sessionId: string, repos: RepoRef[]): Promise<void> {
@@ -818,7 +840,7 @@ export class SessionStore {
   async patchSession(
     userId: string,
     id: string,
-    patch: { title?: string; archived?: boolean; repos?: RepoRef[] },
+    patch: { title?: string; archived?: boolean; repos?: RepoRef[]; policy?: SessionPolicy },
     changed: string[] = [],
   ): Promise<Session | null> {
     const session = await this.getSession(userId, id);
@@ -827,6 +849,14 @@ export class SessionStore {
     // Keys only, also in the event: a URL can hold a credential.
     const repos = patch.repos ? normalizeRepos(patch.repos).map((repo) => ({ repo: repo.repo })) : undefined;
     await this.db.tx(async (tx) => {
+      // S7: a new policy only narrows the one of the sandbox; read and write it in this transaction, thus two updates
+      // at the same time cannot widen each other.
+      if (patch.policy && sandboxId) {
+        const current = toPolicy((await tx.get<PolicyRow>("SELECT * FROM sandbox_policies WHERE user_id = ? AND sandbox_id = ?", userId, sandboxId)) ?? undefined);
+        const wider = policyWidening(current, patch.policy);
+        if (wider) throw new PolicyWideningError(wider);
+        await this.putPolicyIn(tx, userId, sandboxId, patch.policy, id, this.now(), true);
+      }
       if (patch.title !== undefined) await tx.run("UPDATE sessions SET title = ? WHERE id = ?", patch.title, id);
       if (repos?.length) await this.addOwnedRepos(tx, id, repos);
       if (patch.archived === true) {

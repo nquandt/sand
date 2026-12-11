@@ -2227,30 +2227,37 @@ export class ControlPlane {
     }
     // An agent identity with a Git policy for the host uses the installation token of the App. All other callers use the login of the engineer.
     const policy = await this.gitPolicy(caller, host, git);
-    // The repository list of the deployment and the approvals, before a credential is added
-    // (docs/repository-approvals.md, sections 5 and 6). A refusal never reaches the Git host, thus it never makes a
-    // read record (R13).
+    // The repository list of the deployment, then the repositories of the session policy (S7), then the approvals,
+    // before a credential is added (docs/repository-approvals.md, sections 5 and 6; docs/git.md, "The policy of a
+    // session"). A refusal never reaches the Git host, thus it never makes a read record (R13).
     const access = git.write ? "write" : "read";
     const listKey = gitReadKey(host.host, git.repository);
-    const outcome = this.gitList
+    const repositories = sessionPolicy?.repositories ?? null;
+    const outcome = this.gitList || repositories
       ? await proxyDecision({
           list: this.gitList,
           key: listKey,
           access,
           agentOwner: isAgentOwner(caller.user.id),
           sandbox: caller.kind === "sandbox" && !isAgentOwner(caller.user.id) ? { userId: caller.user.id, sandboxId: caller.token.sandboxId } : null,
-          approvals: await this.gitApprovals(),
+          approvals: this.gitList ? await this.gitApprovals() : null,
           actor: this.actorOf(caller),
+          repositories,
         })
       : ({ allow: true, grant: null } as const);
     if (!outcome.allow) {
       const key = listKey ?? `${host.host}/?`;
       const owner = caller.kind === "sandbox" ? `${caller.user.id}/${caller.token.sandboxId}` : caller.user.id;
       if (outcome.refusedRecord && this.gitRefusals.shouldRecord(owner, key, access)) {
+        // S7: the session whose policy refused the repository.
+        const sessionId = outcome.reason === "not_in_run_policy" && caller.kind === "sandbox"
+          ? await this.sessionStore?.policySession(caller.user.id, caller.token.sandboxId)
+          : null;
         await this.audit(caller, "git.refused", {
           host: host.host, repository: key, access, reason: outcome.reason,
           credential: policy ? policy.app.kind ?? "installation" : "login",
           ...(caller.kind === "sandbox" ? { sandboxId: caller.token.sandboxId } : {}),
+          ...(sessionId ? { sessionId } : {}),
           ...(outcome.request ? { request: outcome.request } : {}),
         });
       }

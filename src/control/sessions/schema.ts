@@ -145,8 +145,9 @@ const COMMON = [
     ended_reason TEXT, ended_at TEXT)`,
   `CREATE INDEX IF NOT EXISTS session_limits_deadline ON session_limits (ended_at, deadline_at)`,
   // R-15 (docs/git.md, "The policy of a session"): the Git and pull-request policy of a sandbox, from the create call of
-  // the session that made it. The Git proxy and the relay read it by the sandbox; the session shows it. Written once
-  // with the session, never changed. Scoped by user: a sandbox ID alone is no key. A new table: no ALTER TABLE.
+  // the session that made it. The Git proxy and the relay read it by the sandbox; the session shows it. Written with
+  // the session; a later update (S7, PATCH of the session) can only narrow it. Scoped by user: a sandbox ID alone is
+  // no key. A new table: no ALTER TABLE.
   `CREATE TABLE IF NOT EXISTS sandbox_policies (
     user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, git TEXT, branch_prefix TEXT, pull_request TEXT,
     session_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, sandbox_id))`,
@@ -173,8 +174,11 @@ export async function migrate(db: SqliteDb): Promise<void> {
   if (!(await db.all<{ name: string }>("PRAGMA table_info(events)")).some((entry) => entry.name === "bridge_seq")) {
     await db.exec("ALTER TABLE events ADD COLUMN bridge_seq INTEGER");
   }
-  // The feeds of the policy of a sandbox (docs/package-feeds.md, section 5.2): a JSON list. Null: no limit.
-  if (!(await db.all<{ name: string }>("PRAGMA table_info(sandbox_policies)")).some((entry) => entry.name === "feeds")) {
-    await db.exec("ALTER TABLE sandbox_policies ADD COLUMN feeds TEXT");
+  // The feeds of the policy of a sandbox (docs/package-feeds.md, section 5.2) and its repositories (S7, docs/git.md):
+  // JSON lists. Null: no limit.
+  for (const column of ["feeds", "repositories"]) {
+    if (!(await db.all<{ name: string }>("PRAGMA table_info(sandbox_policies)")).some((entry) => entry.name === column)) {
+      await db.exec(`ALTER TABLE sandbox_policies ADD COLUMN ${column} TEXT`);
+    }
   }
 }

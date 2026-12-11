@@ -108,6 +108,44 @@ describe("the decision of the proxy with the approvals", () => {
     expect(f.records).toEqual([]);
   });
 
+  test("S7: a key outside the run policy is refused after the list, for read and write, with no request (a person or an agent owner)", async () => {
+    const f = await fixture();
+    const repositories = ["nquandt/sand", "contoso/allowed"];
+    const sandbox = { userId: A, sandboxId: "sbx-1" };
+    const decide = (input: { key: string | null; access?: "read" | "write"; list?: GitRepositories | null; agentOwner?: boolean }) =>
+      proxyDecision({
+        list: input.list === undefined ? ASK : input.list, key: input.key, access: input.access ?? "read", agentOwner: input.agentOwner ?? false,
+        sandbox: input.agentOwner ? null : sandbox, approvals: f.approvals, actor: "sandbox:sbx-1", repositories,
+      });
+    for (const access of ["read", "write"] as const) {
+      // Not on the deployment list (outside "ask") and not in the policy: refused, no request.
+      const unlisted = await decide({ key: "contoso/tool", access });
+      expect(unlisted).toMatchObject({ allow: false, code: "not_allowed", reason: "not_in_run_policy", refusedRecord: true, request: null });
+      if (unlisted.allow) throw new Error("allowed");
+      expect(unlisted.lines).toEqual([
+        "sand: The policy of this run does not include github.com/contoso/tool: this sandbox cannot use it.",
+        "sand: Do not try another way to get this repository. Tell the user, and do other work.",
+      ]);
+      // On the deployment list but not in the policy: refused.
+      expect(await decide({ key: "nquandt/other", access })).toMatchObject({ allow: false, reason: "not_in_run_policy" });
+      // In the policy and on the list: allowed (case and the GitHub host do not matter).
+      expect(await decide({ key: "NQuandt/Sand", access })).toMatchObject({ allow: true });
+      // An agent owner: the same refusal, never a request.
+      expect(await decide({ key: "nquandt/other", access, agentOwner: true })).toMatchObject({ allow: false, reason: "not_in_run_policy" });
+      expect(await decide({ key: "contoso/tool", access, agentOwner: true })).toMatchObject({ allow: false, reason: "agent_owner" });
+      // The deployment list comes first: its refusal stays.
+      expect(await decide({ key: "contoso/tool", access, list: DENY })).toMatchObject({ allow: false, reason: "deny" });
+      // No deployment list: the policy alone; a path with no key is refused.
+      expect(await decide({ key: "contoso/tool", access, list: null })).toMatchObject({ allow: false, reason: "not_in_run_policy" });
+      expect(await decide({ key: null, access, list: null })).toMatchObject({ allow: false, reason: "not_in_run_policy" });
+      expect(await decide({ key: "nquandt/sand", access, list: null })).toMatchObject({ allow: true });
+    }
+    expect(f.records).toEqual([]);
+    expect(await f.approvals.requests(A)).toEqual([]);
+    // A key in the policy that the list does not have keeps the approval of the person.
+    expect(await decide({ key: "contoso/allowed" })).toMatchObject({ allow: false, reason: "requested" });
+  });
+
   test("the messages: requested, open, denied, too many", async () => {
     const f = await fixture();
     const decide = (key: string, access: "read" | "write" = "read") =>

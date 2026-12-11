@@ -12,6 +12,7 @@ import { checkServices, EntraVerifier, parsePersonClients, parseServices } from 
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, type ServiceOptions } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
+import { RUN_POLICY_DEPRECATION, SessionApi, SessionApiError, type SandboxHost } from "../src/control/sessions/api.ts";
 import { migrate } from "../src/control/sessions/schema.ts";
 import { SqliteDb } from "../src/control/sessions/db.ts";
 import { openDatabase, SqliteStore } from "../src/control/store.ts";
@@ -30,6 +31,8 @@ const ALICE = "aaaaaaaa-0000-0000-0000-00000000000a";
 const BOB = "bbbbbbbb-0000-0000-0000-00000000000b";
 const ADMIN = "cccccccc-0000-0000-0000-00000000000c";
 const SANDBOX_LINK = "ab".repeat(32);
+/** S7: the policy that a session of an app-only service for a person must carry. */
+const RUN_POLICY = { git: "read", repositories: ["nquandt/sand"] };
 
 const SERVICES: ServiceApp[] = [
   { appId: SERVICE, name: "planner", modes: ["delegated", "app"] },
@@ -906,7 +909,7 @@ describe("the second review", () => {
     expect((await call("PUT", `/v1/services/${SERVICE}/grant`, person)).status).toBe(200);
     const app = await appToken(SERVICE);
     const asAlice = { [ON_BEHALF_OF_HEADER]: ALICE };
-    const made = await call("POST", "/v1/sessions", app, { harness: "omp", backend: "azure", sandbox: { new: { name: "svc-revoked" } } }, asAlice);
+    const made = await call("POST", "/v1/sessions", app, { harness: "omp", backend: "azure", sandbox: { new: { name: "svc-revoked" } }, policy: RUN_POLICY }, asAlice);
     expect(made.status).toBe(201);
     const sessionId = made.body.session.id as string;
     const sandboxId = made.body.sandbox.sandboxId as string;
@@ -925,7 +928,7 @@ describe("the second review", () => {
     expect((await call("GET", "/v1/me", person)).status).toBe(200);
     expect((await call("PUT", `/v1/services/${APP_SERVICE}/grant`, person)).status).toBe(200);
     const asAlice = { [ON_BEHALF_OF_HEADER]: ALICE };
-    const made = await call("POST", "/v1/sessions", await appToken(APP_SERVICE), { harness: "omp", backend: "azure", sandbox: { new: { name: "nightly-box" } } }, asAlice);
+    const made = await call("POST", "/v1/sessions", await appToken(APP_SERVICE), { harness: "omp", backend: "azure", sandbox: { new: { name: "nightly-box" } }, policy: RUN_POLICY }, asAlice);
     expect(made.status).toBe(201);
     await until(async () => link.runs.length === 1);
     const ids = [made.body.sandbox.sandboxId as string, made.body.session.id as string] as const;
@@ -1011,7 +1014,7 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
     /** A new sandbox through POST /v1/sessions, and the egress ticket from its egress rules. */
     const make = async (token: string, name: string, headers: Record<string, string> = {}) => {
       const runs = env.link.runs.length;
-      const made = await env.call("POST", "/v1/sessions", token, { harness: "omp", backend: "azure", sandbox: { new: { name } } }, headers);
+      const made = await env.call("POST", "/v1/sessions", token, { harness: "omp", backend: "azure", sandbox: { new: { name } }, policy: RUN_POLICY }, headers);
       expect(made.status).toBe(201);
       await until(async () => env.link.runs.length > runs);
       const sandboxId = made.body.sandbox.sandboxId as string;
@@ -1112,5 +1115,117 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
     expect(list.status).toBe(200);
     expect(JSON.stringify(list.body)).not.toContain("example.test");
     expect(list.body.services.map((item: any) => Object.keys(item).sort())[0]).toEqual(["appId", "grant", "modes", "name"]);
+  });
+});
+
+describe("S7: the run policy of a session that a service makes for a person (docs/service-callers.md)", () => {
+  async function granted() {
+    const env = await setup();
+    const person = await userToken(ALICE);
+    expect((await env.call("GET", "/v1/me", person)).status).toBe(200);
+    expect((await env.call("PUT", `/v1/services/${SERVICE}/grant`, person)).status).toBe(200);
+    const app = await appToken(SERVICE);
+    const asAlice = { [ON_BEHALF_OF_HEADER]: ALICE };
+    /** A create, with the headers of the answer. */
+    const create = async (input: Record<string, unknown>, token = app, headers: Record<string, string> = asAlice) => {
+      const answer = await env.service.fetch(new Request("https://control.test/v1/sessions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers },
+        body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: {} }, ...input }),
+      }));
+      return { status: answer.status, headers: answer.headers, body: (await answer.json()) as any };
+    };
+    const patch = (id: string, policy: unknown, token = app, headers: Record<string, string> = asAlice) =>
+      env.call("PATCH", `/v1/sessions/${id}`, token, { policy }, headers);
+    return { ...env, person, app, create, patch };
+  }
+
+  test("in the window, an app-only service without git and repositories gets 201, the deprecation header and one audit record", async () => {
+    const { create, store } = await granted();
+    const missing = async () => (await store.listAudit(100)).filter((entry) => entry.action === "session.policy_missing");
+    // The shape of a caller of 0.31.0 (Orchestra): a new sandbox, no policy.
+    for (const input of [{}, { policy: { git: "read" } }, { policy: { repositories: ["nquandt/sand"] } }, { policy: { pullRequest: "none" } }]) {
+      const made = await create(input);
+      expect([JSON.stringify(input), made.status, made.headers.get("x-sand-deprecation")]).toEqual([JSON.stringify(input), 201, RUN_POLICY_DEPRECATION]);
+    }
+    const rows = await missing();
+    expect(rows).toHaveLength(4);
+    expect(rows.at(-1)).toMatchObject({
+      via: SERVICE, detail: { caller: `service:${SERVICE}`, owner: `user:${ALICE}`, sessionId: expect.any(String), sandboxId: expect.any(String) },
+    });
+    // A retry with the same clientRequestId: the header again, no second record.
+    const clientRequestId = crypto.randomUUID();
+    for (let i = 0; i < 2; i++) {
+      const again = await create({ clientRequestId });
+      expect([again.status, again.headers.get("x-sand-deprecation")]).toEqual([201, RUN_POLICY_DEPRECATION]);
+    }
+    expect(await missing()).toHaveLength(5);
+    // With the policy: no header, no record, and the policy is kept.
+    const made = await create({ policy: RUN_POLICY });
+    expect(made.status).toBe(201);
+    expect(made.headers.get("x-sand-deprecation")).toBeNull();
+    expect(made.body.session.policy).toEqual(RUN_POLICY);
+    expect(await missing()).toHaveLength(5);
+  });
+
+  test("an agent host that acts for a person gets 400 policy_required: no window", async () => {
+    const api = new SessionApi(await sqliteSessionStore(), {
+      recoveryIntervalMs: 60 * 60 * 1000,
+      startBridge: async () => { throw new Error("no bridge may start"); },
+    });
+    const host: SandboxHost = {
+      cloudBackend: "azure",
+      newSandbox: async () => { throw new Error("no sandbox may be made"); },
+      cloneProblem: () => null,
+      startSandbox: async () => {},
+    };
+    // The SessionUser of a host call for a person (R-7): the person is the owner, the host is `via`.
+    const user = { id: ALICE, tenant: TENANT, via: SERVICE, host: { actor: `user:${ALICE}`, actorName: null } };
+    for (const policy of [undefined, { git: "read" }, { repositories: ["nquandt/sand"] }]) {
+      const url = "https://control.test/v1/sessions";
+      const request = new Request(url, { method: "POST", body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: {} }, ...(policy ? { policy } : {}) }) });
+      const error = await api.client(request, new URL(url), ["v1", "sessions"], user, host).then(() => null, (caught: unknown) => caught);
+      if (!(error instanceof SessionApiError)) throw error ?? new Error("the create was not refused");
+      expect([JSON.stringify(policy), error.status, error.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
+    }
+    api.stopRecovery();
+  });
+
+  test("a person's own session and a delegated token of a service need no policy, as before", async () => {
+    const { create, person, sessions } = await granted();
+    const own = await create({}, person, {});
+    expect(own.status).toBe(201);
+    expect(own.body.session.policy).toBeNull();
+    expect(await sessions.sandboxPolicy(ALICE, own.body.sandbox.sandboxId)).toBeNull();
+    expect((await create({}, await userToken(ALICE, SERVICE), {})).status).toBe(201);
+  });
+
+  test("a policy update can only narrow: a new repository or git read to push-branch is 403 policy_widening", async () => {
+    const { create, patch, person, sessions } = await granted();
+    const made = await create({ policy: { git: "read", repositories: ["nquandt/sand", "nquandt/other"] } });
+    expect(made.status).toBe(201);
+    const id = made.body.session.id as string;
+    const sandboxId = made.body.sandbox.sandboxId as string;
+    for (const wider of [
+      { git: "read", repositories: ["nquandt/sand", "contoso/tool"] },
+      { git: "push-branch", branchPrefix: "agent/x/", repositories: ["nquandt/sand"] },
+    ]) {
+      const refused = await patch(id, wider);
+      expect([refused.status, refused.body.error.code]).toEqual([403, "policy_widening"]);
+    }
+    // In the window a service may leave a field out, but leaving out the repositories widens the policy.
+    expect((await patch(id, { git: "read" })).body.error.code).toBe("policy_widening");
+    expect(await sessions.sandboxPolicy(ALICE, sandboxId)).toEqual({ git: "read", repositories: ["nquandt/sand", "nquandt/other"] });
+    const narrowed = await patch(id, { git: "read", repositories: ["nquandt/sand"] });
+    expect(narrowed.status).toBe(200);
+    expect(narrowed.body.session.policy).toEqual({ git: "read", repositories: ["nquandt/sand"] });
+    // A repository that a narrower policy dropped cannot come back, also by the person.
+    expect((await patch(id, { git: "read", repositories: ["nquandt/sand", "nquandt/other"] })).status).toBe(403);
+    expect((await patch(id, { git: "read", repositories: ["nquandt/sand", "nquandt/other"] }, person, {})).status).toBe(403);
+    expect(await sessions.sandboxPolicy(ALICE, sandboxId)).toEqual({ git: "read", repositories: ["nquandt/sand"] });
+    // A person's sandbox with no policy: a first policy narrows it, then it can only narrow.
+    const own = await create({}, person, {});
+    expect((await patch(own.body.session.id, { git: "read" }, person, {})).status).toBe(200);
+    expect((await patch(own.body.session.id, { git: "push-branch", branchPrefix: "agent/x/" }, person, {})).body.error.code).toBe("policy_widening");
   });
 });

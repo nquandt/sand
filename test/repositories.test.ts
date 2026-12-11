@@ -263,6 +263,11 @@ test("the repositories of a new sandbox are validated", async () => {
   expect((await post([{ repo: "a/b/c" }])).status).toBe(400);
   expect((await post([{ repo: "a/.." }])).status).toBe(400);
   expect((await post([{ repo: "a/app" }, { repo: "b/App" }])).status).toBe(400);
+  // S7: a repository to clone must be in "policy.repositories" (the Git proxy would refuse it).
+  const outside = await call("POST", "/v1/sessions", {
+    harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }], policy: { git: "read", repositories: ["org/other"] },
+  });
+  expect([outside.status, outside.body.error.message]).toEqual([400, '"repos": org/app is not in "policy.repositories"']);
   expect((await post(Array.from({ length: 21 }, (_, i) => ({ repo: `o/r${i}` })))).status).toBe(400);
   const noGit = await setup({ git: false });
   expect((await noGit.call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "o/r" }] })).status).toBe(400);
