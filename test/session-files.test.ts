@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -205,6 +205,9 @@ describe("NativeMirror", () => {
     const { put, calls } = storePut(files);
     writeFileSync(sessionFile, "line1\n");
     writeFileSync(artifact, "blob-v1");
+    // One file time for both versions of the artifact: a write within one tick of the clock of the kernel keeps it.
+    const tick = new Date();
+    utimesSync(artifact, tick, tick);
     const options = { home, roots: () => [sessionFile, sessionFile.slice(0, -6)], put, statePath: join(state, "mirror.json"), partBytes: 4 };
     const mirror = new NativeMirror(options);
     await mirror.sync();
@@ -221,6 +224,7 @@ describe("NativeMirror", () => {
     expect(await text(await files.read("s1", key))).toBe("line1\nline2\n");
 
     writeFileSync(artifact, "blob-v2");
+    utimesSync(artifact, tick, tick);
     await mirror.sync();
     const v2 = createHash("sha256").update("blob-v2").digest("hex");
     expect(await text(await files.read("s1", `objects/${v2}`))).toBe("blob-v2");

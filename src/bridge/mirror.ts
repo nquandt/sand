@@ -56,9 +56,19 @@ interface FileState {
   /** For a `.jsonl` file: the bytes that the store has. For another file: the size of the last object. */
   size: number;
   mtimeMs: number;
+  /** The clock (`Date.now()`) just before the stat that gave `mtimeMs`. Absent in a state file of an older bridge. */
+  seenMs?: number;
   /** The SHA-256 of the last object, for a file that is not `.jsonl`. */
   hash?: string;
 }
+
+/**
+ * A file time is not a full proof that the content did not change. The kernel sets it from a coarse clock (one tick,
+ * for example 4 ms) and the file system can round it (1 s on some, 2 s on FAT). A file written again with the same
+ * size within one step of that clock keeps the same time. Thus a stat with a time less than this before the stat is
+ * not trusted: the next sync reads the content again. It is a "racy" entry, as in Git.
+ */
+const RACY_MS = 3000;
 
 interface MirrorState {
   files: Record<string, FileState>;
@@ -160,6 +170,8 @@ export class NativeMirror {
       if (this.disabled) return;
       const path = keyPath(this.options.home, file);
       if (path === null) continue;
+      // Before the stat: a write after this time has a file time of at least this time less RACY_MS.
+      const seenMs = Date.now();
       let stat;
       try {
         stat = statSync(file);
@@ -167,10 +179,13 @@ export class NativeMirror {
         continue;
       }
       const known = this.state.files[path];
-      if (known && known.mtimeMs === stat.mtimeMs && known.size === stat.size) continue;
-      const done = path.endsWith(".jsonl") ? await this.append(file, path, stat.size, known) : await this.object(file, known);
+      const jsonl = path.endsWith(".jsonl");
+      // A `.jsonl` file only grows: its size alone shows the change. Another file with a recent time can have
+      // new content with the same size and time; the object step compares the hash.
+      if (known && known.mtimeMs === stat.mtimeMs && known.size === stat.size && (jsonl || known.mtimeMs < (known.seenMs ?? 0) - RACY_MS)) continue;
+      const done = jsonl ? await this.append(file, path, stat.size, known) : await this.object(file, known);
       if (!done) return;
-      this.state.files[path] = { ...done, mtimeMs: stat.mtimeMs };
+      this.state.files[path] = { ...done, mtimeMs: stat.mtimeMs, seenMs };
       this.save();
     }
   }
