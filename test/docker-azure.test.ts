@@ -7,7 +7,7 @@ import { BROKER_PORT, type Dialer, errorResponse, PortsPoller, readTokenFile, se
 import { Forwarder } from "../src/docker-broker/forwarder.ts";
 import { planContainer, scopeFromEnvironment } from "../src/docker-broker/broker.ts";
 import { BUILDKIT_ARCHIVE, BUILDKIT_DIGEST, BUILDKIT_IMAGE } from "../src/docker-broker/builder.ts";
-import { dockerHostSettings, DOCKER_CONTEXT_SCRIPT, DOCKER_TUNNEL_START } from "../src/control/docker-host.ts";
+import { dockerHostImage, dockerHostSettings, DOCKER_CONTEXT_SCRIPT, DOCKER_TUNNEL_START } from "../src/control/docker-host.ts";
 import { listen } from "../src/control/listen.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane } from "../src/control/service.ts";
@@ -543,8 +543,8 @@ describe("the Docker host of a cloud sandbox, end to end with fakes", () => {
     });
     return { status: answer.status, body: (await answer.json().catch(() => null)) as any };
   };
-  const make = async (name: string, egress?: { mode: string; allowHosts: string[] }) => {
-    const made = await api("alice", "POST", "/v1/sandboxes", { name, harness: "omp", prepare: true, ...(egress ? { spec: { egress } } : {}) });
+  const make = async (name: string, egress?: { mode: string; allowHosts: string[] }, image?: string) => {
+    const made = await api("alice", "POST", "/v1/sandboxes", { name, harness: "omp", prepare: true, ...(egress ? { spec: { egress } } : {}), ...(image ? { image } : {}) });
     expect(made.status).toBe(201);
     const id = made.body.sandbox.sandboxId as string;
     // The sandbox gets the placeholder; the egress proxy adds the real token with the rule on /docker/*.
@@ -598,6 +598,32 @@ describe("the Docker host of a cloud sandbox, end to end with fakes", () => {
     expect(await roundTrip(client.port, "again")).toBe("again");
     expect(cloud.created.filter((request) => request.sandboxId === id).length).toBe(1);
     expect((await record(id)).cloud!.dockerHost!.ref).toBe(host.ref);
+    client.close();
+  });
+
+  test("a sandbox made with an image of its own gets a Docker host on that image, also when it is made again", async () => {
+    const { id, token } = await make("dk-own-image", undefined, "sand-base-next");
+    expect((await record(id)).cloud!.image).toBe("sand-base-next");
+    const client = await tunnel(token);
+    expect(await roundTrip(client.port, "one")).toBe("one");
+    const first = (await record(id)).cloud!.dockerHost!;
+    expect(first.image).toBe("sand-base-next");
+    expect(cloud.created.filter((request) => request.sandboxId === id).map((request) => request.image)).toEqual(["sand-base-next"]);
+    // Gone: the new Docker host gets the image of the sandbox again, not the default.
+    cloud.hosts.delete(first.ref);
+    expect(await roundTrip(client.port, "two")).toBe("two");
+    const second = (await record(id)).cloud!.dockerHost!;
+    expect(second.ref).not.toBe(first.ref);
+    expect(second.image).toBe("sand-base-next");
+    expect(cloud.created.filter((request) => request.sandboxId === id).map((request) => request.image)).toEqual(["sand-base-next", "sand-base-next"]);
+    client.close();
+  });
+
+  test("a sandbox on the default image records the default image of its Docker host", async () => {
+    const { id, token } = await make("dk-default-image");
+    const client = await tunnel(token);
+    expect(await roundTrip(client.port, "x")).toBe("x");
+    expect((await record(id)).cloud!.dockerHost!.image).toBe("sand-base");
     client.close();
   });
 
@@ -876,5 +902,18 @@ describe("the Docker host of a cloud sandbox, end to end with fakes", () => {
     expect(() => dockerHostSettings({ SAND_DOCKER_BUILDKIT_IMAGE: "sandreg.azurecr.io/moby/buildkit:v0.35.2-rootless" })).toThrow("SAND_DOCKER_BUILDKIT_IMAGE");
     expect(dockerHostSettings({ SAND_DOCKER_HOSTS: "0", SAND_DOCKER_HOST_IMAGE: "sand-docker" })).toMatchObject({ enabled: false, image: "sand-docker" });
     expect(() => dockerHostSettings({ SAND_DOCKER_HOST_CPUS: "x" })).toThrow("SAND_DOCKER_HOST_CPUS");
+  });
+
+  test("the image of a Docker host: the image of the sandbox, else SAND_DOCKER_HOST_IMAGE, else the default", () => {
+    const own = { cloud: { ref: "r", generation: 0, image: "sand-base-next", harness: null, spec: { image: "sand-base-next" } } };
+    const plain = { cloud: { ref: "r", generation: 0, image: "sand-base", harness: null, spec: {} } };
+    const old = { cloud: { ref: "r", generation: 0, image: "sand-base", harness: null } };
+    expect(dockerHostImage(own, {}, "sand-base")).toBe("sand-base-next");
+    expect(dockerHostImage(own, { image: "sand-docker" }, "sand-base")).toBe("sand-base-next");
+    expect(dockerHostImage(plain, { image: "sand-docker" }, "sand-base")).toBe("sand-docker");
+    expect(dockerHostImage(plain, {}, "sand-base")).toBe("sand-base");
+    // A record from before 0.9.14 has no spec: the defaults. The image of the compute alone is not a choice of the person.
+    expect(dockerHostImage(old, {}, "sand-base")).toBe("sand-base");
+    expect(dockerHostImage({ cloud: null }, {}, "sand-base")).toBe("sand-base");
   });
 });

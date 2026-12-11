@@ -145,9 +145,10 @@ export interface CloudPlacement {
   desired?: "running" | "stopped";
   /**
    * The Docker host sandbox of this sandbox (docs/docker-design.md, section 4): the first Docker request makes it. Not
-   * there: the sandbox has no Docker host. A removal or a retirement of the compute removes it.
+   * there: the sandbox has no Docker host. A removal or a retirement of the compute removes it. `image`: the disk image
+   * it was made with (dockerHostImage); not there on a Docker host made before this field.
    */
-  dockerHost?: { ref: string; createdAt: string; network?: string };
+  dockerHost?: { ref: string; createdAt: string; network?: string; image?: string };
   /**
    * The VNet connection of the compute (Placement.network). Not there: the compute was made with no VNet connection; it
    * cannot reach the relay of the VNet, thus its Docker tunnel uses exec (docs/docker-design.md, "Slice 3 of the relay").

@@ -116,7 +116,7 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 | The store | `store` (`sqlite` only; `postgres` fails since the PostgreSQL store was removed), `syncInterval`, `minReplicas` | SQLite with Litestream, scale to zero. |
 | Package feeds | `feeds` (`SAND_FEEDS`), `feedsIdentity` | No feeds. |
 | Docker on Azure | `dockerRelay`, `relayAddressSpace`, `buildkitMirror`, `SAND_DOCKER_HOSTS` | The exec tunnel, no mirror, Docker hosts on. |
-| The base image and the disk image | `baseImage`, `baseImageIfNeeded`, `diskIdentity` (obsolete, no effect) | Off: the deploy makes no image. With `baseImage`, the platform builds the disk image from the source; the sandbox group needs no identity. With `baseImageIfNeeded`, the same only when the newest disk image has an older recipe or there is none. |
+| The base image and the disk image | `baseImage`, `baseImageIfNeeded`, `stageImage`, `diskIdentity` (obsolete, no effect) | Off: the deploy makes no image. With `baseImage`, the platform builds the disk image from the source; the sandbox group needs no identity. With `baseImageIfNeeded`, the same only when the newest disk image has an older recipe or there is none. With `stageImage`, only a disk image under that test name, and no other step (the service and its settings do not change). |
 
 ### Settings of the engineer
 

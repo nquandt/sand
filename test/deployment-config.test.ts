@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds } from "../scripts/deployment-config.ts";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -57,6 +57,35 @@ test("the address space of the relay VNet: an IPv4 range of /16 to /23 at its st
   expect(() => relayAddressSpace("10.61.1.0/16")).toThrow("not the start");
   expect(() => relayAddressSpace("10.300.0.0/16")).toThrow();
   expect(() => relayAddressSpace("fd00::/48")).toThrow();
+});
+
+test("--stage-image: off by default; the profile or the flag gives the test name, the flag wins", () => {
+  expect(parseDeploymentArgs([], profile()).values["stage-image"]).toBeUndefined();
+  expect(parseDeploymentArgs([], profile({ stageImage: "sand-base-next" })).values["stage-image"]).toBe("sand-base-next");
+  expect(parseDeploymentArgs(["--stage-image", "sand-base-rc"], profile({ stageImage: "sand-base-next" })).values["stage-image"]).toBe("sand-base-rc");
+});
+
+test("the staged disk image plan: only a test name, with a sandbox group; the default name is --base-image", () => {
+  const values = (args: string[], extra: Record<string, unknown> = {}) => parseDeploymentArgs(args, profile({ sandboxGroup: "sandboxes", ...extra })).values;
+  expect(stageImagePlan(values([]))).toBeNull();
+  const plan = stageImagePlan(values(["--stage-image", "sand-base-next"]))!;
+  expect(plan.name).toBe("sand-base-next");
+  expect(plan.notes).toEqual([
+    '--stage-image sand-base-next: only the disk image "sand-base-next" is made; the service, its settings and the default disk image do not change',
+  ]);
+  // The default name of the service (default or --sandbox-image) is refused: that would reach each new sandbox.
+  expect(() => stageImagePlan(values(["--stage-image", "sand-base"]))).toThrow("default disk image of the service");
+  expect(() => stageImagePlan(values(["--stage-image", "team-base", "--sandbox-image", "team-base"]))).toThrow("--base-image");
+  expect(stageImagePlan(values(["--stage-image", "sand-base", "--sandbox-image", "team-base"]))!.name).toBe("sand-base");
+  // A sandbox group is needed; a name must be a disk image name; --apps-only is another step.
+  expect(() => stageImagePlan(parseDeploymentArgs(["--stage-image", "sand-base-next"], profile()).values)).toThrow("needs --sandbox-group");
+  for (const bad of ["", "-next", "sand base", "sand/base", "x".repeat(64)]) {
+    expect(() => stageImagePlan(values([`--stage-image=${bad}`]))).toThrow("not a disk image name");
+  }
+  expect(() => stageImagePlan(values(["--stage-image", "sand-base-next", "--apps-only"]))).toThrow("--apps-only");
+  // The options of the default disk image are left out, with a note (a profile of the workflow can have them).
+  const left = stageImagePlan(values(["--stage-image", "sand-base-next", "--base-image"], { baseImageIfNeeded: true }))!;
+  expect(left.notes[1]).toBe("--stage-image: --base-image and --base-image-if-needed are left out (a deploy with no --stage-image makes the default disk image)");
 });
 
 test("the disk image plan: build when asked, or when needed with --base-image-if-needed; else a warning", () => {
