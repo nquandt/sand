@@ -1902,12 +1902,14 @@ export class SessionStore {
 
   /**
    * The chat session of a sandbox whose limits a model request of the sandbox counts against: the one that is not
-   * archived, else the newest (a session that ended at a limit is archived, and must still refuse its sandbox).
+   * archived, else the newest (a session that ended at a limit is archived, and must still refuse its sandbox). The
+   * index `sessions_chat_owner_sandbox` allows one such session today; a tie of `created_at` would go to the later
+   * insert (`rowid`), never the random ID.
    */
   async limitedSessionOnSandbox(userId: string, sandboxId: string): Promise<string | null> {
     const row = await this.db.get<{ id: string }>(
       `SELECT id FROM sessions WHERE current_sandbox_id = ? AND mode = 'chat' AND owner_user_id = ?
-       ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT 1`,
+       ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1`,
       sandboxId, userId,
     );
     return row?.id ?? null;
