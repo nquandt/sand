@@ -1,6 +1,6 @@
 # Docker in a sandbox (design)
 
-Status: accepted as the direction by the owner on 2026-12-07 (AB#34). Slices 1 to 5 of section 7 are built and
+Status: accepted as the direction on 2026-12-07. Slices 1 to 5 of section 7 are built and
 released: slice 1 (the broker), slice 2 (the Docker backend), slice 3 (the port forwarder), slice 3b (HTTPS names),
 slice 3c (the scoped socket), slice 4 (Azure: the Docker host and the exec tunnel) and slice 5 (the smaller default
 size, 0.21.0); see "Slice 2: decisions" to "Slice 5: decisions" below. The tunnel through a relay in the VNet (slice 6):

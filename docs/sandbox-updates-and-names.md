@@ -1,6 +1,6 @@
 # Updates of running sandboxes, and names (design)
 
-Status: direction accepted by the owner on 2026-12-07. Slices 1, 2, 3 and 6 are built (AB#35, AB#36, see "Built"). The boundary in
+Status: direction accepted on 2026-12-07. Slices 1, 2, 3 and 6 are built (see "Built"). The boundary in
 part 3 is platform ADR 0011 ("Sand is for sandboxes").
 
 The problem: a fix in the bridge (for example sand#195, the OMP `ask` form) is in the base image. A sandbox gets it
@@ -84,8 +84,8 @@ Sand has no project. A name is a label for people; the sandbox ID is the identit
 1. The bridge from the control plane (part 1, the bridge only), with the fallback to the image.
 2. The bridge restart at a turn end, and "update due" for the bridge version (part 2, first row).
 3. The roll for a new image recipe (part 2, second row), hold and now.
-4. Names that are not unique, the selection of the newest, start fresh (part 3, items 1 to 3). **Done (AB#37).**
-5. Sandbox labels and the filters in the API, the CLI and the web (part 3, items 4 to 6). **Done (AB#37).** See
+4. Names that are not unique, the selection of the newest, start fresh (part 3, items 1 to 3). **Done.**
+5. Sandbox labels and the filters in the API, the CLI and the web (part 3, items 4 to 6). **Done.** See
    [control-plane.md](control-plane.md), "Sandbox labels and names".
    - A name selects the newest sandbox by its create time. The CLI cannot see if a cloud sandbox is live without a
      call, so "newest" is the newest record, also when it is stopped or retired.
@@ -95,7 +95,7 @@ Sand has no project. A name is a label for people; the sandbox ID is the identit
 
 ## Built
 
-Slices 1 and 2 (AB#35):
+Slices 1 and 2:
 
 - `scripts/build-release.ts` builds `sand-bridge-linux-x64` with the version in the program
   (`process.env.SAND_BRIDGE_VERSION`), and writes `bridge` (file, SHA-256, size, `minImage`) in `manifest.json`.
@@ -111,7 +111,7 @@ Slices 1 and 2 (AB#35):
   releases the queue and tries again after one hour. The 30-minute limit for a long turn (part 2, item 4) and
   hold/now (item 5) come with slice 3.
 
-Slice 3 (AB#36):
+Slice 3:
 
 - The check is in `dispatch` too, before the bridge update: the bridge reports a recipe older than `IMAGE_VERSION`,
   and the service says that the sandbox can roll (`rollDue`: a cloud sandbox with compute, no image of its own, no
@@ -144,7 +144,7 @@ Slice 6:
 Decided: the bridge of the image sends `image` but no `bridgeVersion`. An image bridge on recipe 17 or newer thus
 updates to the release bridge at its first safe point.
 
-Slices 4 and 5 (AB#37): see [control-plane.md](control-plane.md), "Sandbox labels and names", and the CLI reference.
+Slices 4 and 5: see [control-plane.md](control-plane.md), "Sandbox labels and names", and the CLI reference.
 
 ## Open items
 

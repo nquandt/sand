@@ -43,7 +43,7 @@ break and the consumers that it affects, each consumer has an open pull request,
 ## Release and deploy
 
 Sand deploys alone (platform ADR 0008): everything it runs on is in the resource group `rg-sand`, with its own registry
-`sandnquandt`. A tag `v<version>` (the version in `package.json` and `CHANGELOG.md`) runs `release.yml`: the tests, the
+(`<registry>`). A tag `v<version>` (the version in `package.json` and `CHANGELOG.md`) runs `release.yml`: the tests, the
 GitHub Release, and the deploy to the POC (`deploy-poc.yml`), which builds the image `sand-control:<version>`. A manual
 run of deploy-poc on a tag deploys that version again. See [docs/release.md](docs/release.md) and
 [docs/deploy-github-actions.md](docs/deploy-github-actions.md).

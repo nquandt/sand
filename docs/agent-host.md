@@ -4,7 +4,7 @@ Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0). Ac
 the settings, the admin path and the clarifications of the build. Cross-product decisions: platform
 [ADR 0006](https://github.com/nquandt/platform/blob/main/docs/adr/0006-private-work-is-the-person-shared-work-is-the-agent.md)
 and [ADR 0007](https://github.com/nquandt/platform/blob/main/docs/adr/0007-agent-plane-owns-agents.md), and
-platform `docs/agent-plane.md` (phase 1). Work items: AB#2 (bot session owner), AB#3 (inference funding).
+platform `docs/agent-plane.md` (phase 1). Platform work: a bot session owner, and inference funding.
 
 ## 1. Goal
 
@@ -84,18 +84,18 @@ A new entry kind in `SAND_SERVICES`:
   - Audit: `actor` = the actor principal, `owner` = the agent, `via` = the host.
 - **The actor of the current turn.** The session keeps the author of the running prompt. The relay sends it as
   `x-sand-user` when it is a person (and leaves `x-sand-user` out for an agent actor). Thus Switchboard audits the
-  person behind an agent call (contract AB#10).
+  person behind an agent call (the caller-facts contract of Switchboard).
 
 ## 6. The sandbox of an agent
 
 - The identity endpoint, the Azure forward and the gateway agent tokens check the host, not `canUse(identity, user)`:
   the identity is still in the host's list, and the host is still in `SAND_SERVICES`.
 - `x-sand-principal` on the relay is `agent:<identity>`, as today.
-- The Git proxy uses the identity's Git policy. A commit trailer `On-behalf-of: <actor>` is AB#5, not this change.
+- The Git proxy uses the identity's Git policy. A commit trailer `On-behalf-of: <actor>` is later work (bot attribution), not this change.
 - When the sandbox is deleted, its sessions are archived, as today. Their events stay. This is the base of the
   retention contract in phase 5.
 
-## 7. Inference (AB#3)
+## 7. Inference
 
 An agent session must not use a person's model logins. Two options:
 
@@ -183,7 +183,7 @@ The host never gets an `x-sand-owner` that is not in its `agentHost.identities`,
 2. The host makes only `chat` sessions at first.
 3. `basedOn` is not required at first. Prompts queue in order.
 4. The host may set labels with the prefix `agentplane.` only. Other prefixes get 400.
-5. The persona's Switchboard profile is not sent yet. It comes with AB#7.
+5. The persona's Switchboard profile is not sent yet. It comes with the platform item that binds the profile to the session.
 6. The CLI options `sand new --identity` and `sand agent --new --identity` are removed. The control plane refuses
    `identity` from a person for an identity in a host's list (403 `identity_hosted`).
 
@@ -272,7 +272,7 @@ session shows it as `policy`. Agent Plane also leaves out the MCP servers that t
 
 ### One identity for the agent and for the caller of Agent Plane
 
-An agent identity can be the same managed identity as a service that calls Agent Plane (owner decision of
+An agent identity can be the same managed identity as a service that calls Agent Plane (decided
 2026-12-09: for testing, the agent identity `footing` is the managed identity of the Footing service, `<footing-id>`
 in these examples). The steps: [agent-identity.md](agent-identity.md#a-managed-identity-as-an-agent-identity).
 Sand does not need two principals:

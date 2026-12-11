@@ -69,15 +69,15 @@ test("v-prefixed version tags (Agent Plane, Footing) count as versions", () => {
 
 test("liveReferences: only the images of this repository, by tag or by digest", () => {
   const images = [
-    "sandnquandt.azurecr.io/sand-control:0.23.0",
-    "sandnquandt.azurecr.io/sand-control@sha256:abc",
-    "sandnquandt.azurecr.io/sand-control:0.22.0@sha256:def",
-    "sandnquandt.azurecr.io/iroh-relay:1.6.0",
+    "sandreg.azurecr.io/sand-control:0.23.0",
+    "sandreg.azurecr.io/sand-control@sha256:abc",
+    "sandreg.azurecr.io/sand-control:0.22.0@sha256:def",
+    "sandreg.azurecr.io/iroh-relay:1.6.0",
     "other.azurecr.io/sand-control:9.9.9",
-    "sandnquandt.azurecr.io/sand-control-extra:1.0.0",
+    "sandreg.azurecr.io/sand-control-extra:1.0.0",
   ];
-  expect(liveReferences(images, "sandnquandt", "sand-control")).toEqual({ tags: ["0.23.0", "0.22.0"], digests: ["sha256:abc", "sha256:def"] });
-  expect(liveReferences([], "sandnquandt", "sand-control")).toEqual({ tags: [], digests: [] });
+  expect(liveReferences(images, "sandreg", "sand-control")).toEqual({ tags: ["0.23.0", "0.22.0"], digests: ["sha256:abc", "sha256:def"] });
+  expect(liveReferences([], "sandreg", "sand-control")).toEqual({ tags: [], digests: [] });
   // The same image in two containers (an app and its sidecar) is one reference.
   expect(liveReferences(["r.azurecr.io/footing:v0.1.3", "r.azurecr.io/footing:v0.1.3"], "r", "footing")).toEqual({ tags: ["v0.1.3"], digests: [] });
 });
