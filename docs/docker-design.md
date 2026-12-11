@@ -1811,8 +1811,8 @@ no extra container, no push, no pull in mode `deny`, and is always in sync with 
   `.invalid`, a shared name (a pull of any sandbox) and a name of another sandbox get 404. A manifest or blob by digest
   is served only when it is in the cache of this broker, which has only images of this namespace. So sandbox B never
   reads an image of sandbox A: its builder asks its own registry, which looks only in namespace B, and the registry of A
-  refuses B's address. A `FROM <a tag of A>` in B gets the answer of Docker Hub (`pull access denied, repository does
-  not exist or may require authorization`), as on a laptop with no such image.
+  refuses B's address. A `FROM <a tag of A>` in B gets the answer of Docker Hub (`failed to resolve source metadata
+  for docker.io/library/<name>:latest: ... not found`, or `pull access denied`), as on a laptop with no such image.
 - No new way out: the registry is read-only (GET and HEAD; each other method gets 405) and reads only the engine; it
   makes no request to the network. A `RUN` step shares the network of buildkitd, so it can read the images of its own
   sandbox there, which the agent can read anyway (`docker save`).
