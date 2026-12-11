@@ -50,6 +50,10 @@ export const Item = z.discriminatedUnion("kind", [
 export type Item = z.infer<typeof Item>;
 export type ItemKind = Item["kind"];
 
+export const FormField = z.object({
+  name: z.string(), label: z.string(), kind: z.enum(["choice", "text"]), multi: z.boolean(), required: z.boolean(),
+  options: z.array(z.object({ value: z.string(), label: z.string() })).optional(), other: z.boolean(), multiline: z.boolean(), defaults: z.array(z.string()),
+});
 export const AgentRequest = z.object({
   id: z.string(),
   toolCallItemId: z.string().optional(),
@@ -64,14 +68,19 @@ export const AgentRequest = z.object({
     /** True: an empty answer is valid (a text field, or a checkbox group with no minimum). */
     optional: z.boolean().optional(),
   })).optional(),
+  form: z.object({ html: z.string().max(64 * 1024).optional(), fields: z.array(FormField) }).optional(),
 });
+export type FormField = z.infer<typeof FormField>;
 export type AgentRequest = z.infer<typeof AgentRequest>;
 
 export const RequestDecision = z.discriminatedUnion("type", [
   z.object({ type: z.literal("allow_once") }),
   z.object({ type: z.literal("allow_session") }),
   z.object({ type: z.literal("deny"), message: z.string().optional() }),
-  z.object({ type: z.literal("answer"), values: z.array(z.array(z.string())) }),
+  z.object({
+    type: z.literal("answer"), values: z.array(z.array(z.string())),
+    fields: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
+  }),
 ]);
 export type RequestDecision = z.infer<typeof RequestDecision>;
 
@@ -459,15 +468,19 @@ export const PromptTurnResult = z.object({
 });
 export type PromptTurnResult = z.infer<typeof PromptTurnResult>;
 
-export const PromptWaitResponse = z.object({ status: z.enum(["running", "done", "failed", "cancelled", "interrupted"]), prompt: Prompt, result: PromptTurnResult.optional(), bridge: z.boolean(), sessionStatus: SessionStatus });
-export type PromptWaitResponse = z.infer<typeof PromptWaitResponse>;
-
 export const OpenRequest = z.object({
   id: z.string(), sessionId: z.string(), promptId: z.string().nullable(), request: AgentRequest,
   status: z.enum(["open", "resolved", "canceled"]), resolvedBy: z.string().nullable(),
   resolution: RequestDecision.nullable(), createdAt: z.string(), resolvedAt: z.string().nullable(),
 });
 export type OpenRequest = z.infer<typeof OpenRequest>;
+export const PromptWaitResponse = z.object({
+  status: z.enum(["running", "done", "failed", "cancelled", "interrupted"]), prompt: Prompt,
+  result: PromptTurnResult.optional(), bridge: z.boolean(), sessionStatus: SessionStatus,
+  needsInput: z.boolean(), parked: z.boolean(), requests: z.array(OpenRequest),
+});
+export type PromptWaitResponse = z.infer<typeof PromptWaitResponse>;
+
 
 /**
  * The types of the control plane events in the log. The log also holds the adapter events

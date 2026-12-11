@@ -56,6 +56,7 @@ type Reply = (timeout: number) => Promise<Response>;
 /** A control plane with the one route that `sand wait` uses. Call N gets reply N; the last reply repeats. */
 function fakeControl(replies: Reply[]) {
   const asked: string[] = [];
+  const queries: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -63,11 +64,12 @@ function fakeControl(replies: Reply[]) {
       const url = new URL(request.url);
       if (url.pathname !== `/v1/sessions/${SESSION}/prompts/${PROMPT}/wait`) return new Response("no such route", { status: 404 });
       const timeout = url.searchParams.get("timeout") ?? "";
+      queries.push(url.search);
       asked.push(timeout);
       return replies[Math.min(asked.length, replies.length) - 1]!(Number(timeout));
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, asked, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}`, asked, queries, stop: () => server.stop(true) };
 }
 
 let sandboxId = "";
@@ -262,5 +264,59 @@ test("sand wait and result recover a queued first prompt before bridge hello", a
     if (saved) rememberSessionPrompt(home, saved);
     else clearSessionPrompt(home, sandboxId);
     await server.stop(true);
+  }
+});
+
+test("sand wait and result report an open request with exit 4", async () => {
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const request = {
+    id: "r1", sessionId: SESSION, promptId: PROMPT,
+    request: { id: "r1", kind: "question", title: "Which color?", questions: [{ id: "color", text: "Which color?", options: ["Red", "Blue"], multiSelect: false }] },
+    status: "open", resolvedBy: null, resolution: null, createdAt, resolvedAt: null,
+  };
+  const input = () => new Response(JSON.stringify({
+    status: "running", bridge: true, sessionStatus: "running", needsInput: true, parked: false, requests: [request],
+    prompt: { id: PROMPT, status: "processing", startedAt: createdAt, error: null, createdAt },
+  }), { headers: JSON_HEADERS });
+  const fake = fakeControl([async () => input()]);
+  try {
+    connect(fake.url);
+    const waiting = await sand({}, "wait", "demo", "--json");
+    expect(waiting.exitCode).toBe(4);
+    expect(JSON.parse(waiting.stdout)).toMatchObject({
+      status: "needs_input", parked: false,
+      requests: [{ id: "r1", kind: "question", title: "Which color?", answer: "sand answer demo r1 <value>" }],
+    });
+    expect(fake.queries).toEqual(["?timeout=0&until=input"]);
+
+    const result = await sand({}, "result", "demo", "--json");
+    expect(result.exitCode).toBe(4);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: "needs_input", requests: [{ id: "r1" }] });
+  } finally {
+    fake.stop();
+  }
+});
+
+test("--through-input prints a request once and waits for completion", async () => {
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const request = {
+    id: "r2", sessionId: SESSION, promptId: PROMPT,
+    request: { id: "r2", kind: "question", title: "Which database?", questions: [{ id: "db", text: "Which database?", options: ["Postgres", "SQLite"], multiSelect: false }] },
+    status: "open", resolvedBy: null, resolution: null, createdAt, resolvedAt: null,
+  };
+  const input = new Response(JSON.stringify({
+    status: "running", bridge: true, sessionStatus: "running", needsInput: true, parked: false, requests: [request],
+    prompt: { id: PROMPT, status: "processing", startedAt: createdAt, error: null, createdAt },
+  }), { headers: JSON_HEADERS });
+  const fake = fakeControl([async () => input, async () => answer("done", "completed")]);
+  try {
+    connect(fake.url);
+    const waiting = await sand({}, "wait", "demo", "--through-input");
+    expect(waiting.exitCode).toBe(0);
+    expect(waiting.stderr.match(/The agent asks \(request r2/g)).toHaveLength(1);
+    expect(waiting.stderr).toContain("sand answer demo r2 <value>");
+    expect(waiting.stdout).toContain(`prompt ${PROMPT}: done`);
+  } finally {
+    fake.stop();
   }
 });

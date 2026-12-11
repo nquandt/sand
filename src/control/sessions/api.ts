@@ -12,6 +12,8 @@ import {
   BridgeUpBatch,
   CheckpointManifest,
   type RestorePlan,
+  type AgentRequest,
+  type RequestDecision,
   CommandBody,
   ConfigureBody,
   CreateSessionBody,
@@ -63,6 +65,77 @@ export class SessionApiError extends Error {
   ) {
     super(message);
   }
+}
+
+/** Normalize form fields into the value lists the adapter consumes, and reject decisions that do not fit. */
+function normalizeRequestAnswer(request: AgentRequest, decision: RequestDecision): { decision: RequestDecision } | { reason: string } {
+  const approval = request.kind === "permission" || request.kind === "plan";
+  if (approval) return decision.type === "answer" ? { reason: `"${request.kind}" requests need allow_once, allow_session, or deny` } : { decision };
+  if (decision.type !== "answer") return { reason: `"${request.kind}" requests need an answer` };
+
+  if (request.form) {
+    const formFields = request.form.fields;
+    const supplied = decision.fields ?? {};
+    const unknown = Object.keys(supplied).find((name) => !formFields.some((field) => field.name === name));
+    if (unknown) return { reason: `"${unknown}" is not a field of this form` };
+    if (decision.values.length !== 0 && decision.values.length !== formFields.length) {
+      return { reason: `expected one value list for each of the ${formFields.length} form fields` };
+    }
+    const values: string[][] = [];
+    const fields: Record<string, string | string[]> = {};
+    for (let index = 0; index < formFields.length; index++) {
+      const field = formFields[index]!;
+      const incoming = supplied[field.name] ?? (decision.values.length ? decision.values[index] : undefined);
+      const rawValues = incoming === undefined ? [] : Array.isArray(incoming) ? incoming : [incoming];
+      if (field.kind === "text" && rawValues.length > 1) return { reason: `field "${field.name}" accepts one text value` };
+      const selected: string[] = [];
+      for (const raw of rawValues) {
+        if (raw.trim() === "") continue;
+        if (field.kind === "choice") {
+          const option = (field.options ?? []).find((entry) => entry.value.toLowerCase() === raw.toLowerCase() || entry.label.toLowerCase() === raw.toLowerCase());
+          if (!option && !field.other) return { reason: `"${raw}" is not an option for field "${field.name}"` };
+          selected.push(option?.value ?? raw);
+        } else {
+          selected.push(raw);
+        }
+      }
+      if (field.required && selected.length === 0) return { reason: `field "${field.name}" needs an answer` };
+      if (!field.multi && selected.length > 1) return { reason: `field "${field.name}" accepts one value` };
+      values.push(selected);
+      if (selected.length > 0) fields[field.name] = field.multi ? selected : selected[0]!;
+    }
+    return { decision: { type: "answer", values, fields } };
+  }
+
+  const questions = request.questions ?? [];
+  const count = questions.length || 1;
+  let values = decision.values;
+  if (decision.fields) {
+    const allowed = new Set(questions.flatMap((question, index) => [question.id, String(index + 1)]));
+    if (questions.length === 0) allowed.add("1");
+    const unknown = Object.keys(decision.fields).find((key) => !allowed.has(key));
+    if (unknown) return { reason: `"${unknown}" is not a question ID or number` };
+    if (values.length !== 0 && values.length !== count) return { reason: `expected one value list for each of the ${count} questions` };
+    values = Array.from({ length: count }, (_, index) => {
+      const question = questions[index];
+      const value = decision.fields![question?.id ?? String(index + 1)] ?? decision.fields![String(index + 1)];
+      return value === undefined ? [] : Array.isArray(value) ? value : [value];
+    });
+  }
+  if (values.length !== count) return { reason: `expected one value list for each of the ${count} question${count === 1 ? "" : "s"}` };
+  for (let index = 0; index < count; index++) {
+    const answerValues = values[index]!;
+    const question = questions[index];
+    const options = question?.options ?? request.options ?? [];
+    if (question?.optional !== true && !answerValues.some((value) => value.trim() !== "")) return { reason: `question ${index + 1} needs an answer` };
+    if (question?.multiSelect !== true && answerValues.filter((value) => value.trim() !== "").length > 1) return { reason: `question ${index + 1} accepts one value` };
+    for (const value of answerValues) {
+      if (value.trim() !== "" && !options.includes(value) && request.allowOther !== true) {
+        return { reason: `"${value}" is not an option for question ${index + 1}` };
+      }
+    }
+  }
+  return { decision: { ...decision, values } };
 }
 
 export interface SessionUser {
@@ -756,17 +829,28 @@ export class SessionApi {
         }
       });
     }
+    if (action === "requests" && method === "GET" && !sub) {
+      const status = url.searchParams.get("status");
+      if (status !== null && status !== "open") throw new SessionApiError(400, "invalid", '"status" must be "open"');
+      return Response.json({ requests: await this.store.listRequests(id, status === "open" ? { status } : {}) });
+    }
     if (action === "requests" && method === "POST" && sub) {
       const body = await parse(request, ResolveRequestBody);
       return this.command(id, body.clientRequestId, async () => {
-        const events = await this.store.resolveRequest(id, sub, actorOf(user), body.resolution, user.via);
+        const open = (await this.store.openRequests(id)).find(({ request }) => request.id === sub);
+        if (!open) throw new SessionApiError(409, "conflict", "the request is not open");
+        const normalized = normalizeRequestAnswer(open.request, body.resolution);
+        if ("reason" in normalized) throw new SessionApiError(400, "invalid_answer", normalized.reason);
+        const resolution = normalized.decision;
+        const events = await this.store.resolveRequest(id, sub, actorOf(user), resolution, user.via);
         if (!events) throw new SessionApiError(409, "conflict", "the request is not open");
         await this.changed(id, events);
-        // A bridge that is not connected does not get the answer now. It gets the open requests after `hello`.
         const commandId = newCommandId();
-        const sent = this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId: sub, resolution: body.resolution });
-        if (sent) this.rememberPending(commandId, { sessionId: id, type: "request.resolve" });
-
+        const sent = this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId: sub, resolution });
+        if (sent) {
+          await this.store.markRequestDelivered(id, sub);
+          this.rememberPending(commandId, { sessionId: id, type: "request.resolve" });
+        }
         return { resolved: sub, delivered: sent };
       });
     }
@@ -1354,6 +1438,9 @@ export class SessionApi {
   /** Wait for one prompt to finish; its session lookup applies owner and service-via scope. */
   private async waitPrompt(request: Request, url: URL, session: Session, user: SessionUser, promptId: string): Promise<Response> {
     const timeoutSeconds = Math.min(numberParam(url, "timeout") ?? 30, SESSION_PROMPT_WAIT_MAX_SECONDS);
+    const until = url.searchParams.get("until");
+    if (until !== null && until !== "input") throw new SessionApiError(400, "invalid", '"until" must be "input"');
+    const untilInput = until === "input";
     const initial = await this.store.prompt(session.id, promptId);
     if (!initial) throw new SessionApiError(404, "not_found", "no such prompt");
     if (!TERMINAL_PROMPT_STATUS[initial.status] && timeoutSeconds > 0) {
@@ -1376,7 +1463,8 @@ export class SessionApi {
           if (!(await this.allowed(user))) throw new SessionApiError(403, "forbidden", "the service may no longer act for this person");
           const prompt = await this.store.prompt(session.id, promptId);
           if (!prompt) throw new SessionApiError(404, "not_found", "no such prompt");
-          if (TERMINAL_PROMPT_STATUS[prompt.status]) finish();
+          const hasInput = untilInput && (await this.store.listRequests(session.id, { status: "open", promptId })).length > 0;
+          if (TERMINAL_PROMPT_STATUS[prompt.status] || hasInput) finish();
         } catch (error) {
           finish(error);
         }
@@ -1402,7 +1490,9 @@ export class SessionApi {
     const [prompt, current] = await Promise.all([this.store.prompt(session.id, promptId), this.store.sessionById(session.id)]);
     if (!prompt || !current) throw new SessionApiError(404, "not_found", "no such prompt");
     const status = prompt.status === "completed" ? "done" : prompt.status === "failed" ? "failed" : prompt.status === "canceled" ? (prompt.startedAt ? "interrupted" : "cancelled") : "running";
-    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
+    const requests = await this.store.listRequests(session.id, { status: "open", promptId });
+    const needsInput = status === "running" && requests.length > 0;
+    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, needsInput, parked: false, requests, ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
   }
 
   /**
@@ -2081,7 +2171,7 @@ export class SessionApi {
       const prompt = await this.store.processingPrompt(id);
       if (prompt) await this.interruptLostPrompt(id, prompt.id, "The harness restarted while this prompt was processing. The prompt was interrupted; its work may be incomplete.");
     }
-    if (hello) await this.afterHello(id, helloProcess);
+    if (hello) await this.afterHello(id, helloProcess, harnessRestarted);
     // The first bridge after a move (a new harness process, after the restore) releases the queue, one time.
     if (hello && harnessRestarted && (await this.store.sessionById(id))?.status === "moving") {
       await this.store.setRuntime(id, { status: "idle" });
@@ -2145,7 +2235,7 @@ export class SessionApi {
    * After a new connection: send again the prompt in progress if its turn did not start, and the answers that
    * the bridge did not get. The bridge ignores a `prompt.start` with a prompt ID that it knows.
    */
-  private async afterHello(id: string, process?: number): Promise<void> {
+  private async afterHello(id: string, process: number | undefined, harnessRestarted: boolean): Promise<void> {
     if (process !== undefined) {
       const promptId = await this.store.pendingBridgeInterrupt(id, process);
       if (promptId) {
@@ -2172,6 +2262,18 @@ export class SessionApi {
     this.pending.delete(approvalCommandId);
     if (this.hub.sendBridge(id, { type: "configure", commandId: approvalCommandId, approvalMode: approval.approvalMode })) {
       this.rememberPending(approvalCommandId, { sessionId: id, type: "configure", approvalMode: approval.approvalMode });
+    }
+    if (!harnessRestarted && process !== undefined) {
+      const prompt = await this.store.processingPrompt(id);
+      if (prompt) {
+        for (const { requestId, resolution } of await this.store.undeliveredRequestAnswers(id, prompt.id)) {
+          const commandId = newCommandId();
+          if (this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId, resolution })) {
+            await this.store.markRequestDelivered(id, requestId);
+            this.rememberPending(commandId, { sessionId: id, type: "request.resolve" });
+          }
+        }
+      }
     }
     const session = await this.store.sessionById(id);
     const prompt = await this.store.processingPrompt(id);

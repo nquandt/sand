@@ -2,7 +2,7 @@
 version: unreleased
 from: 0.32.0
 deploy: same-flags
-image-recipe: 35
+image-recipe: 36
 database: additive
 rollback: yes
 cli: any
@@ -36,11 +36,11 @@ run needs it. A person's own sessions and a service session with no run policy k
 
 ## The deploy
 
-The usual command.
+The usual command. The changed bridge inputs produce base image recipe 36.
 
 ## After the deploy
 
-Nothing.
+The control plane adds the nullable `requests.delivered_at` column at startup. No operator action is needed.
 
 ## Checks
 

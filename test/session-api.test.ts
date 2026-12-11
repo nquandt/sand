@@ -309,6 +309,152 @@ describe("session API", () => {
   });
 
 
+  test("the request list and answer route validate decisions and normalize form fields", async () => {
+    const { id, bridge } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "ask the owner");
+    const promptId = sent.body.prompt.id as string;
+    const question: AdapterEvent = {
+      type: "request.opened",
+      request: { id: "q1", kind: "question", title: "Choose", questions: [
+        { id: "color", text: "Color", options: ["Red", "Blue"], multiSelect: false },
+        { id: "tags", text: "Tags", options: ["A", "B"], multiSelect: true, optional: true },
+      ] },
+    };
+    const permission: AdapterEvent = { type: "request.opened", request: { id: "p1", kind: "permission", title: "Run tool" } };
+    const form: AdapterEvent = {
+      type: "request.opened",
+      request: { id: "f1", kind: "question", title: "Migration", form: { html: "<form></form>", fields: [
+        { name: "db", label: "Database", kind: "choice", multi: false, required: true, options: [{ value: "postgres", label: "Postgres" }], other: false, multiline: false, defaults: [] },
+        { name: "envs", label: "Environments", kind: "choice", multi: true, required: false, options: [{ value: "dev", label: "Development" }, { value: "test", label: "Test" }], other: false, multiline: false, defaults: [] },
+        { name: "notes", label: "Notes", kind: "text", multi: false, required: false, other: false, multiline: true, defaults: [] },
+      ] } },
+    };
+    await bridge.emit([{ type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId }, question, permission, form], promptId);
+
+    const invalid = [
+      ["wrong-kind", "q1", { type: "allow_once" }],
+      ["wrong-count", "q1", { type: "answer", values: [["Red"]] }],
+      ["bad-option", "q1", { type: "answer", values: [["Green"], []] }],
+      ["required", "q1", { type: "answer", values: [[], []] }],
+      ["too-many", "q1", { type: "answer", values: [["Red", "Blue"], []] }],
+      ["approval-kind", "p1", { type: "answer", values: [] }],
+    ] as const;
+    for (const [clientRequestId, requestId, resolution] of invalid) {
+      const response = await call("POST", `/v1/sessions/${id}/requests/${requestId}`, alice, { clientRequestId, resolution });
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe("invalid_answer");
+    }
+
+    const answered = await call("POST", `/v1/sessions/${id}/requests/q1`, alice, {
+      clientRequestId: "valid-question", resolution: { type: "answer", values: [["Red"], []] },
+    });
+    expect(answered.status).toBe(200);
+    const formAnswer = await call("POST", `/v1/sessions/${id}/requests/f1`, alice, {
+      clientRequestId: "valid-form", resolution: { type: "answer", values: [], fields: { db: "Postgres", envs: ["dev", "test"] } },
+    });
+    expect(formAnswer.status).toBe(200);
+    const all = await call("GET", `/v1/sessions/${id}/requests`, alice);
+    expect(all.body.requests.map((request: any) => [request.id, request.status])).toEqual([["q1", "resolved"], ["p1", "open"], ["f1", "resolved"]]);
+    expect(all.body.requests.find((request: any) => request.id === "f1").resolution).toEqual({
+      type: "answer", values: [["postgres"], ["dev", "test"], []], fields: { db: "postgres", envs: ["dev", "test"] },
+    });
+    expect((await call("GET", `/v1/sessions/${id}/requests?status=open`, alice)).body.requests.map((request: any) => request.id)).toEqual(["p1"]);
+    expect((await call("GET", `/v1/sessions/${id}/requests?status=resolved`, alice)).status).toBe(400);
+  });
+
+  test("an answer made without a bridge is sent once after same-process hello", async () => {
+    const { id, bridge, token } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "wait for an answer");
+    const promptId = sent.body.prompt.id as string;
+    await bridge.emit([
+      { type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId },
+      { type: "request.opened", request: { id: "r1", kind: "question", title: "Pick", questions: [{ id: "pick", text: "Pick", options: ["A", "B"], multiSelect: false }] } },
+    ], promptId);
+    bridge.disconnect();
+    const answer = await call("POST", `/v1/sessions/${id}/requests/r1`, alice, {
+      clientRequestId: "answer-offline", resolution: { type: "answer", values: [["A"]] },
+    });
+    expect(answer.body).toMatchObject({ resolved: "r1", delivered: false });
+
+    const resumed = FakeBridge.restart(bridge, service.fetch, token);
+    bridges.push(resumed);
+    await resumed.connect();
+    expect(await resumed.resolution("r1")).toEqual({ type: "answer", values: [["A"]] });
+    expect(resumed.commands.filter((message) => message.type === "request.resolve")).toHaveLength(1);
+  });
+
+  test("a replacement harness process never receives an undelivered answer", async () => {
+    const { id, bridge, token } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "the process may change");
+    const promptId = sent.body.prompt.id as string;
+    await bridge.emit([
+      { type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId },
+      { type: "request.opened", request: { id: "r2", kind: "question", title: "Pick", questions: [{ id: "pick", text: "Pick", options: ["A", "B"], multiSelect: false }] } },
+    ], promptId);
+    bridge.disconnect();
+    await call("POST", `/v1/sessions/${id}/requests/r2`, alice, {
+      clientRequestId: "answer-before-restart", resolution: { type: "answer", values: [["A"]] },
+    });
+
+    const replacement = FakeBridge.restart(bridge, service.fetch, token);
+    replacement.processNumber++;
+    bridges.push(replacement);
+    await replacement.connect();
+    expect(replacement.commands.filter((message) => message.type === "request.resolve")).toEqual([]);
+    expect((await sessions.processingPrompt(id))).toBeNull();
+  });
+
+  test("a replacement process cancels an open request", async () => {
+    const { id, bridge, token } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "replace the harness process");
+    const promptId = sent.body.prompt.id as string;
+    await bridge.emit([
+      { type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId },
+      { type: "request.opened", request: { id: "r3", kind: "question", title: "Pick", questions: [{ id: "pick", text: "Pick", options: ["A", "B"], multiSelect: false }] } },
+    ], promptId);
+    bridge.disconnect();
+    const replacement = FakeBridge.restart(bridge, service.fetch, token);
+    replacement.processNumber++;
+    bridges.push(replacement);
+    await replacement.connect();
+    expect(replacement.commands.filter((message) => message.type === "request.resolve")).toEqual([]);
+    expect((await call("GET", `/v1/sessions/${id}/requests`, alice)).body.requests).toMatchObject([{ id: "r3", status: "canceled" }]);
+  });
+
+  test("until=input long-poll wakes on request.opened", async () => {
+    const { id, bridge } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "open a question");
+    const promptId = sent.body.prompt.id as string;
+    const { promise: subscribed, resolve } = Promise.withResolvers<void>();
+    const hub = service.sessions!.hub;
+    const original = hub.onSession.bind(hub);
+    hub.onSession = (sessionId, listener) => {
+      const stop = original(sessionId, listener);
+      if (sessionId === id) resolve();
+      return stop;
+    };
+    try {
+      const waiting = service.fetch(new Request(`http://control.test/v1/sessions/${id}/prompts/${promptId}/wait?timeout=25&until=input`, {
+        headers: { authorization: `Bearer ${alice}` },
+      }));
+      await subscribed;
+      await bridge.emit([
+        { type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId },
+        { type: "request.opened", request: { id: "r3", kind: "question", title: "Pick", questions: [{ id: "pick", text: "Pick", options: ["A", "B"], multiSelect: false }] } },
+      ], promptId);
+      const response = await waiting;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: "running", needsInput: true, parked: false, requests: [{ id: "r3", status: "open" }] });
+    } finally {
+      hub.onSession = original;
+    }
+  });
+
   test("a prompt wait asked for longer than the cap returns the current status at the cap", async () => {
     const made = await call("POST", "/v1/sessions", alice, { harness: "fake", backend: "docker" });
     const id = made.body.session.id as string;

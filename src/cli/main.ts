@@ -11,6 +11,7 @@ import { AZURE_RESOURCE } from "../backends/azure-api.ts";
 import { DockerBackend, PROXY_ADDRESS } from "../backends/docker.ts";
 import { FakeBackend } from "../backends/fake.ts";
 import { ApiError, type PromptWaitAnswer } from "@sand/client-core/api.ts";
+import type { AgentRequest, OpenRequest, RequestDecision } from "@sand/client-core/types.ts";
 import { type CloudSandbox, ControlClient, noUpdateNote, type ServiceVersion } from "../client/control.ts";
 import { isCloudRecord, showView } from "./show.ts";
 import { IMAGE_VERSION, RESTORE_IMAGE_VERSION, VERSION, compareVersions } from "../version.ts";
@@ -61,7 +62,7 @@ import { isSettled, type LocalCommand } from "../contract/backend.ts";
 import { reposOfWorkspaces, type RepoRef } from "../contract/repo.ts";
 import { CLONE_PRELUDE, cloneSteps, isCommitRef, repoFolder } from "../contract/repo-spec.ts";
 import { cloneTargets, repoOptions } from "./repo-options.ts";
-import type { ApprovalMode, Session } from "../contract/session.ts";
+import { RequestDecision as RequestDecisionSchema, type ApprovalMode, type Session } from "../contract/session.ts";
 import { callerLabels, matchesLabels, parseLabelFilter, patchLabels, RESERVED_LABEL_PREFIX } from "../contract/session.ts";
 import { claudePermissionModeForApproval } from "../adapters/claude/convert.ts";
 import {
@@ -108,19 +109,22 @@ interface ChatSession {
 interface SessionTurnResult {
   sessionId: string;
   promptId: string;
-  status: "done" | "failed" | "running" | "lost";
+  status: "done" | "failed" | "running" | "lost" | "needs_input";
   promptStatus: PromptWaitAnswer["prompt"]["status"];
   text: string | null;
   model: string | null;
   usage: { input: number; output: number; cost: number | null } | null;
   error: string | null;
   uncommitted: TurnChanges[];
+  requests?: OpenRequest[];
+  parked?: boolean;
 }
 
 export async function main(argv: string[]): Promise<number> {
   // All text after "--" is the command for the sandbox. Do not parse it.
   const split = argv.indexOf("--");
-  const own = split === -1 ? argv : argv.slice(0, split);
+  const rawOwn = split === -1 ? argv : argv.slice(0, split);
+  const own = rawOwn[0] === "answer" ? rawOwn.map((arg) => arg === "--json" ? "--json-file" : arg.startsWith("--json=") ? `--json-file=${arg.slice(7)}` : arg) : rawOwn;
   const rest = split === -1 ? [] : argv.slice(split + 1);
 
   let parsed;
@@ -142,6 +146,9 @@ export async function main(argv: string[]): Promise<number> {
         timeout: { type: "string" },
         turn: { type: "string" },
         wait: { type: "boolean", default: false },
+        "through-input": { type: "boolean", default: false },
+        "message": { type: "string" },
+        "json-file": { type: "string" },
         steer: { type: "boolean", default: false },
         from: { type: "string", multiple: true },
         repo: { type: "string", multiple: true },
@@ -1111,9 +1118,39 @@ export async function main(argv: string[]): Promise<number> {
     return ref;
   };
 
-  const waitSessionPrompt = (client: ControlClient, ref: SessionPromptRef, timeoutSeconds: number | null): Promise<SessionWaitOutcome> =>
+  const requestLines = (entry: OpenRequest, sandboxName: string): string[] => {
+    const request = entry.request;
+    const fields = request.form?.fields.map((field) => ({
+      key: field.name, label: field.label, options: field.options?.map((option) => option.label) ?? [],
+      multi: field.multi, optional: !field.required, kind: field.kind,
+    })) ?? request.questions?.map((question, index) => ({
+      key: question.id || String(index + 1), label: question.text, options: question.options,
+      multi: question.multiSelect, optional: question.optional === true, kind: question.options.length ? "choice" : "text",
+    })) ?? [{ key: "1", label: request.title, options: request.options ?? [], multi: false, optional: false, kind: "choice" }];
+    const lines = [`The agent asks (request ${entry.id}, ${request.kind}): ${request.title}`];
+    for (const field of fields) {
+      const detail = field.options.length ? `  [${field.options.join(", ")}]` : `  (${field.kind})`;
+      lines.push(`  ${field.key}  ${field.label}${detail}${field.multi ? "  (more than one)" : ""}${field.optional ? "  (optional)" : "  required"}`);
+    }
+    const answerFields = request.form
+      ? request.form.fields.flatMap((field) => field.multi ? [`${field.name}=<value>`, `${field.name}=<value>`] : [`${field.name}=<value>`])
+      : (request.questions?.length ?? 0) > 1
+        ? request.questions!.flatMap((question, index) => question.multiSelect ? [`${question.id || index + 1}=<value>`, `${question.id || index + 1}=<value>`] : [`${question.id || index + 1}=<value>`])
+        : ["<value>"];
+    lines.push(`Answer: sand answer ${sandboxName} ${entry.id} ${answerFields.join(" ")}`);
+    return lines;
+  };
+  const inputRequestJson = (entry: OpenRequest, sandboxName: string) => ({
+    id: entry.id, kind: entry.request.kind, title: entry.request.title,
+    ...(entry.request.questions ? { questions: entry.request.questions } : {}),
+    ...(entry.request.form ? { form: entry.request.form } : {}),
+    answer: requestLines(entry, sandboxName).at(-1)!.slice("Answer: ".length),
+  });
+  const waitSessionPrompt = (client: ControlClient, ref: SessionPromptRef, timeoutSeconds: number | null, throughInput = false, sandboxName = "sandbox"): Promise<SessionWaitOutcome> =>
     waitSessionPromptLoop(client.sessionApi(), ref, {
       timeoutSeconds,
+      throughInput,
+      onInput: (requests) => { for (const request of requests) for (const line of requestLines(request, sandboxName)) console.error(line); },
       onNoBridge: () => console.error(`sand: warning: prompt ${ref.promptId} has been queued for over 60 seconds with no connected bridge.`),
       onRetry: (error, waitMs) => console.error(`sand: warning: ${error instanceof ApiError ? `the control plane answered ${error.status}` : "the connection to the control plane failed"}; trying again in ${Math.ceil(waitMs / 1000)} s.`),
       onMaxTimeExceeded: () => rememberSessionPrompt(home, { ...ref, maxTimeExceeded: true }),
@@ -1124,33 +1161,31 @@ export async function main(argv: string[]): Promise<number> {
     const current = stored?.sessionId === ref.sessionId && stored.promptId === ref.promptId ? stored : ref;
     const answer = await control!.sessionApi().waitPrompt(current.sessionId, current.promptId, 0);
     const maxTimeExceeded = current.maxTimeExceeded && (answer.status === "interrupted" || answer.status === "cancelled");
-    const status = answer.status === "done" ? "done" : answer.status === "running" ? "running" : "failed";
+    const requests = answer.requests ?? [];
+    const needsInput = answer.status === "running" && (answer.needsInput === true || requests.length > 0);
+    const status = needsInput ? "needs_input" : answer.status === "done" ? "done" : answer.status === "running" ? "running" : "failed";
     const error = maxTimeExceeded ? "max time" : answer.result?.error ?? (answer.status === "interrupted" || answer.status === "cancelled" ? "interrupted" : answer.status === "failed" ? "the prompt failed" : null);
-    // The control plane can make new compute for a retired or lost sandbox: the local record can say "stopped".
     let live = record;
     if (record.state !== "running") {
       await engine.reconcile().catch(() => []);
       live = engine.get(record.id);
     }
-    const uncommitted = answer.prompt.status === "queued" || live.state !== "running" ? [] : await workspaceChanges(engine, record.id);
+    const uncommitted = needsInput || answer.prompt.status === "queued" || live.state !== "running" ? [] : await workspaceChanges(engine, record.id);
     return {
-      sessionId: current.sessionId,
-      promptId: current.promptId,
-      status,
-      promptStatus: answer.prompt.status,
-      text: answer.result?.text ?? null,
-      model: answer.result?.model ?? null,
-      usage: answer.result?.usage ?? null,
-      error,
-      uncommitted,
+      sessionId: current.sessionId, promptId: current.promptId, status, promptStatus: answer.prompt.status,
+      text: answer.result?.text ?? null, model: answer.result?.model ?? null, usage: answer.result?.usage ?? null,
+      error, uncommitted, ...(needsInput ? { requests, parked: answer.parked ?? false } : {}),
     };
   };
 
-
-  const showSessionResult = (result: SessionTurnResult, alreadyRunning?: boolean): number => {
-    if (values.json) printJson(alreadyRunning === undefined ? result : { ...result, alreadyRunning });
+  const showSessionResult = (result: SessionTurnResult, alreadyRunning?: boolean, sandboxName = "sandbox"): number => {
+    const resultJson = result.status === "needs_input"
+      ? { sessionId: result.sessionId, promptId: result.promptId, status: result.status, promptStatus: result.promptStatus, parked: result.parked ?? false, requests: (result.requests ?? []).map((request) => inputRequestJson(request, sandboxName)) }
+      : result;
+    if (values.json) printJson(alreadyRunning === undefined ? resultJson : { ...resultJson, alreadyRunning });
     else {
       console.error(`session ${result.sessionId} prompt ${result.promptId}: ${result.status}${result.model ? `, ${result.model}` : ""}`);
+      if (result.status === "needs_input") for (const request of result.requests ?? []) for (const line of requestLines(request, sandboxName)) console.log(line);
       if (result.status === "running" && result.promptStatus === "queued") console.error("The prompt has not started yet.");
       if (result.text) console.log(result.text);
       if (result.usage) console.error(`usage: input ${result.usage.input}, output ${result.usage.output}, cost ${result.usage.cost ?? "unknown"}`);
@@ -1163,17 +1198,22 @@ export async function main(argv: string[]): Promise<number> {
     return sessionResultExitCode(result.status);
   };
 
-  const showSessionWait = (outcome: SessionWaitOutcome, ref: SessionPromptRef): number => {
-    const status = outcome.lost ? "lost" : outcome.timedOut ? "running" : outcome.answer.status === "done" ? "done" : outcome.answer.status === "running" ? "running" : "failed";
+  const showSessionWait = (outcome: SessionWaitOutcome, ref: SessionPromptRef, sandboxName: string): number => {
+    const needsInput = !values["through-input"] && !outcome.timedOut && !outcome.lost && outcome.answer.status === "running" && (outcome.answer.needsInput === true || (outcome.answer.requests?.length ?? 0) > 0);
+    const status = outcome.lost ? "lost" : needsInput ? "needs_input" : outcome.timedOut ? "running" : outcome.answer.status === "done" ? "done" : outcome.answer.status === "running" ? "running" : "failed";
     const error = outcome.maxTimeExceeded ? "max time" : outcome.answer.result?.error ?? (outcome.answer.status === "interrupted" || outcome.answer.status === "cancelled" ? "interrupted" : outcome.answer.status === "failed" ? "the prompt failed" : null);
-    if (values.json) printJson({ sessionId: ref.sessionId, promptId: ref.promptId, status, promptStatus: outcome.answer.prompt.status, bridge: outcome.answer.bridge, sessionStatus: outcome.answer.sessionStatus, ...(error ? { error } : {}) });
-    else {
+    if (values.json) {
+      if (needsInput) printJson({ sessionId: ref.sessionId, promptId: ref.promptId, status, promptStatus: outcome.answer.prompt.status, parked: outcome.answer.parked ?? false, requests: (outcome.answer.requests ?? []).map((request) => inputRequestJson(request, sandboxName)) });
+      else printJson({ sessionId: ref.sessionId, promptId: ref.promptId, status, promptStatus: outcome.answer.prompt.status, bridge: outcome.answer.bridge, sessionStatus: outcome.answer.sessionStatus, ...(error ? { error } : {}) });
+    } else {
       console.log(`session ${ref.sessionId} prompt ${ref.promptId}: ${status}`);
-      if (outcome.lost) console.error("error: the prompt remained queued for 5 minutes with no connected bridge");
+      if (needsInput) for (const request of outcome.answer.requests ?? []) for (const line of requestLines(request, sandboxName)) console.log(line);
+      else if (outcome.lost) console.error("error: the prompt remained queued for 5 minutes with no connected bridge");
       else if (error) console.error(`error: ${error}`);
     }
     return sessionWaitExitCode(status, outcome.timedOut);
   };
+
 
   // "sand agent|code <name> --new": make the sandbox when it does not exist, then continue (one step, not two).
   if (command === "agent" || command === "code") try {
@@ -1212,6 +1252,66 @@ export async function main(argv: string[]): Promise<number> {
 
   try {
     switch (command) {
+      case "requests":
+      case "answer": {
+        const record = engine.get(need());
+        const { session: useSession } = routeOf(record);
+        if (!control || !useSession) throw new SandError("invalid", `sand ${command} needs a control-plane chat session`);
+        const chat = (await control.sessions({ sandboxId: record.id, limit: 10 })).find((entry) => entry.mode === "chat" && entry.status !== "archived");
+        if (!chat) throw new SandError("not_found", `the sandbox "${record.name}" has no chat session`);
+        const api = control.sessionApi();
+        if (command === "requests") {
+          if (positionals.length !== 2) throw new SandError("invalid", 'use "sand requests <name> [--all] [--json]"');
+          const listed = await api.listRequests(chat.id, values.all ? undefined : "open");
+          const answeredPromptId = listed.filter((request) => request.status === "resolved").at(-1)?.promptId;
+          const requests = values.all
+            ? listed.filter((request) => request.status === "open" || (request.status === "resolved" && request.promptId === answeredPromptId))
+            : listed;
+          if (values.json) printJson({ requests });
+          else if (requests.length === 0) console.log("No open requests.");
+          else for (const request of requests) {
+            console.log(`${request.id}  ${request.status}`);
+            const lines = requestLines(request, record.name);
+            for (const line of lines.slice(0, request.status === "open" ? undefined : -1)) console.log(line);
+            if (request.status === "resolved") console.log(`Answer: ${JSON.stringify(request.resolution)}`);
+          }
+          return 0;
+        }
+
+        if (positionals.length < 3) throw new SandError("invalid", 'use "sand answer <name> <request ID> <answer>..."');
+        const requestId = positionals[2]!;
+        const open = (await api.listRequests(chat.id, "open")).find((request) => request.id === requestId);
+        if (!open) {
+          console.error(`sand: request ${requestId} is not open`);
+          return 1;
+        }
+        if (values.all) throw new SandError("invalid", "--all applies only to sand requests");
+        let jsonAnswer: unknown;
+        if (values["json-file"] !== undefined) {
+          if (positionals.length > 3) throw new SandError("invalid", "use positional answers or --json, not both");
+          try {
+            const text = values["json-file"] === "-" ? await Bun.stdin.text() : readFileSync(values["json-file"], "utf8");
+            jsonAnswer = JSON.parse(text);
+          } catch (error) {
+            throw new SandError("invalid", `cannot read --json answer: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        let decision = parseRequestAnswer(open.request, positionals.slice(3), jsonAnswer);
+        if (values.message !== undefined) {
+          if (decision.type !== "deny") throw new SandError("invalid", "--message applies only to deny");
+          decision = { ...decision, message: values.message };
+        }
+        try {
+          await api.answerRequest(chat.id, requestId, decision);
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          console.error(`sand: ${error.code}: ${error.message}`);
+          return error.status === 400 && error.code === "invalid_answer" ? 2 : 1;
+        }
+        if (values.json) printJson({ answered: requestId });
+        else console.log(`Answered request ${requestId}.`);
+        return 0;
+      }
       case "send": {
         const delivery = sendDelivery(values);
         const record = engine.get(need());
@@ -1242,10 +1342,10 @@ export async function main(argv: string[]): Promise<number> {
             }
             return 0;
           }
-          const outcome = await waitSessionPrompt(control, queued.ref, seconds(values.timeout, "--timeout"));
-          if (outcome.lost) return showSessionWait(outcome, queued.ref);
+          const outcome = await waitSessionPrompt(control, queued.ref, seconds(values.timeout, "--timeout"), values["through-input"], record.name);
+          if (outcome.lost || outcome.timedOut || ((outcome.answer.needsInput === true || (outcome.answer.requests?.length ?? 0) > 0) && !values["through-input"])) return showSessionWait(outcome, queued.ref, record.name);
           const result = await sessionResult(record, queued.ref);
-          return showSessionResult(result, queued.alreadyRunning);
+          return showSessionResult(result, queued.alreadyRunning, record.name);
         }
         if (delivery !== "queue") throw new SandError("invalid", `--${delivery} needs the chat session (a control plane and a harness with a session bridge)`);
         const state = await send(record, prompt);
@@ -1268,8 +1368,8 @@ export async function main(argv: string[]): Promise<number> {
         if (useSession && control) {
           if (values.turn !== undefined) throw new SandError("invalid", "--turn is only for the in-sandbox turn path");
           const ref = await sessionPromptFor(record);
-          const outcome = await waitSessionPrompt(control, ref, seconds(values.timeout, "--timeout"));
-          return showSessionWait(outcome, ref);
+          const outcome = await waitSessionPrompt(control, ref, seconds(values.timeout, "--timeout"), values["through-input"], record.name);
+          return showSessionWait(outcome, ref, record.name);
         }
         const state = await waitTurn(engine, record.id, { turn: turnNumber(), timeoutSeconds: seconds(values.timeout, "--timeout") });
         if (!state) throw new SandError("not_found", `the sandbox "${record.name}" has no turn. Run "sand send ${record.name} <prompt>".`);
@@ -1285,7 +1385,7 @@ export async function main(argv: string[]): Promise<number> {
           if (values.turn !== undefined) throw new SandError("invalid", "--turn is only for the in-sandbox turn path");
           const ref = await sessionPromptFor(record);
           const result = await sessionResult(record, ref);
-          return showSessionResult(result);
+          return showSessionResult(result, undefined, record.name);
         }
         const result = await turnResult(engine, record.id, (name) => getHarness(name, { existing: true }), turnNumber());
         if (!result) throw new SandError("not_found", `the sandbox "${record.name}" has no turn. Run "sand send ${record.name} <prompt>".`);
@@ -1522,8 +1622,10 @@ export async function main(argv: string[]): Promise<number> {
               if (queued.alreadyRunning) console.log("A prompt is already running; this prompt is queued behind it.");
             }
             if (values.wait) {
-              const outcome = await waitSessionPrompt(control, queued.ref, seconds(values.timeout, "--timeout"));
-              return outcome.lost ? showSessionWait(outcome, queued.ref) : showSessionResult(await sessionResult(current, queued.ref), queued.alreadyRunning);
+              const outcome = await waitSessionPrompt(control, queued.ref, seconds(values.timeout, "--timeout"), values["through-input"], record.name);
+              return outcome.lost || outcome.timedOut || ((outcome.answer.needsInput === true || (outcome.answer.requests?.length ?? 0) > 0) && !values["through-input"])
+                ? showSessionWait(outcome, queued.ref, record.name)
+                : showSessionResult(await sessionResult(current, queued.ref), queued.alreadyRunning, record.name);
             }
             if (values.json) printJson({ ...engine.get(record.id), sessionId: queued.ref.sessionId, promptId: queued.ref.promptId, status: queued.prompt.status, alreadyRunning: queued.alreadyRunning });
             else console.log(`Next: sand wait ${record.name}, then: sand result ${record.name}`);
@@ -2448,4 +2550,60 @@ async function confirm(question: string): Promise<boolean> {
   } finally {
     input.close();
   }
+}
+/** Parse the stable CLI answer forms; the control plane validates values against the open request. */
+export function parseRequestAnswer(request: AgentRequest, args: string[], json?: unknown): RequestDecision {
+  const invalid = (message: string): never => { throw new SandError("invalid", message); };
+  if (json !== undefined) {
+    if (args.length > 0) invalid("use positional answers or --json, not both");
+    let candidate = json;
+    if (json && typeof json === "object" && !Array.isArray(json) && !("type" in json) && "fields" in json) {
+      candidate = { type: "answer", values: [], fields: json.fields };
+    }
+    const parsed = RequestDecisionSchema.safeParse(candidate);
+    if (!parsed.success) invalid("--json must contain a RequestDecision or {\"fields\": {...}}");
+    return parsed.data as RequestDecision;
+  }
+
+  if (request.kind === "permission" || request.kind === "plan") {
+    if (args.length !== 1) invalid("approval answers are allow, allow-session, or deny");
+    if (args[0] === "allow") return { type: "allow_once" };
+    if (args[0] === "allow-session") return { type: "allow_session" };
+    if (args[0] === "deny") return { type: "deny" };
+    return invalid("approval answers are allow, allow-session, or deny");
+  }
+
+  if (request.form) {
+    const fields: Record<string, string | string[]> = {};
+    for (const arg of args) {
+      const equals = arg.indexOf("=");
+      if (equals < 1) invalid("form answers must be key=value pairs");
+      const key = arg.slice(0, equals);
+      const field = request.form.fields.find((entry) => entry.name === key);
+      if (!field) throw new SandError("invalid", `unknown form field "${key}"`);
+      const value = arg.slice(equals + 1);
+      const previous = fields[key];
+      if (previous !== undefined && !field.multi) invalid(`field "${key}" accepts one value`);
+      fields[key] = previous === undefined ? value : [...(Array.isArray(previous) ? previous : [previous]), value];
+    }
+    return { type: "answer", values: [], fields };
+  }
+
+  const questions = request.questions ?? [];
+  const count = questions.length || 1;
+  if (count === 1 && args.length === 1) return { type: "answer", values: [[args[0]!]] };
+  if (args.length === 0) invalid("give an answer value or key=value pairs");
+  const values = Array.from({ length: count }, () => [] as string[]);
+  for (const arg of args) {
+    const equals = arg.indexOf("=");
+    if (equals < 1) invalid("answers to several questions must be key=value pairs");
+    const key = arg.slice(0, equals);
+    const index = questions.findIndex((question, at) => question.id === key || String(at + 1) === key);
+    const questionIndex = questions.length === 0 && key === "1" ? 0 : index;
+    if (questionIndex < 0) invalid(`unknown question ID or number "${key}"`);
+    const question = questions[questionIndex];
+    if (values[questionIndex]!.length > 0 && question?.multiSelect !== true) invalid(`question ${questionIndex + 1} accepts one value`);
+    values[questionIndex]!.push(arg.slice(equals + 1));
+  }
+  return { type: "answer", values };
 }

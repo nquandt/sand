@@ -14,6 +14,7 @@ import type {
   ImportBody,
   Item,
   NativeHandle,
+  OpenRequest,
   Prompt,
   PromptIntent,
   RequestDecision,
@@ -1397,6 +1398,47 @@ export class SessionStore {
       "SELECT payload, prompt_id, created_at FROM requests WHERE session_id = ? AND status = 'open' ORDER BY created_at", sessionId,
     );
     return rows.map((row) => ({ request: JSON.parse(row.payload) as AgentRequest, promptId: row.prompt_id, createdAt: row.created_at }));
+  }
+
+  /** Requests for the client API; an omitted status lists all history. */
+  async listRequests(sessionId: string, options: { status?: OpenRequest["status"]; promptId?: string } = {}): Promise<OpenRequest[]> {
+    const clauses = ["session_id = ?"];
+    const params: unknown[] = [sessionId];
+    if (options.status) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    if (options.promptId !== undefined) {
+      clauses.push("prompt_id = ?");
+      params.push(options.promptId);
+    }
+    const rows = await this.db.all<{
+      id: string; session_id: string; prompt_id: string | null; payload: string; status: OpenRequest["status"];
+      resolved_by: string | null; resolution: string | null; created_at: string; resolved_at: string | null;
+    }>(`SELECT id, session_id, prompt_id, payload, status, resolved_by, resolution, created_at, resolved_at
+       FROM requests WHERE ${clauses.join(" AND ")} ORDER BY created_at, rowid`, ...params);
+    return rows.map((row) => ({
+      id: row.id, sessionId: row.session_id, promptId: row.prompt_id,
+      request: JSON.parse(row.payload) as AgentRequest, status: row.status, resolvedBy: row.resolved_by,
+      resolution: row.resolution ? JSON.parse(row.resolution) as RequestDecision : null,
+      createdAt: row.created_at, resolvedAt: row.resolved_at,
+    }));
+  }
+
+  /** Stored answers for the still-processing prompt; a new harness process must not receive them. */
+  async undeliveredRequestAnswers(sessionId: string, promptId: string): Promise<{ requestId: string; resolution: RequestDecision }[]> {
+    const rows = await this.db.all<{ id: string; resolution: string }>(
+      "SELECT id, resolution FROM requests WHERE session_id = ? AND prompt_id = ? AND status = 'resolved' AND resolution IS NOT NULL AND delivered_at IS NULL ORDER BY created_at, rowid",
+      sessionId, promptId,
+    );
+    return rows.map((row) => ({ requestId: row.id, resolution: JSON.parse(row.resolution) as RequestDecision }));
+  }
+
+  async markRequestDelivered(sessionId: string, requestId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE requests SET delivered_at = ? WHERE session_id = ? AND id = ? AND status = 'resolved' AND delivered_at IS NULL",
+      this.now(), sessionId, requestId,
+    );
   }
 
   // ------------------------------------------------------------------ prompts and commands

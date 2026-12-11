@@ -940,6 +940,11 @@ export class OmpRpcUiConverter {
 
   private uiRequestOpened(m: Json): void {
     const method = String(m.method ?? "");
+    if (method === "cancel") {
+      const targetId = typeof m.targetId === "string" ? m.targetId : "";
+      if (this.requests.delete(targetId)) this.emit({ type: "request.closed", requestId: targetId, outcome: "canceled" });
+      return;
+    }
     if (method === "notify") {
       // [not verified] No recording has a notify request.
       if (typeof m.message === "string") this.emit({ type: "notice", level: m.notifyType === "warning" || m.notifyType === "error" ? m.notifyType : "info", message: m.message });

@@ -1,4 +1,5 @@
 import { ApiError, type PromptWaitAnswer } from "@sand/client-core/api.ts";
+import type { OpenRequest } from "@sand/client-core/types.ts";
 import { SESSION_PROMPT_WAIT_MAX_SECONDS } from "../contract/session.ts";
 import type { SessionPromptRef } from "./session-prompt.ts";
 
@@ -13,6 +14,9 @@ export interface SessionWaitOutcome {
 export interface SessionWaitOptions {
   timeoutSeconds: number | null;
   onNoBridge?: () => void;
+  /** Keep waiting after requests and print only newly opened requests. */
+  throughInput?: boolean;
+  onInput?: (requests: OpenRequest[]) => void;
   onMaxTimeExceeded?: () => void;
   /** Called before a transient failure is tried again; `waitMs` is the wait before that try. */
   onRetry?: (error: unknown, waitMs: number) => void;
@@ -23,7 +27,7 @@ export interface SessionWaitOptions {
 }
 
 export interface SessionWaitClient {
-  waitPrompt(sessionId: string, promptId: string, timeoutSeconds: number): Promise<PromptWaitAnswer>;
+  waitPrompt(sessionId: string, promptId: string, timeoutSeconds: number, untilInput?: boolean): Promise<PromptWaitAnswer>;
   getSession(sessionId: string): Promise<{ queue: { id: string; status: string }[] } | undefined>;
   interrupt(sessionId: string): Promise<void>;
 }
@@ -87,7 +91,7 @@ export async function waitSessionPrompt(
     }
   };
 
-  const first = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, 0));
+  const first = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, 0, true));
   // No answer at all before the --timeout ended: there is no status to report, so the failure is the result.
   if (first === TIMED_OUT) throw lastError;
   let answer = first;
@@ -95,11 +99,23 @@ export async function waitSessionPrompt(
   let maxTimeDeadlinePassed = false;
   let queuedWithoutBridgeSince: number | null = null;
   let bridgeWarningPrinted = false;
+  const seenRequests = new Set<string>();
   for (;;) {
     if (answer.status !== "running") {
       const maxTimeExceeded = maxTimeInterruptSent && (answer.status === "interrupted" || answer.status === "cancelled") && answer.result?.error !== "bridge_lost";
       if (maxTimeExceeded) options.onMaxTimeExceeded?.();
       return { answer, timedOut: false, maxTimeExceeded, lost: false };
+    }
+    const requests = answer.requests ?? [];
+    const needsInput = answer.needsInput === true || requests.length > 0;
+    if (needsInput) {
+      if (!options.throughInput) return { answer, timedOut: false, maxTimeExceeded: false, lost: false };
+      const fresh = requests.filter((request) => {
+        if (seenRequests.has(request.id)) return false;
+        seenRequests.add(request.id);
+        return true;
+      });
+      if (fresh.length > 0) options.onInput?.(fresh);
     }
     const at = now();
     if (answer.prompt.status === "queued" && !answer.bridge) {
@@ -121,7 +137,11 @@ export async function waitSessionPrompt(
     const maxTimeDeadline = maxTimeDeadlinePassed || ref.maxTimeMs === undefined || !Number.isFinite(startedAt) ? null : startedAt + ref.maxTimeMs;
     if (maxTimeDeadline !== null && at >= maxTimeDeadline && !maxTimeInterruptSent) {
       // Interrupt is session-wide. Re-read both the prompt and the queue immediately before sending it.
-      const latest = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, 0));
+      const latest = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, 0, true));
+      if (latest !== TIMED_OUT && (latest.needsInput === true || (latest.requests?.length ?? 0) > 0)) {
+        answer = latest;
+        continue;
+      }
       const snapshot = latest === TIMED_OUT ? TIMED_OUT : await call(() => api.getSession(ref.sessionId));
       if (latest === TIMED_OUT || snapshot === TIMED_OUT) return { answer, timedOut: true, maxTimeExceeded: false, lost: false };
       const current = latest.prompt.status === "processing" && snapshot?.queue.some((entry) => entry.id === ref.promptId && entry.status === "processing");
@@ -153,7 +173,7 @@ export async function waitSessionPrompt(
     const next = deadlines.length === 0 ? null : Math.min(...deadlines);
     // A poll asks for the server cap at most, and for the whole seconds left before the next deadline (rounded up).
     const pollSeconds = next === null ? SESSION_PROMPT_WAIT_MAX_SECONDS : Math.min(SESSION_PROMPT_WAIT_MAX_SECONDS, Math.max(1, Math.ceil((next - at) / 1000)));
-    const polled = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, pollSeconds));
+    const polled = await call(() => api.waitPrompt(ref.sessionId, ref.promptId, pollSeconds, true));
     if (polled === TIMED_OUT) return { answer, timedOut: true, maxTimeExceeded: false, lost: false };
     answer = polled;
   }

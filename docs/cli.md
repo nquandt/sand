@@ -54,7 +54,7 @@ Usage:
                                            then open the agent session. No name: the name of the
                                            first --from folder. Without --new, a terminal asks.
   sand detach <name>                       Disconnect the terminals. The agent continues.
-  sand send <name> [<prompt>] [--model <provider/model>] [--max-time <time>] [--wait]
+  sand send <name> [<prompt>] [--model <provider/model>] [--max-time <time>] [--wait] [--through-input]
                     [--steer | --interrupt]
                                            Queue a prompt in the chat session when the control
                                            plane and harness support it; otherwise use a
@@ -63,12 +63,19 @@ Usage:
                                            tool boundary (no running turn: a normal prompt).
                                            --interrupt: stop the running turn, then send it as
                                            the next turn. Both need the chat session.
-  sand wait <name> [--timeout <time>]      Wait for the latest sent prompt. Exit: 0 done,
-                                           1 failed, 124 timeout, 2 bad --timeout. --max-time
-                                           is enforced here by sending a session interrupt.
+                                           --through-input: with --wait, print each question once
+                                           to standard error and keep waiting.
+  sand wait <name> [--timeout <time>] [--through-input] [--json]
+                                           Wait for the latest sent prompt. Exit: 0 done,
+                                           1 failed, 4 needs input, 124 timeout, 2 bad --timeout.
+                                           --through-input prints questions once and keeps waiting.
+                                           --max-time is enforced here by sending a session interrupt.
   sand result <name> [--json] [--turn <n>]  Show the final answer and repository changes.
                                            --turn applies only to the in-sandbox turn path.
-                                           Exit: 0 done, 1 failed, 3 running.
+                                           Exit: 0 done, 1 failed, 3 running, 4 needs input.
+  sand requests <name> [--all] [--json]    List open requests; --all adds answered ones of the last prompt.
+  sand answer <name> <request ID> <answer>... [--json <file|->] [--message <text>]
+                                           Answer an agent question or approve a tool request.
   sand attach <name> [--link] [-- <command>...]
                                            Open a shell in the sandbox.
   sand exec <name> -- <command> [args...]  Run one command.

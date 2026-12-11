@@ -188,6 +188,17 @@ describe("OMP rpc-ui fixture", () => {
 });
 
 describe("OmpRpcUiConverter without the fixture", () => {
+  test("cancel closes the matching ask request and ignores an unknown target", () => {
+    const c = new OmpRpcUiConverter();
+    c.push({ type: "agent_start" });
+    c.push({ type: "tool_execution_start", toolCallId: "ask-call", toolName: "ask", args: { html: "<form></form>" } });
+    const opened = c.push({ type: "extension_ui_request", id: "ask-ui", method: "select", title: "Which color?", options: ["Red", "Blue"] });
+    expect(opened).toContainEqual(expect.objectContaining({ type: "request.opened", request: expect.objectContaining({ id: "ask-ui", kind: "question" }) }));
+    expect(c.push({ type: "extension_ui_request", method: "cancel", targetId: "missing" })).toEqual([]);
+    expect(c.push({ type: "extension_ui_request", method: "cancel", targetId: "ask-ui" })).toEqual([
+      { type: "request.closed", requestId: "ask-ui", outcome: "canceled" },
+    ]);
+  });
   test("processExited ends the open turn with one turn.failed and closes the open items", () => {
     const c = new OmpRpcUiConverter();
     c.noteCommand({ type: "prompt", commandId: "c1", promptId: "p1", text: "hi" });
