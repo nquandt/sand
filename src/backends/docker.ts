@@ -11,6 +11,7 @@ import type {
 } from "../contract/backend.ts";
 import { LOCAL_FORWARD_HEADERS } from "../contract/backend.ts";
 import { builderName, LABEL_BUILDER } from "../docker-broker/builder.ts";
+import { REGISTRY_PORT } from "../docker-broker/registry.ts";
 import {
   SandError,
   STATE_DIR,
@@ -262,6 +263,14 @@ export function brokerRunArgs(sandboxId: string, generation: number, settings: B
     "--env",
     `SAND_BROKER_EGRESS=${settings.closed ? "closed" : "open"}`,
     ...(ca ? ["--env", `SAND_BROKER_BUILDKIT_CA=${ca}`] : []),
+    // The local registry of the sandbox (src/docker-broker/registry.ts): the builder reaches it at sand-docker on the
+    // sandbox network (the only network of this container); its cache is in the socket volume (the root is read-only).
+    "--env",
+    `SAND_BROKER_REGISTRY_LISTEN=${REGISTRY_PORT}`,
+    "--env",
+    `SAND_BROKER_REGISTRY_ADDRESS=sand-docker:${REGISTRY_PORT}`,
+    "--env",
+    `SAND_BROKER_REGISTRY_CACHE=${BROKER_SOCKET_DIR}/registry`,
     // The broker resolves the alias of the sandbox at each connection: no old address from a cache.
     "--env",
     "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0",

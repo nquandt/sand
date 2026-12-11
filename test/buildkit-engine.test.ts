@@ -95,6 +95,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   let dir = "";
   let proxyCa = "";
   const brokers: Bun.Subprocess[] = [];
+  /** The address of the local registry of each broker (its start line). */
+  const registries: Record<string, string> = {};
   /** The environment of the docker CLI of each sandbox: its HOME (with ~/.docker) and DOCKER_HOST. */
   const client: Record<"a" | "b" | "c" | "d", Record<string, string>> = { a: {}, b: {}, c: {}, d: {} };
   const docker = (sandbox: "a" | "b" | "c" | "d", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
@@ -118,6 +120,10 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         SAND_BROKER_EGRESS: closed ? "closed" : "open",
         SAND_BROKER_CPUS: "2",
         SAND_BROKER_MEMORY_MB: "2048",
+        // The local registry of the sandbox on the gateway of its network, as on the Azure Docker host (a free port:
+        // sandboxes B, C and D share network B).
+        SAND_BROKER_REGISTRY_LISTEN: "gateway:0",
+        SAND_BROKER_REGISTRY_CACHE: join(dir, `registry-${sandbox}`),
         ...(ca ? { SAND_BROKER_BUILDKIT_CA: ca } : {}),
         ...more,
       },
@@ -128,6 +134,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const line = await waitForLine(child.stdout, `sand-docker-broker: sandbox ${sandbox}`, `the broker of ${sandbox}`);
     const port = /\(port (\d+)\)/.exec(line)?.[1];
     expect(port, line).toBeDefined();
+    const registry = /; local registry (\S+)/.exec(line)?.[1];
+    expect(registry, line).toBeDefined();
+    registries[sandbox] = registry!;
     return `tcp://127.0.0.1:${port}`;
   }
 
@@ -222,8 +231,22 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         "    command: sleep 300",
         "",
       ].join("\n"),
-      // The same Dockerfile with no named context: the builder does not read the images of the engine.
-      "local-from/Dockerfile": `FROM bk-base-${id}\nRUN true\n`,
+      // The same Dockerfile with no named context: the local registry of the sandbox serves the image of the service.
+      "local-from/Dockerfile": `FROM bk-base-${id}\nRUN cat /base\n`,
+      // FROM an image built by an earlier plain docker build, FROM a pulled image tagged in the sandbox, FROM a local
+      // tag that shadows a Docker Hub name (busybox:1.36 has no /base), and FROM the image of sandbox A in sandbox B.
+      "local-base/Dockerfile": `FROM ${ALPINE}\nRUN echo local-base > /base\n`,
+      "local-app/Dockerfile": `FROM bk-mybase-${id}\nRUN cat /base > /app\nCMD ["cat", "/app"]\n`,
+      "local-pulled/Dockerfile": `FROM bk-mybase2-${id}\nRUN cat /etc/alpine-release > /release\nCMD ["cat", "/release"]\n`,
+      "local-shadow/Dockerfile": `FROM busybox:1.36\nRUN cat /base > /shadow\nCMD ["cat", "/shadow"]\n`,
+      "local-other/Dockerfile": `FROM bk-mybase-${id}\nRUN true\n`,
+      // A step of sandbox B asks the local registry of sandbox A: refused (only the builder of A).
+      "local-reach/Dockerfile": [
+        `FROM ${ALPINE}`,
+        "ARG REGISTRY",
+        `RUN if wget -q -T 10 -O /out "http://$REGISTRY/v2/library/bk-mybase-${id}/manifests/latest" 2>/err; then echo "served: $(cat /out)"; else echo "refused: $(cat /err)"; fi`,
+        "",
+      ].join("\n"),
       "egress-allowed/Dockerfile": `FROM ${ALPINE}\nRUN apk add --no-cache curl >/dev/null && curl --version | head -1\n`,
       "egress-refused/Dockerfile": `FROM ${ALPINE}\nRUN wget -q -T 20 -O- http://example.com/\n`,
       "egress-direct/Dockerfile": `FROM ${ALPINE}\nRUN env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY wget -q -T 20 -O- http://93.184.215.14/\n`,
@@ -347,9 +370,37 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const exec = await docker("a", ["compose", "-p", "bk", "exec", "-T", "app", "cat", "/app"], compose);
     expect(exec.out, `${exec.code} ${exec.err}`).toBe("from-base");
     expect((await docker("a", ["compose", "-p", "bk", "ps", "--format", "{{.Service}}"], compose)).out.split("\n").sort()).toEqual(["app", "base"]);
-    // With no named context, FROM an image of the engine does not resolve: the builder reads registries, not the engine.
-    const local = await docker("a", ["build", "-t", `bk-local-${id}`, "."], join(dir, "local-from"));
-    expect(local.code).not.toBe(0);
+    // With no named context, FROM the image of the service resolves too: the local registry of the sandbox.
+    const local = await docker("a", ["build", "--progress", "plain", "-t", `bk-local-${id}`, "."], join(dir, "local-from"));
+    expect(local.code, local.err).toBe(0);
+    expect(local.err).toContain("from-base");
+  }, 600_000);
+
+  test("FROM an image of the sandbox (the local registry): a build tag, a pulled and tagged image, a tag that shadows Docker Hub", async () => {
+    // Two plain builds: the second is FROM the tag of the first.
+    const base = await docker("a", ["build", "-t", `bk-mybase-${id}`, "."], join(dir, "local-base"));
+    expect(base.code, base.err).toBe(0);
+    const app = await docker("a", ["build", "--progress", "plain", "-t", `bk-myapp-${id}`, "."], join(dir, "local-app"));
+    console.log(`the build FROM bk-mybase-${id} (sandbox A):\n${app.err.split("\n").filter((line) => /FROM|load metadata|resolve/.test(line)).join("\n")}`);
+    expect(app.code, app.err).toBe(0);
+    expect((await docker("a", ["run", "--rm", `bk-myapp-${id}`])).out).toBe("local-base");
+    // A pulled image, tagged in the sandbox.
+    expect((await docker("a", ["pull", ALPINE])).code).toBe(0);
+    expect((await docker("a", ["tag", ALPINE, `bk-mybase2-${id}`])).code).toBe(0);
+    const pulled = await docker("a", ["build", "-t", `bk-pulled-${id}`, "."], join(dir, "local-pulled"));
+    expect(pulled.code, pulled.err).toBe(0);
+    expect((await docker("a", ["run", "--rm", `bk-pulled-${id}`])).out).toMatch(/^3\.22\./);
+    // A local tag with the name of a Docker Hub image wins over Docker Hub (busybox:1.36 there has no /base).
+    expect((await docker("a", ["tag", `bk-mybase-${id}`, "busybox:1.36"])).code).toBe(0);
+    const shadow = await docker("a", ["build", "-t", `bk-shadow-${id}`, "."], join(dir, "local-shadow"));
+    expect(shadow.code, shadow.err).toBe(0);
+    expect((await docker("a", ["run", "--rm", `bk-shadow-${id}`])).out).toBe("local-base");
+    // The engine has these names only in the namespace of sandbox A.
+    expect((await engine(["image", "inspect", `sand.invalid/${sandboxA}/busybox:1.36`])).code).toBe(0);
+    // The builder asks the local registry of its sandbox first (the configuration file that the broker put there).
+    const config = await engine(["exec", builderName(sandboxA), "cat", "/etc/sand-buildkitd.toml"]);
+    console.log(`the configuration of buildkitd (sandbox A):\n${config.out}`);
+    expect(config.out).toContain(`[registry."docker.io"]\n  mirrors = ["${registries[sandboxA]}"]`);
   }, 600_000);
 
   test("the egress of the steps: the proxy lets out an allowed host, refuses another, and there is no direct way", async () => {
@@ -419,6 +470,22 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(ids[0]).not.toBe(ids[1]);
     // Sandbox A does not see the image of sandbox B.
     expect((await docker("a", ["image", "inspect", `bk-plain-${id}`])).code).not.toBe(0);
+  }, 600_000);
+
+  test("another sandbox: FROM an image of sandbox A does not resolve, and the local registry of A refuses it", async () => {
+    // The local registry of B does not have the name; the builder goes on to Docker Hub, which does not have it either.
+    const other = await docker("b", ["build", "--progress", "plain", "."], join(dir, "local-other"));
+    console.log(`the build FROM bk-mybase-${id} in sandbox B:\n${other.err.split("\n").slice(-6).join("\n")}`);
+    expect(other.code).not.toBe(0);
+    expect(other.err).toContain(`bk-mybase-${id}`);
+    expect(other.err).toMatch(/pull access denied|not found/);
+    // A step of sandbox B that asks the local registry of A: 403 (the address is not the builder of A), or no route.
+    const reach = await docker("b", ["build", "--progress", "plain", "--no-cache", "--build-arg", `REGISTRY=${registries[sandboxA]}`, "."], join(dir, "local-reach"));
+    console.log(`a step of sandbox B to the local registry of sandbox A:\n${reach.err.split("\n").filter((line) => /served|refused/.test(line)).join("\n")}`);
+    expect(reach.code, reach.err).toBe(0);
+    // The output lines of the step ("#5 0.040 refused: ..."), not the echo of the RUN command.
+    expect(reach.err).toMatch(/#\d+ [\d.]+ refused: .*(403 Forbidden|refused|timed out|unreachable)/);
+    expect(reach.err).not.toMatch(/#\d+ [\d.]+ served: /);
   }, 600_000);
 
   test("a # syntax= frontend and RUN --network=none: a new network namespace with only the loopback device", async () => {

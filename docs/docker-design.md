@@ -1494,9 +1494,10 @@ builds `FROM` it, because a run and a classic build use a local image before the
 - `docker load` is refused (an archive names its own images); a push of an image of the namespace is refused (its
   name in the registry would be a shared name).
 
-Limits: a classic build resolves `FROM` in the engine, so `FROM <an image built in this sandbox>` finds the shared
-name (or pulls it), not the image of the namespace; use a multi-stage Dockerfile, or `FROM
-sand.invalid/<sandbox>/<name>`. Images stay readable by each sandbox (a pull cache): the namespace stops writes, not
+Limits: a classic build (`DOCKER_BUILDKIT=0`) resolves `FROM` in the engine, so `FROM <an image built in this
+sandbox>` finds the shared name (or pulls it), not the image of the namespace; use a multi-stage Dockerfile, or `FROM
+sand.invalid/<sandbox>/<name>`. A BuildKit build (the default) resolves it through the local registry of the sandbox
+("The local registry of the sandbox"). Images stay readable by each sandbox (a pull cache): the namespace stops writes, not
 reads. Until each broker on a shared engine runs recipe 25, an older broker still writes shared names.
 
 ### BuildKit, the build cache, network create, volumes
@@ -1757,6 +1758,85 @@ Hub. A public Docker Hub feed with `default: true` opens them (docs/package-feed
 Dockerfile with no `# syntax=` line (the built-in frontend has the heredocs, `COPY --link` and the `RUN --mount`
 kinds).
 
+### The local registry of the sandbox
+
+`docker build -t mybase -f Dockerfile.base .` and then a build with `FROM mybase` work as on a laptop (since recipe 30).
+Before, the builder (a remote buildkitd) did not read the images of the engine and looked for
+`docker.io/library/mybase`.
+
+**Design: a read-only registry served by the broker** (`src/docker-broker/registry.ts`), from the images of the
+engine in the namespace of the sandbox, that the builder asks first:
+
+- **The builder configuration.** The broker puts `/etc/sand-buildkitd.toml` in the builder before its start
+  (`--config`), with the local registry (plain HTTP) as the first mirror of each host of `REGISTRY_MIRRORS`
+  (`src/docker-broker/builder.ts`): `docker.io`, `ghcr.io`, `mcr.microsoft.com`, `quay.io`, `gcr.io`,
+  `public.ecr.aws`, `registry.k8s.io`, `localhost` and `localhost:5000`. buildkitd asks the mirror, then the host of
+  the name: a 404 of the mirror (or no answer) goes on to the host. So the order is the one of a laptop: a local image
+  with that name wins; else the registry of the name (Docker Hub, MCR, a feed through the egress proxy). The ACR
+  `buildkitMirror` is not in this order: it is the image of the builder itself, which the engine pulls (or the
+  preloaded archive), not a `FROM` image.
+- **The names.** buildkitd adds the query parameter `ns=<host>` to each request to a mirror. The registry resolves
+  `<ns>/<name>:<tag>` to `sand.invalid/<sandbox>/<name>:<tag>` with the rules of "Image names" (`myorg/app:1` on
+  docker.io is `sand.invalid/<id>/myorg/app:1`, `ghcr.io/x/y:dev` is `sand.invalid/<id>/ghcr.io/x/y:dev`,
+  `localhost:5000/app` is `sand.invalid/<id>/localhost__5000/app`), and answers only when the engine has that exact
+  tag (`isOwnImage`). Thus each name that `docker build -t`, `docker tag`, `docker load`, `docker commit` or Compose
+  wrote in the sandbox is there at once, with no push: the registry reads the engine at each manifest request.
+- **The content.** At the first request for an image ID, one `docker save` of it (`GET /images/{id}/get`, an OCI
+  layout since Docker Engine 25, from the classic and from the containerd image store) goes into a cache folder:
+  each blob is checked against its digest and kept as `blobs/sha256/<hex>`; then the registry serves the manifest of
+  `index.json`, and each blob of that image (a `Range` too). The next requests and builds read the cache, not the
+  engine: a save is per image ID, not per request. The cache has a cap (`SAND_BROKER_REGISTRY_CACHE_MB`, 8 GB by
+  default; the least recently used images go first), and a new start of the broker empties it. Docker backend: the
+  socket volume of the placement (`/sand-socket/registry`; the agent's containers mount only the socket file of that
+  volume). Azure: the state folder of the Docker host (`/run/sand-docker/registry`).
+- **Where it listens.** Docker backend: in the broker container (its only network is the sandbox network), port 5000;
+  the builder reaches it at `sand-docker:5000` (`sand-docker` is already in `NO_PROXY`). Azure Docker host: the broker
+  is a program of the Docker host; the registry listens on the gateway address of the sandbox network (the bridge of
+  the Docker host), port 5000, and the builder uses that address. The broker adds the host to `NO_PROXY` and
+  `no_proxy` of the builder when the sandbox has a proxy, so buildkitd reaches it directly.
+
+Why not a registry container (the fallback of the decision): a `registry` image per sandbox would need a pinned and
+preloaded image, a push after each build, tag and load (a copy of each image, and a classic engine push from the
+engine host, which cannot reach a container on an internal sandbox network), and its own lifecycle. The facade has
+no extra container, no push, no pull in mode `deny`, and is always in sync with `docker images`.
+
+**Isolation.**
+
+- Only the builder of the sandbox: the registry answers 403 to each address that is not the address of the container
+  `sand-builder-<sandbox>` (with the label `sand.builder=<sandbox>`) on the sandbox network, read from the engine. On
+  the Docker backend the registry is on the sandbox network only; on Azure each Docker host is of one sandbox, and the
+  address check also refuses another container or a peer of the Docker host. The address cannot be forged: an answer
+  goes to the real owner of the address.
+- Only the namespace of the sandbox: a tag resolves only to `sand.invalid/<this sandbox>/...`; a host or path under
+  `.invalid`, a shared name (a pull of any sandbox) and a name of another sandbox get 404. A manifest or blob by digest
+  is served only when it is in the cache of this broker, which has only images of this namespace. So sandbox B never
+  reads an image of sandbox A: its builder asks its own registry, which looks only in namespace B, and the registry of A
+  refuses B's address. A `FROM <a tag of A>` in B gets the answer of Docker Hub (`failed to resolve source metadata
+  for docker.io/library/<name>:latest: ... not found`, or `pull access denied`), as on a laptop with no such image.
+- No new way out: the registry is read-only (GET and HEAD; each other method gets 405) and reads only the engine; it
+  makes no request to the network. A `RUN` step shares the network of buildkitd, so it can read the images of its own
+  sandbox there, which the agent can read anyway (`docker save`).
+- The shared names stay out on purpose: a pulled `alpine` is a cache of the registry, and `FROM alpine` reads the
+  registry as before (with the egress `deny` it needs a feed, as `docker pull`). To build from a pulled image with no
+  registry, tag it: `docker tag alpine mybase` and `FROM mybase`.
+
+**Behaviour.**
+
+- `--pull`: buildkitd resolves the name again, and the mirror still comes first, so a local image still wins (a laptop
+  with the `docker` driver skips local images with `--pull`). To read the registry, remove the local tag
+  (`docker rmi mybase`) or use another name.
+- `--no-cache`: the steps run again; `FROM` resolves as without it (the local image wins). A re-tag is seen at the next
+  build: the registry reads the engine at each manifest request.
+- A digest (`FROM mybase@sha256:...`): served from the cache when the registry has served that image; else the
+  registry of the name.
+- Covered names: each name on a host of `REGISTRY_MIRRORS` (the short Docker Hub names first). Not covered: other hosts
+  (`myregistry.example.com/app`, `localhost:5001/app`, a feed host): buildkitd.toml has no wildcard host, so a mirror
+  is per host. Use a short name or a covered host for a local image, or a named context.
+- Existing builders: the settings hash of the builder counts the configuration file, the `--config` flag and
+  `NO_PROXY`, so each builder is made again once at its next build; its cache volume stays.
+- With no `SAND_BROKER_REGISTRY_LISTEN` (an older control plane or Docker backend), or when the registry cannot start
+  (the broker logs `no local registry`), the builder has no mirror and the builds work as before.
+
 ### Errors of the builder
 
 buildx (remote driver, `docker-container://sand-builder`) reaches the builder with
@@ -1795,7 +1875,11 @@ services (one `FROM` the other through `additional_contexts`), the egress of the
 no direct way), the authority (pulls and a step), the refusals, and that sandbox B cannot reach the builder or the
 images of sandbox A. Since recipe 29 also a `# syntax=` frontend with `RUN --network=none`, the `sand:` message of a
 builder that cannot run (sandbox C), and the preloaded image (sandbox D: the archive of the stage `buildkit-image`,
-loaded and run with no pull; `docker images` does not list it).
+loaded and run with no pull; `docker images` does not list it). Since recipe 30 also the local registry (each broker
+serves it on the gateway of its network, as the Azure Docker host does): two plain builds, the second `FROM` the tag
+of the first; `docker pull` and `docker tag` of alpine, then `FROM` the tag; a local `busybox:1.36` that wins over
+Docker Hub; the Compose `FROM` with and without `additional_contexts`; and in sandbox B, `FROM` a tag of A fails with
+the answer of Docker Hub, and a step of B that asks the registry of A is refused.
 
 ### Refused
 
@@ -1824,10 +1908,10 @@ loaded and run with no pull; `docker images` does not list it).
 
 ### Limits
 
-- `FROM <an image built in this sandbox>` does not resolve with a remote builder (buildkitd does not read the engine
-  images). Use a multi-stage Dockerfile, or a named build context from the other build: with Compose,
-  `additional_contexts: { base: "service:base" }` in the service that has `FROM base` (checked in CI); with bake,
-  `contexts = { base = "target:base" }`. A registry works too.
+- `FROM <an image built in this sandbox>` resolves through the local registry of the sandbox since recipe 30 ("The
+  local registry of the sandbox"), for the names on the hosts of `REGISTRY_MIRRORS`. Other hosts, and a shared
+  (pulled) name with no tag of the sandbox, are read from their registry. A named build context still works (Compose
+  `additional_contexts: { base: "service:base" }`, bake `contexts = { base = "target:base" }`).
 - A loaded image has no `sand.broker` label: `docker image prune` (label filter) does not remove it; `docker rmi`
   does. A label on load would change the config of the image, thus the digests of the config, the manifest and the
   index, in the stream of the load: not a small change, left for later.
@@ -1849,4 +1933,5 @@ loaded and run with no pull; `docker images` does not list it).
    a port accepts no service token, so the design uses no port.)
 2. Workspace binds on Azure: refused in slice 4. A sync of the workspace to the Docker host can come later.
 3. The cost of the Docker host sandbox, and its idle time.
-4. The images cache: shared on the Docker backend (the host engine). A private registry mirror can come later.
+4. The images cache: shared on the Docker backend (the host engine). A private registry mirror for pulls can come
+   later (the local registry of the sandbox serves only the images of its namespace).
