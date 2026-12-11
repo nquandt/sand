@@ -9,6 +9,8 @@ import { authorityOf, CERT_BACKDATE_SECONDS, egressAllows, findRule, outgoing, p
 /** The local egress proxy of a Docker sandbox with the credentials outside (src/proxy/proxy.ts). */
 
 const HEADERS = { host: "x-sand-original-host", target: "x-sand-original-target" };
+/** The body of a manifest of the test registry. */
+const MANIFEST = JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [] });
 
 function rulesFor(control: string, port: number): RulesFile {
   return {
@@ -125,6 +127,10 @@ beforeEach(async () => {
         });
         return new Response(body, { headers: { "content-type": "text/event-stream" } });
       }
+      if (url.pathname === "/v2/library/alpine/manifests/sha256:abc") {
+        // A registry manifest: a HEAD gets the headers of the GET (Bun.serve sends the length and no body).
+        return new Response(MANIFEST, { headers: { "content-type": "application/vnd.oci.image.index.v1+json", "docker-content-digest": "sha256:abc" } });
+      }
       return new Response(`ok ${url.pathname}`);
     },
   });
@@ -235,6 +241,29 @@ test("an HTTPS request through CONNECT gets the rules, with a certificate of the
   expect(seen[0]!.headers["x-sand-original-host"]).toBe("secure.test");
   expect(seen[0]!.headers["x-sand-original-target"]).toBe("/subscriptions?x=1");
   expect(seen[0]!.headers.authorization).toBe("Bearer sbt_test");
+});
+
+test("a HEAD through CONNECT keeps the length, the type and the digest of the upstream; a GET gets the body", async () => {
+  if (Bun.spawnSync(["openssl", "version"]).exitCode !== 0) return;
+  proxy.ensureAuthority();
+  // The proxy reads registry.test (a rule, as for a Docker feed with credentials) and sends it to the upstream.
+  const rules: RulesFile = {
+    forwardHeaders: HEADERS,
+    rules: [{ host: "registry.test", scheme: "https", headers: { authorization: "Bearer sbt_test" }, forward: { host: `127.0.0.1:${upstream.port}`, scheme: "http", path: "/v2/library/alpine/manifests/sha256:abc" } }],
+  };
+  writeFileSync(join(dir, "rules.json"), JSON.stringify(rules));
+  const through = { proxy: `http://127.0.0.1:${proxyPort}`, tls: { ca: readFileSync(join(dir, "ca.crt"), "utf8") } };
+  const url = "https://registry.test/v2/library/alpine/manifests/sha256:abc";
+  const head = await fetch(url, { method: "HEAD", ...through } as RequestInit);
+  expect(head.status).toBe(200);
+  expect(head.headers.get("content-length")).toBe(String(MANIFEST.length));
+  expect(head.headers.get("content-type")).toBe("application/vnd.oci.image.index.v1+json");
+  expect(head.headers.get("docker-content-digest")).toBe("sha256:abc");
+  // The length is that of the body with no encoding.
+  expect(seen[0]!.headers["accept-encoding"]).toBe("identity");
+  const get = await fetch(url, through as RequestInit);
+  expect(get.headers.get("docker-content-digest")).toBe("sha256:abc");
+  expect(await get.text()).toBe(MANIFEST);
 });
 
 /** Rules with a control path to the test upstream: the same paths as the rules of the control plane. */
