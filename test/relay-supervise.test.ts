@@ -100,7 +100,7 @@ describe("the relay supervisor", () => {
     expect(result.at).toBe(60);
   });
 
-  test("iroh-relay that ends by itself is a failure: the container exits non-zero for a restart", async () => {
+  test("the relay that ends by itself is a failure: the container exits non-zero for a restart", async () => {
     const result = await supervise({ idle: 1_000_000, check: 15, tables: { 0: table() }, relayExit: 0 });
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("ended by itself");
@@ -109,7 +109,7 @@ describe("the relay supervisor", () => {
   });
 
   // A stop of the container group sends SIGTERM to the supervisor (PID 1). Windows has no such signal for sh.
-  test.skipIf(process.platform === "win32")("SIGTERM goes to iroh-relay, and the supervisor exits 0", async () => {
+  test.skipIf(process.platform === "win32")("SIGTERM goes to the relay, and the supervisor exits 0", async () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-supervise-"));
     dirs.push(dir);
     const log = join(dir, "relay.log");

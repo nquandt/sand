@@ -190,6 +190,8 @@ const REFRESH_INTERVAL_MS = 60 * 1000;
 const AUTO_RETIRE_INTERVAL_MS = 15 * 60 * 1000;
 /** The interval of the check for Docker hosts with no use (SAND_DOCKER_HOST_IDLE_MINUTES). */
 const DOCKER_SWEEP_MS = 60 * 1000;
+/** The time between two renewals of the egress tickets (each renews what ends within 2 hours). */
+const EGRESS_RENEW_INTERVAL_MS = 60 * 1000;
 
 /** SAND_AUTO_RETIRE_HOURS: a number of hours, 0 or more. Not set: the default of the service. */
 export function autoRetireHours(value: string | undefined): number | undefined {
@@ -520,6 +522,14 @@ export async function serve(
     if (handoff && handoff.role !== "writer") return;
     void service.sweepDockerHosts();
   }, DOCKER_SWEEP_MS);
+  // Renew the egress tickets in the rules of the running sandboxes and Docker hosts before they end
+  // (src/control/egress-ticket.ts). Only the writer: a renewal changes the records.
+  const renewTimer = setInterval(() => {
+    if (handoff && handoff.role !== "writer") return;
+    void service.renewEgressTickets().catch((error: unknown) =>
+      console.error(`egress tickets: the renewal failed: ${error instanceof Error ? error.message : "unknown error"}`),
+    );
+  }, EGRESS_RENEW_INTERVAL_MS);
   // The real state of the relay at the start (a relay left running by the copy before this one stops).
   if (!handoff || handoff.role === "writer") void service.relayLife?.sweep();
 
@@ -554,6 +564,7 @@ export async function serve(
       clearInterval(timer);
       clearInterval(retireTimer);
       clearInterval(dockerTimer);
+      clearInterval(renewTimer);
       service.dockerHosts?.close();
       service.sessions?.stopRecovery();
       await storeOpener?.stop();

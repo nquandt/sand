@@ -6,16 +6,16 @@
  * local `docker buildx`. No ACR Task builds an image (Task vCPU time is billed for each build).
  *
  *   bun scripts/images.ts plan --config <profile>   the names and tags for the workflow, as key=value lines
- *   bun scripts/images.ts relay-context <folder>    the build context of the relay image (the pinned iroh-relay,
- *                                                   checked against its sha256); prints the tag
+ *   bun scripts/images.ts relay-context <folder>    the build context of the relay image (the Dockerfile, the
+ *                                                   supervisor and the source of tools/sand-relay); prints the tag
  */
 
-import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { BUILDKIT_DIGEST, BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { VERSION } from "../src/version.ts";
-import { RELAY_FILES, RELAY_VERSION } from "../tools/sand-iroh/fetch-relay.ts";
-import { parseDeploymentArgs, relayImageTag, RELAY_IMAGE_FILES } from "./deployment-config.ts";
+import { RELAY_VERSION } from "../tools/sand-iroh/fetch-relay.ts";
+import { parseDeploymentArgs, relayImageSource, relayImageTag, RELAY_IMAGE_FILES } from "./deployment-config.ts";
 
 const root = join(import.meta.dir, "..");
 
@@ -41,40 +41,28 @@ export async function checkoutServiceImageTag(): Promise<string> {
   return serviceImageTag({ version: VERSION, commit, tagsAtHead, refType: process.env.GITHUB_REF_TYPE, refName: process.env.GITHUB_REF_NAME });
 }
 
-/** The files of images/relay that make the relay tag, from this checkout. */
+/** The files of the relay build context that make the relay tag (RELAY_IMAGE_FILES), from this checkout. */
 function relayFiles(): Record<string, Buffer> {
-  return Object.fromEntries(RELAY_IMAGE_FILES.map((file) => [file, readFileSync(join(root, "images", "relay", file))]));
+  return Object.fromEntries(RELAY_IMAGE_FILES.map((file) => [file, readFileSync(join(root, relayImageSource(file)))]));
 }
 
-/** The tag of the relay image for this checkout: `<RELAY_VERSION>-<digest of images/relay>` (relayImageTag). */
+/** The tag of the relay image for this checkout: `<RELAY_VERSION>-<digest of its files>` (relayImageTag). */
 export function checkoutRelayImageTag(): string {
   return relayImageTag(RELAY_VERSION, relayFiles());
 }
 
 /**
- * Write the build context of the relay image into `context` (an empty folder): the pinned release binary of n0,
- * checked against its sha256, as `iroh-relay`, and the files of images/relay. The answer is the tag.
+ * Write the build context of the relay image into `context` (an empty folder): images/relay/Dockerfile and
+ * relay-supervise at the root, and the locked source of tools/sand-relay in `sand-relay/` (the Dockerfile builds it).
+ * The answer is the tag. Nothing is downloaded here: the build gets the crates of Cargo.lock.
  */
 export async function writeRelayContext(context: string): Promise<string> {
   const files = relayFiles();
-  const pin = RELAY_FILES["linux-x64"]!;
-  const url = `https://github.com/n0-computer/iroh/releases/download/v${RELAY_VERSION}/${pin.file}`;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`the download of iroh-relay ${RELAY_VERSION} failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const sum = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-  if (sum !== pin.sha256) throw new Error(`iroh-relay ${RELAY_VERSION}: the SHA-256 is ${sum}, not the pin ${pin.sha256} (RELAY_FILES)`);
-  const archive = join(context, pin.file);
-  writeFileSync(archive, bytes);
-  await Bun.$`tar -xzf ${pin.file}`.cwd(context);
-  rmSync(archive);
-  // The binary is at the root of the archive or in one folder.
-  const binary = ["iroh-relay", ...readdirSync(context).map((sub) => join(sub, "iroh-relay"))].map((path) => join(context, path)).find((path) => existsSync(path) && statSync(path).isFile());
-  if (!binary) throw new Error(`${pin.file} has no iroh-relay`);
-  if (binary !== join(context, "iroh-relay")) writeFileSync(join(context, "iroh-relay"), readFileSync(binary));
-  // A copy has the mode 0644; the image runs the binary as it is (images/relay/Dockerfile has no chmod for it).
-  if (process.platform !== "win32") chmodSync(join(context, "iroh-relay"), 0o755);
-  for (const [file, data] of Object.entries(files)) writeFileSync(join(context, file), data);
+  for (const [file, data] of Object.entries(files)) {
+    const folder = dirname(join(context, file));
+    if (!existsSync(folder)) mkdirSync(folder, { recursive: true });
+    writeFileSync(join(context, file), data);
+  }
   return relayImageTag(RELAY_VERSION, files);
 }
 

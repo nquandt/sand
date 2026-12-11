@@ -1,0 +1,4 @@
+# The pinned Rust of sand-relay (the same as tools/sand-iroh). images/relay/Dockerfile builds it in rust:1-alpine.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"

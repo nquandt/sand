@@ -707,7 +707,14 @@ grows to most of the day, the same relay can move to a B1ls or to a Dedicated ho
 
 ### The relay program
 
-**Recommended: n0's `iroh-relay`, a pinned release.** The second POC ran `iroh-relay` 1.6.0 (the release binary
+**Now (0.32.0): `sand-relay`** (`tools/sand-relay`): the server of the `iroh-relay` crate 1.6.0 (pinned in `Cargo.lock`) with
+one change: its access check. It admits a relay grant token of a live grant (see "Authentication") and, during the upgrade
+from 0.31.0, the master secret itself (`SAND_RELAY_LEGACY_TOKEN`, on unless `0`). The settings are those of the
+configuration below (plain HTTP on `SAND_RELAY_BIND`, default `0.0.0.0:80`; no QUIC; metrics on `SAND_RELAY_METRICS`,
+default `0.0.0.0:9090`), and `IROH_RELAY_ACCESS_TOKEN` is the master secret. The image build compiles it (`images/relay/Dockerfile`,
+a `rust:1-alpine` stage; GitHub Actions, no registry task). The text below is the design of the release binary that 0.31.0 ran.
+
+**First: n0's `iroh-relay`, a pinned release.** The second POC ran `iroh-relay` 1.6.0 (the release binary
 `iroh-relay-v1.6.0-x86_64-unknown-linux-musl.tar.gz`, sha256
 `273c04f3d7c1d6367276b6b08c84fc573c519233d3bfd6ae826d4b03e8d61167`, 10.6 MB static, in an `alpine` image) with this
 configuration:
@@ -826,16 +833,27 @@ first `docker ps` through it came 33 to 42 s after the start call. More findings
 
 ### Authentication
 
-- **The relay token.** A secret of the deployment (Key Vault, `relay-token`), given to the relay as
-  `IROH_RELAY_ACCESS_TOKEN` (a secure environment variable) and to the control plane as a secret. It admits a sandbox
-  to the relay, nothing more.
-- **The sandboxes never hold it.** The control plane puts it in `Transform` rules of the egress policy (see "The fixed
+- **The relay secret.** A master secret of the deployment (Key Vault, `relay-token`), given to the relay as
+  `IROH_RELAY_ACCESS_TOKEN` (a secure environment variable) and to the control plane as `SAND_DOCKER_RELAY_TOKEN`. It is
+  in no egress rule since 0.32.0.
+- **The relay grant token.** For each grant the control plane derives a token from the secret:
+  `sr1.<grant ID>.<end in Unix seconds>.<MAC>`, where the MAC is the base64url HMAC-SHA256 with the secret of
+  `sand-relay-grant-v1\n<grant ID>\n<end>` (`src/control/relay-token.ts`; `tools/sand-relay/src/token.rs` checks it; both
+  test the same vector). The end is the end of the egress ticket of the agent sandbox (8 hours), so the token is renewed with the
+  ticket (about every 6 hours; docs/agent-identity.md, "What the egress policy holds") on both sides of the grant: the agent
+  sandbox and its Docker host. The relay keeps no state: it checks the MAC and the end at each connection; a token admits a
+  sandbox to the relay, nothing more. A reader of a policy sees only this token, of use for its grant and until its end.
+- **The old form.** The relay also admits the secret itself, which the rules of 0.31.0 hold, while
+  `SAND_RELAY_LEGACY_TOKEN` is not `0`. Turn it off, and remove the code, in the release after 0.32.0: once 0.32.0 has run 8 hours,
+  each running sandbox has new rules and a stopped one gets them at its start. A secret that could be known: set a new
+  `relay-token` and deploy again.
+- **The sandboxes never hold them.** The control plane puts the grant token in `Transform` rules of the egress policy (see "The fixed
   egress rules").
 - **The grant is the pair of endpoint IDs.** Each sandbox has its own iroh key (made in the sandbox, never sent). The
   control plane records the endpoint ID of each sandbox, and the listener admits only the endpoint IDs of its grants.
   The source IP is not used: the NAT address of a sandbox changes.
-- **Revocation.** The end of a grant removes the rules and restarts the listener without the endpoint ID; the relay
-  token can be rotated with a restart of the relay (a new secure variable).
+- **Revocation.** The end of a grant removes the rules and restarts the listener without the endpoint ID; a grant token
+  ends by itself; the relay secret can be rotated with a restart of the relay (a new secure variable) and a deploy of the control plane.
 - **What a sandbox can still do.** A process in the agent sandbox can use the grant of its own Docker host, as it can
   use `127.0.0.1:2375` today. A container on the Docker host can reach the relay (the rules of the Docker host), but it
   has no key of a granted endpoint. In mode `open`, the NSG limits a sandbox to the relay port in the VNet.
@@ -844,7 +862,7 @@ first `docker ps` through it came 33 to 42 s after the start call. More findings
 
 The relay subnet is a /29: 3 usable addresses (`.4`, `.5`, `.6`). Each sandbox with a grant gets, for each of the 3
 addresses, a `Transform` rule for `http://<address>/relay*` and one for `http://<address>/ping*`, each adding
-`Authorization: Bearer <relay token>` (6 rules). The rules join the rule table of `requestRules` in
+`Authorization: Bearer <relay grant token>` (6 rules). The rules join the rule table of `requestRules` in
 src/control/service.ts (with `/gateway/*`, `/git/*`, `/bridge/*`, `/docker/*`) while the sandbox has a grant.
 `toAzureRule` already accepts `http` on port 80. The addresses come from the subnet setting, so a start of the relay
 changes no rule: this replaces the rule update at each start and the private DNS zone of the first draft. The Docker
@@ -1062,18 +1080,19 @@ slice 3.
   - Every 4 minutes it posts `use` if a connection is open, if there was one since the last post, or if the poll shows
     a port or a name.
   - `SAND_DOCKER_RELAY=0` turns the relay off in the client.
-- **The relay token.** It is not in `sand-iroh` or in the sandbox: the egress proxy adds
+- **The relay token.** (Since 0.32.0 a relay grant token, see "Authentication".) It is not in `sand-iroh` or in the sandbox: the egress proxy adds
   `Authorization: Bearer <token>` (slice 2 adds the rules). The tests use a TCP proxy that adds the header, as the
   rule will.
 - **Tests.**
   - `test/docker-relay.test.ts` tests the settings, the routes in both modes (the fake cloud answers the start script),
     the server behind the relay, and the fallback of the client.
-  - With the binaries it also runs a local `iroh-relay` 1.6.0 (plain HTTP, `shared_token`) behind the header proxy:
-    a round trip, 2 MiB, 8 streams at once, an endpoint that is not allowed, no token (refused), and the whole path
+  - With the binaries it also runs a local relay (since 0.32.0 `sand-relay`, before the release binary of `iroh-relay` 1.6.0)
+    behind the header proxy, which adds a grant token as the rule will:
+    a round trip, 2 MiB, 8 streams at once, an endpoint that is not allowed, no token, an ended token, a token of another
+    grant, end or secret (refused), the secret itself (admitted until `SAND_RELAY_LEGACY_TOKEN=0`), and the whole path
     (control plane, client, `sand-iroh`, relay, `sand-iroh`, `sand-docker-dial serve`).
-  - Those tests skip, and give the reason, when the binaries are missing (CI has no cargo). To get them:
-    `cargo build --release` in `tools/sand-iroh`, and `bun tools/sand-iroh/fetch-relay.ts` (the pinned release of
-    n0, with its sha256 checked).
+  - Those tests skip, and give the reason, when the binaries are missing. To get them: `cargo build --release` in
+    `tools/sand-iroh` and in `tools/sand-relay` (or `SAND_RELAY_BIN`).
   - `cargo test` in `tools/sand-iroh` tests the arguments, the key file and the allow file.
 - **For slices 2 and 3.**
   - The allow file holds the endpoints of the live grants; today there is one, the agent. A grant record replaces
@@ -1112,15 +1131,15 @@ Still behind `SAND_DOCKER_TUNNEL=relay`. In the exec mode the control plane make
   connections of the others, and their clients ask `connect` again. A later `sand-iroh` can close only the
   connections of an endpoint.
 - **The relay rules.** `SAND_DOCKER_RELAY_ADDRESSES` (the private addresses of the relay, comma separated) and
-  `SAND_DOCKER_RELAY_TOKEN` (the `shared_token` of the relay; never logged, in no answer and no audit row) are
+  `SAND_DOCKER_RELAY_TOKEN` (the master secret of the relay; never logged, in no rule, no answer and no audit row) are
   required with `relay`, and the host of `SAND_DOCKER_RELAY_URL` must be one of the addresses (an `http://` URL). For
   each address there are 2 rules: `http://<address>/relay*` and `http://<address>/ping*` with
   `Authorization: Bearer <token>`.
   - The agent sandbox has them in its token rules while it has a live grant. A change of the grants changes the shape
     of the rules, so the existing mechanism gives a new sandbox token and sets the rules (the old token is revoked,
     its children move). The tunnel client reads the token at each request, so this is not seen.
-  - The Docker host gets the relay rules as its only rules (it has no sandbox token). They are set once in a process
-    while it has a grant, and set to none when its last grant ends.
+  - The Docker host gets the relay rules as its only rules (it has no sandbox token). They are set while it has a grant,
+    again when the grant token is due (with the ticket of the agent sandbox, since 0.32.0), and set to none when its last grant ends.
   - Mode `open`: the policy is `defaultAction: Allow` with partial inspection and the Transform rules (as for the token
     rules today); the proxy reads port 80 of a host with a rule, so the header is added there and other traffic passes
     as before. Mode `deny`: the same rules also allow the requests. Mode `allow-list`: as `deny` plus its hosts (tested
@@ -1170,9 +1189,8 @@ relay and sets `SAND_DOCKER_TUNNEL=relay`. Not yet deployed: the first deploy is
     (the name of the VNet connection). The names differ from the first plan above (`SAND_RELAY_ID`,
     `SAND_RELAY_ADDRESSES`): all the relay settings start with `SAND_DOCKER_RELAY_`.
 - **The deploy script** (`scripts/deploy-control.ts`): the secret `relay-token` (32 random bytes, hexadecimal) if it is
-  not there; the image `iroh-relay:<RELAY_VERSION>` once for each version, as the vetted tools (the pinned release of
-  n0 from `tools/sand-iroh/fetch-relay.ts`, checked against its sha256, with `images/relay/Dockerfile` and
-  `images/relay/relay.toml`, built by GitHub Actions (the job `image` of `deploy-poc.yml`) or with `--build local`
+  not there; the image `iroh-relay:<RELAY_VERSION>-<hash of its files>` (since 0.32.0 `sand-relay` compiled from `tools/sand-relay`
+  in `images/relay/Dockerfile`; before, the pinned release of n0 with `images/relay/relay.toml`), built by GitHub Actions (the job `image` of `deploy-poc.yml`) or with `--build local`
   (no ACR Task since the change "images built in GitHub Actions"); a tag that is there is not built again); and the container group
   only when it is not there or has another image (`relayDeployGroup`): a PUT of a container group can restart it, and
   a restart gives it a new address.

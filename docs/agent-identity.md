@@ -108,19 +108,21 @@ How it works:
 1. The control plane makes the Azure sandbox with the inspection mode `Partial` (`Full` if the egress mode is `deny`).
    Then the platform installs the certificate of the proxy in the sandbox. The base image (recipe 3 and later) gives the certificate to Python, Node and Git.
 2. `sand new`, `sand agent` and `sand send` ask for a sandbox token as before (`POST /v1/sandboxes/<id>/token`).
-   The control plane puts the token only into the egress policy of the sandbox (see "The token in the policy" below).
+   The control plane keeps the token for itself and puts an egress ticket into the egress policy of the sandbox
+   (see "What the egress policy holds" and "The token in the policy" below).
    The answer, and thus each file in the sandbox, has the placeholder `outside`.
 3. The policy has these rules for the host of the control plane. Each rule has a path:
-   - `/gateway/*`, `/git/*`, `/bridge/*` and `/relay/*` (the service relay, docs/service-callers.md): the rule sets `Authorization: Bearer <sandbox token>`.
-   - `GET /identity/token`: the rule sets `X-IDENTITY-HEADER: <sandbox token>`.
+   - `/gateway/*`, `/git/*`, `/bridge/*`, `/relay/*` (the service relay, docs/service-callers.md) and `/docker/*`: the rule sets `Authorization: Bearer <egress ticket>`.
+   - `GET /identity/token`: the rule sets `X-IDENTITY-HEADER: <egress ticket>`.
 
-   Thus only the gateway, the Git proxy, the chat bridge, the service relay and the identity endpoint get the real token. A request to a different path
-   of the control plane (for example `/v1/...`) gets no token from the proxy, and thus gets `401`.
+   Thus only the gateway, the Git proxy, the chat bridge, the service relay, the Docker routes and the identity endpoint get the ticket.
+   A request to a different path of the control plane (for example `/v1/...`) gets no ticket from the proxy, and the control plane
+   refuses the ticket there with `401` in any case.
    Since version 0.5.0 the rules have these paths. Before, one rule set both headers on all paths.
    The first token request to a new control plane sets the new rules (`sand agent <name>` or `sand send`).
    The control plane needs an `https://` address for these rules.
 4. With an identity, the policy has one rule for each Azure API host: `management.azure.com` and `graph.microsoft.com`.
-   The rule sends the request to `<control plane>/azure/forward` with the sandbox token.
+   The rule sends the request to `<control plane>/azure/forward` with the egress ticket (as a feed rule sends it to `/feeds/forward`).
    The proxy puts the original host and the original path in the headers `X-Ms-Adc-Original-Host` and `X-Ms-Adc-Original-Target`.
 5. `GET /identity/token` gives a placeholder in the format of a JWT, with `tid`, `appid`, `oid` and `aud`, and with no signature.
    The Azure CLI reads `tid` from it. MSAL needs only `access_token` and `expires_on`. The placeholder has no permission.
@@ -130,15 +132,56 @@ How it works:
 The forward path sends a request only to a host of its table. It removes the credentials of the sandbox and the headers of the proxies from the request.
 The audit log gets `identity.token` (with `via: forward`) for each new access token, and `azure.write` for each request that is not a read (the method, the host and the path, with no query).
 
+### What the egress policy holds
+
+Since version 0.32.0 the policy holds an egress ticket, not the sandbox token. A reader of the policy (a role on the
+sandbox resource, or `aca sandbox list -o json`) sees the ticket, and, with a Docker grant, the relay grant tokens
+(docs/docker-design.md, "Authentication"). The sandbox token (`sbt_...`) stays in the control plane.
+
+The ticket is `sbe_` and a value sealed with the seal key of the deployment (AES-GCM, the purpose `egress-ticket`; `src/control/egress-ticket.ts`). It holds:
+
+| Field | Value |
+|---|---|
+| `u`, `s` | The owner and the sandbox ID. |
+| `r`, `g` | The placement: its reference and its generation. |
+| `h` | A hash of the shape of the rules (no secret in it). |
+| `t` | The hash of the sandbox token record that the control plane made for these rules. |
+| `p` | `egress`. |
+| `x` | The end: 8 hours after it was made. |
+
+The control plane accepts the ticket only on the paths of the rules: `/gateway`, `/git`, `/bridge`, `/relay`, `/docker` (each with its sub paths),
+`GET /identity/token`, `/azure/forward` and `/feeds/forward`. It refuses it with `401` on `/v1` (also `GET /v1/me`), on each path that makes a token,
+after its end, when the placement or its generation of the sandbox is not the one of the ticket, when the token record `t` is revoked or is not the
+one of the rules now, and when a byte of it is changed. A valid ticket is the same caller as the sandbox token: the same owner, sandbox, identity and grants.
+It never makes a child token.
+
+Why 8 hours: a copy of a ticket (for example from the output of `aca sandbox list -o json` in a log) is of use for at most 8 hours, and only on the
+paths of the rules, while each running sandbox needs only 4 rule changes a day. A shorter end gives more rule changes (each one is a write of the
+policy and 4 seconds of wait); a longer end keeps a copy of use for longer.
+
+The renewal: every 60 seconds the writer of the control plane looks for the running cloud sandboxes whose ticket ends in 2 hours or less (thus at
+about 6 hours), at most 10 at a time, and sets their rules again with a new ticket through the usual rule change below (the old token record is revoked
+4 seconds later). A failed change is tried again after 2 minutes. A token request of the sandbox (`sand agent`, `sand send`) also renews a ticket that is due.
+A stopped or held sandbox gets no renewal: its ticket ends. Its start (`sand start`, a resume) sets the rules with a fresh ticket before the sandbox runs.
+The Docker host of a grant gets its relay rules again with the agent sandbox (docs/docker-design.md).
+
+The cost: about 4 rule changes for each running cloud sandbox a day. Each change is one read and one write of the egress policy on the data plane of the
+sandbox group (no ARM deployment, no charge of its own), and 4 seconds of wait in the background. A sandbox with a Docker grant adds the same for its Docker host.
+
+The rules of 0.31.0 and before hold the sandbox token itself. Such a token keeps working until the next rule change of its sandbox: the first sweep after
+the upgrade makes that change for each running sandbox (the reason `upgrade`), and a stopped sandbox gets it at its start. The change revokes the old token
+as usual. A token that could be known (for example from a log) is revoked at once with `sand agent <name> --new-token`.
+
 ### The token in the policy
 
-The control plane records which token is in the policy, for which placement (the reference and the generation), and for which rules.
-It keeps only the hash of the token. A token request makes a new token and a new policy only in these cases:
+The control plane records which token record is behind the ticket in the policy, for which placement (the reference and the generation), for which rules,
+and the end of the ticket. It keeps only the hash of the token. A token request makes a new token and a new policy only in these cases:
 
 - No token is in the policy of the current placement. For example a new sandbox, or a new placement after `sand move` or a recreate.
 - The rules must change. For example the sandbox got an identity, or the address of the control plane changed.
 - The token in the policy is not valid. For example after a revoke.
 - The engineer asks for a fresh token: `sand agent <name> --new-token`.
+- The ticket ends in 2 hours or less, or the policy holds the sandbox token itself (the rules of 0.31.0 and before).
 
 In all other cases the policy and the token stay, and the answer comes at once.
 
@@ -172,7 +215,8 @@ The limits:
   and Azure requests through the forward path, with the permissions of the identity.
 - On `/v1`, a sandbox with the credentials outside can only use `GET /v1/me`. The control plane refuses all other `/v1` paths for it with `403`.
   Thus a request that gets the token on a different path also gets no child token and no data of the engineer.
-- A reader of the Azure sandbox resource can read the policy, and thus the sandbox token. Give the role on the sandbox group only to the control plane and to the operators.
+- A reader of the Azure sandbox resource can read the policy, and thus the egress ticket (for at most 8 hours, and only on the paths of the rules) and the relay grant tokens.
+  It cannot read the sandbox token or the relay secret. Give the role on the sandbox group only to the control plane and to the operators.
 - Only the Azure API hosts of the table get the access token. A program that asks the identity endpoint for a different resource (for example Key Vault) gets a placeholder that the resource refuses.
 - A cloud sandbox cannot make a child token for a delegated sandbox (see above). A sandbox with the credentials inside
   can make one only for a new sandbox ID: an ID that has a record of a different sandbox gets `403`.

@@ -20,12 +20,30 @@ The usual command.
 
 ## After the deploy
 
-Nothing.
+Nothing to do. Security: the egress policies of 0.31.0 and before hold the sandbox token (`sbt_...`), and with a Docker
+grant the relay secret, in plain text. From this version they hold an egress ticket of 8 hours and relay grant tokens
+(docs/agent-identity.md, "What the egress policy holds"). The control plane replaces the old rules by itself: in the first
+minutes after the deploy for the running sandboxes (at most 10 a minute), and at the next start for a stopped one. The
+replaced token is revoked 4 seconds after the change. The old token keeps working until then.
+
+A token that could be known already (a policy in a log, `aca sandbox list -o json`) is valid until that change. To revoke
+it at once: `sand agent <name> --new-token` (or a fresh sandbox). The relay secret (`relay-token`) of the old rules stays
+the master of the relay: to make a known one useless, set a new secret in the Key Vault and deploy again (the relay and the
+control plane get the new value; the grant tokens are made again at the next rule change).
+
+The relay image is new (`sand-relay`, built from `tools/sand-relay`). It accepts the grant tokens and, during the upgrade,
+also the secret itself (the rules of 0.31.0). The old form can be turned off (`SAND_RELAY_LEGACY_TOKEN=0` on the relay)
+and removed in the release after this one, when this version has run for 8 hours or more: by then each running sandbox
+has new rules, and a stopped one gets them at its start.
 
 ## Checks
 
 - `GET /v1/version` gives the new version.
+- `aca sandbox list --query "[].{name:name}" -o table` only (never `-o json`). After 10 minutes the audit log has
+  `sandbox.token` rows with `rules: set` and `reason: upgrade`, and a cloud sandbox still reaches the gateway, Git and Docker.
 
 ## Rollback
 
-A deploy of 0.31.0 is possible.
+A deploy of 0.31.0 is possible. 0.31.0 does not know the egress tickets: the requests of a cloud sandbox whose policy
+holds a ticket get `401` until `sand agent <name> --new-token` sets the sandbox token into its policy again (the same for
+the relay grant tokens after the relay of 0.31.0 runs again).

@@ -118,6 +118,11 @@ export interface RulesRecord {
   generation: number;
   /** A hash of the rules with no token. A different value means that the rules must change. */
   shape: string;
+  /**
+   * The end of the egress ticket in the rules (ISO time; src/control/egress-ticket.ts). Not there: rules of 0.31 or
+   * before, which hold the sandbox token itself, or the rules of a local proxy.
+   */
+  expiresAt?: string;
 }
 
 /** A placement on the cloud backend of the control plane. */
@@ -335,6 +340,11 @@ export interface Store {
   setSandboxLabels(userId: string, sandboxId: string, labels: Record<string, string>): Promise<boolean>;
   /** Record the token in the request rules of a sandbox (see RulesRecord). Null: no token is in the rules. */
   setSandboxRules(userId: string, sandboxId: string, rules: RulesRecord | null): Promise<void>;
+  /**
+   * The running sandboxes of the backend `backend` whose rules of the cloud backend need a new egress ticket: the ticket
+   * ends at `before` or earlier, or the rules have none (rules of 0.31 or before). The earliest end first, at most `limit`.
+   */
+  dueSandboxRules(backend: string, before: string, limit: number): Promise<{ userId: string; sandboxId: string }[]>;
 
   /**
    * Add a row to the activity timeline of a sandbox, and remove the rows older than the last MAX_ACTIVITY_ROWS.
@@ -888,6 +898,19 @@ export class SqliteStore implements Store {
     (await this.source.write())
       .query("UPDATE sandboxes SET rules = ? WHERE user_id = ? AND sandbox_id = ?")
       .run(rules ? JSON.stringify(rules) : null, userId, sandboxId);
+  }
+
+  async dueSandboxRules(backend: string, before: string, limit: number): Promise<{ userId: string; sandboxId: string }[]> {
+    // Rules with no end time come first (COALESCE ''): the move away from the sandbox token in a policy.
+    return this.source.read()
+      .query<{ user_id: string; sandbox_id: string }, [string, string, number]>(
+        "SELECT user_id, sandbox_id FROM sandboxes WHERE backend = ? AND state = 'running' AND rules IS NOT NULL " +
+          "AND json_extract(rules, '$.ref') <> 'local' " +
+          "AND COALESCE(json_extract(rules, '$.expiresAt'), '') <= ? " +
+          "ORDER BY COALESCE(json_extract(rules, '$.expiresAt'), ''), user_id, sandbox_id LIMIT ?",
+      )
+      .all(backend, before, limit)
+      .map((row) => ({ userId: row.user_id, sandboxId: row.sandbox_id }));
   }
 
   async addActivity(entry: ActivityInput): Promise<number> {

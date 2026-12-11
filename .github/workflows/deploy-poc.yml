@@ -142,7 +142,7 @@ jobs:
           tags: ${{ steps.plan.outputs.registry }}.azurecr.io/sand-control:${{ steps.plan.outputs.control_tag }}
           cache-from: type=gha,scope=sand-control
           cache-to: type=gha,mode=max,scope=sand-control
-      # The pinned iroh-relay of n0, checked against its sha256, with the files of images/relay (scripts/images.ts).
+      # sand-relay (the locked source of tools/sand-relay) with the files of images/relay (scripts/images.ts).
       - name: Relay build context
         id: relay
         if: steps.registry.outputs.relay == 'true'

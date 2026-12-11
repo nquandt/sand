@@ -413,12 +413,12 @@ describe("the agent host", () => {
     expect(bound.body.error.code).toBe("identity_hosted");
     expect((await call("POST", "/v1/sandboxes", alice, { name: "cloud-mine", identity: "supply-dev" })).body.error.code).toBe("identity_hosted");
     expect((await call("PUT", "/v1/sandboxes/sbx_free", alice, { name: "free", backend: "azure", location: "x", state: "running", identity: "person-dev" })).status).toBe(403);
-    // The sandbox token of the agent sandbox: no token, exec, terminal, file or person path.
+    // The egress ticket of the agent sandbox: no token, exec, terminal, file or person path (no path of "/v1": 401).
     for (const [method, path] of [
       ["POST", `/v1/sandboxes/${sandboxId}/token`], ["POST", "/v1/sandboxes/sbx_child/token"], ["GET", "/v1/sandboxes"], ["GET", "/v1/sessions"],
       ["POST", `/v1/sandboxes/${sandboxId}/exec`], ["POST", `/v1/sandboxes/${sandboxId}/terminal`], ["GET", "/v1/logins"],
     ] as const) {
-      expect([path, (await call(method, path, token, method === "POST" ? {} : undefined)).status]).toEqual([path, 403]);
+      expect([path, (await call(method, path, token, method === "POST" ? {} : undefined)).status]).toEqual([path, 401]);
     }
     // A host gets no token, exec, terminal or file path either.
     const host = await appToken(HOST);
@@ -467,12 +467,11 @@ describe("the agent host", () => {
     expect((await identityToken()).status).toBe(200);
     expect((await relay()).status).toBe(200);
     expect(tokenRequests).toEqual(["supply-dev api://upstream"]);
-    expect((await call("GET", "/v1/me", token)).status).toBe(200);
+    expect((await call("GET", "/v1/me", token)).status).toBe(401);
 
     // The configuration of the host changes: supply-dev is no longer in its list.
     host.agentHost!.identities.splice(0, host.agentHost!.identities.length, "platform-dev");
     expect((await identityToken()).status).toBe(403);
-    expect((await call("GET", "/v1/me", token)).status).toBe(403);
     expect((await relay()).status).toBe(403);
     expect(tokenRequests).toHaveLength(1);
     expect((await call("POST", `/v1/sessions/${sessionId}/prompts`, app, { clientRequestId: "late-request", content: "late" }, as(`user:${ALICE}`))).status).toBe(403);
@@ -505,7 +504,7 @@ describe("no person path for an agent owner (docs/agent-host.md, section 3)", ()
     const { db, call, make } = await setup();
     const { token } = await make();
     // The agent owner is in no admission list, and the sandbox works.
-    expect((await call("GET", "/v1/me", token)).body.user.id).toBe(OWNER);
+    expect((await call("POST", "/relay/switchboard/mcp", token, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
     const admin = await userToken(ADMIN);
     expect(JSON.stringify((await call("GET", "/v1/admin/users", admin)).body)).not.toContain("agent:");
     expect((await call("PUT", `/v1/admin/users/${encodeURIComponent(OWNER)}`, admin, { email: "x@example.test", enabled: true })).status).toBe(400);

@@ -1008,7 +1008,7 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
       return Response.json({ ok: true });
     }) as typeof fetch;
     const env = await setup(RELAYED, { cloud, relayTokens: { token: async () => "mi-token" }, relayFetch });
-    /** A new sandbox through POST /v1/sessions, and the sandbox token from its egress rules. */
+    /** A new sandbox through POST /v1/sessions, and the egress ticket from its egress rules. */
     const make = async (token: string, name: string, headers: Record<string, string> = {}) => {
       const runs = env.link.runs.length;
       const made = await env.call("POST", "/v1/sessions", token, { harness: "omp", backend: "azure", sandbox: { new: { name } } }, headers);
@@ -1057,8 +1057,9 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
     refusedPlain(await relay(plain.token, "/relay/plain/mcp"));
 
     // The credentials inside the sandbox: the sandbox holds its token, thus the token proves nothing about the proxy.
+    // The egress ticket of the rules is valid only while the proxy holds the credentials: 401, before the relay check.
     db.query("UPDATE sandboxes SET credentials = NULL WHERE sandbox_id = ?").run(own.sandboxId);
-    refusedPlain(await relay(own.token));
+    expect((await relay(own.token)).status).toBe(401);
     db.query("UPDATE sandboxes SET credentials = 'outside' WHERE sandbox_id = ?").run(own.sandboxId);
     expect((await relay(own.token)).status).toBe(200);
 
@@ -1076,7 +1077,9 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
     // Only the calls that passed went to the service.
     expect(relayed).toHaveLength(3);
     expect(db.query("SELECT COUNT(*) AS n FROM audit WHERE action = 'relay.call'").get()).toEqual({ n: 3 });
-    expect((await call("GET", "/v1/me", own.token)).status).toBe(200);
+    // The egress ticket still works on the relay, and never on "/v1".
+    expect((await call("GET", "/v1/me", own.token)).status).toBe(401);
+    expect((await relay(own.token)).status).toBe(200);
   });
 
   test("a revoked grant of an app-only service and a removed person close the relay", async () => {

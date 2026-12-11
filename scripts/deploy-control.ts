@@ -44,9 +44,9 @@
  * 7. The image of the service `sand-control:<tag>` must be in the registry: the deploy does not build it. GitHub Actions
  *    builds and pushes it (.github/workflows/deploy-poc.yml, job "image"). With `--build local`, the script builds a
  *    missing image with the local `docker buildx` and pushes it (a computer or a new tenant with no CI). No ACR Task.
- *    With `--docker-relay`: also the relay image `iroh-relay:<version>-<digest>` (the pinned iroh-relay of
- *    tools/sand-iroh/fetch-relay.ts, checked against its sha256, with images/relay and its supervisor), built one time
- *    for each version and content of images/relay. Both are checked before the first change in Azure
+ *    With `--docker-relay`: also the relay image `iroh-relay:<version>-<digest>` (sand-relay, built from the locked
+ *    source of tools/sand-relay, with images/relay and its supervisor), built one time for each version and content
+ *    of those files. Both are checked before the first change in Azure
  *    (scripts/images.ts).
  * 8. The service. With `--docker-relay` (or "dockerRelay": true; needs `--sandbox-group`), also the relay of the
  *    Docker tunnel (infra/relay.bicep, docs/docker-design.md "Slice 3 of the relay: built"): a VNet
@@ -876,7 +876,7 @@ const image = await ensureImage(CONTROL_REPOSITORY, imageTag, () =>
 );
 const relayImage = dockerRelay
   ? await ensureImage(RELAY_REPOSITORY, checkoutRelayImageTag(), async () => {
-      // The pinned iroh-relay of n0, checked against its sha256 (scripts/images.ts), with the files of images/relay.
+      // sand-relay from the locked source of tools/sand-relay, with the files of images/relay (scripts/images.ts).
       const context = mkdtempSync(join(tmpdir(), "sand-relay-"));
       try {
         const relayTag = await writeRelayContext(context);

@@ -1,8 +1,8 @@
 /**
- * Get the pinned iroh-relay for the tests of sand-iroh (test/docker-relay.test.ts): the release binary of n0, the same
- * version as the iroh crate of sand-iroh (Cargo.toml: iroh =1.6.0), checked against its sha256. It goes to
- * tools/sand-iroh/target/iroh-relay/ (not in Git). Only for local tests: the relay of a deployment is an image of
- * the same pinned binary (docs/docker-design.md, "The tunnel through a relay in the VNet (design)").
+ * Get the pinned iroh-relay release binary of n0, the same version as the iroh crate of sand-iroh (Cargo.toml:
+ * iroh =1.6.0), checked against its sha256. It goes to tools/sand-iroh/target/iroh-relay/ (not in Git). Since 0.32.0
+ * neither the tests nor the relay image use it: the relay is tools/sand-relay (the iroh-relay crate of the same version
+ * with the grant tokens). RELAY_VERSION is still the version of the relay image tag (scripts/deployment-config.ts).
  *
  *   bun tools/sand-iroh/fetch-relay.ts
  */

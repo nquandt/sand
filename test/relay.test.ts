@@ -129,7 +129,7 @@ async function setup(
   const rule = rules.find((item) => item.path === "/relay/*");
   expect(rule).toBeDefined();
   const sandboxToken = rule!.headers.authorization!.replace(/^Bearer /, "");
-  expect(sandboxToken).toMatch(/^sbt_/);
+  expect(sandboxToken).toMatch(/^sbe_/);
   const relay = (method: string, path: string, init: { headers?: Record<string, string>; body?: RequestInit["body"] } = {}) =>
     service.fetch(new Request(`https://control.test${path}`, {
       method,
