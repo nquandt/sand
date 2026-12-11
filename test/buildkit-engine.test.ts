@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
 import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
+import { connectHalfOpen, type HalfOpenSocket, listenHalfOpen } from "../src/docker-broker/half-open.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
 const MITM_HOST = "auth.docker.io";
@@ -33,6 +34,12 @@ const MISSING_IMAGE = `moby/buildkit@sha256:${"0".repeat(64)}`;
  * images/base/Dockerfile). Required in CI.
  */
 const ARCHIVE = process.env.SAND_TEST_BUILDKIT_ARCHIVE ?? "";
+/**
+ * The delay of the start of the builder container of sandbox E (a slow engine in front of the engine): longer than the
+ * 20 s of the connect of gRPC and the 20 s of `buildx inspect --bootstrap` together, as a new Docker host on Azure can
+ * take. A delay of the fake engine, not a wait of the test.
+ */
+const SLOW_START_MS = 45_000;
 /**
  * The egress allow list of sandbox A: Docker Hub (the content hosts of src/control/feeds.ts, and the other blob hosts
  * of the Docker allow list: Docker Hub picks one) and the Alpine packages.
@@ -89,6 +96,11 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   /** Sandbox C: a builder image that cannot be pulled. Sandbox D: the preloaded builder image. Both on network B. */
   const sandboxC = `${id}c`;
   const sandboxD = `${id}d`;
+  /** Sandbox E: a slow start of the builder (an engine in front of the engine delays it), on network B. */
+  const sandboxE = `${id}e`;
+  /** The slow engine of sandbox E, and the starts of the builder that it delayed. */
+  let slowEngine: Bun.SocketListener<HalfOpenSocket> | null = null;
+  let slowStarts = 0;
   const networkA = `sand-${id}-a`;
   const networkB = `sand-${id}-b`;
   const proxyName = `sand-${id}-proxy`;
@@ -98,8 +110,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   /** The address of the local registry of each broker (its start line). */
   const registries: Record<string, string> = {};
   /** The environment of the docker CLI of each sandbox: its HOME (with ~/.docker) and DOCKER_HOST. */
-  const client: Record<"a" | "b" | "c" | "d", Record<string, string>> = { a: {}, b: {}, c: {}, d: {} };
-  const docker = (sandbox: "a" | "b" | "c" | "d", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
+  const client: Record<"a" | "b" | "c" | "d" | "e", Record<string, string>> = { a: {}, b: {}, c: {}, d: {}, e: {} };
+  const docker = (sandbox: "a" | "b" | "c" | "d" | "e", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
     run(["docker", ...args], { ...client[sandbox], ...extra }, cwd);
 
   /**
@@ -138,6 +150,35 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(registry, line).toBeDefined();
     registries[sandbox] = registry!;
     return `tcp://127.0.0.1:${port}`;
+  }
+
+  /**
+   * An engine in front of the engine of the machine (TCP, for the broker of sandbox E): it passes each byte, and delays
+   * the start of the builder container of sandbox E by SLOW_START_MS, as a slow Docker host does.
+   */
+  function startSlowEngine(): string {
+    const start = new RegExp(`^POST (/v[\\d.]+)?/containers/${builderName(sandboxE)}/start[ ?]`, "m");
+    slowEngine = listenHalfOpen({ hostname: "127.0.0.1", port: 0 }, (client) => {
+      const upstream = connectHalfOpen({ unix: "/var/run/docker.sock" });
+      // The bytes of the client in order: a delayed start holds the bytes after it too.
+      let queue = Promise.resolve();
+      client.on("data", (chunk: Buffer) => {
+        const data = Buffer.from(chunk);
+        queue = queue.then(async () => {
+          if (start.test(data.toString("latin1"))) {
+            slowStarts += 1;
+            await new Promise((resolve) => setTimeout(resolve, SLOW_START_MS));
+          }
+          if (!upstream.destroyed) upstream.write(data);
+        });
+      });
+      client.on("end", () => void queue.then(() => upstream.end()));
+      upstream.pipe(client);
+      client.on("error", () => upstream.destroy());
+      upstream.on("error", () => client.destroy());
+      client.on("close", () => upstream.destroy());
+    });
+    return `tcp://127.0.0.1:${(slowEngine as { port?: number }).port}`;
   }
 
   beforeAll(async () => {
@@ -183,12 +224,19 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const hostB = await startBroker(sandboxB, networkB, {}, false);
     const hostC = await startBroker(sandboxC, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_IMAGE: MISSING_IMAGE });
     const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
+    // Sandbox E: the broker reaches the engine through the slow engine (TCP: the broker does not read the AppArmor
+    // restriction of the host then, so it gets the profile that the broker of a Unix socket picks).
+    const restricted = existsSync(USERNS_RESTRICTION) && readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
+    const hostE = await startBroker(sandboxE, networkB, {}, false, undefined, {
+      SAND_BROKER_ENGINE: startSlowEngine(),
+      SAND_BROKER_BUILDKIT_APPARMOR: restricted ? "sand-builder" : "unconfined",
+    });
     // The engine has no preloaded image yet: sandbox D loads it from the archive.
     await engine(["rmi", BUILDKIT_LOCAL_IMAGE]);
     // The IP of the proxy on the network of sandbox A, as the Docker backend reads it (networkAddress).
     const proxyIp = (await engine(["inspect", "--format", `{{(index .NetworkSettings.Networks "${networkA}").IPAddress}}`, proxyName])).out;
     expect(proxyIp).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
-    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}], ["c", hostC, {}], ["d", hostD, {}]] as ["a" | "b" | "c" | "d", string, Record<string, string>][]) {
+    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}], ["c", hostC, {}], ["d", hostD, {}], ["e", hostE, {}]] as ["a" | "b" | "c" | "d" | "e", string, Record<string, string>][]) {
       const home = join(dir, `home-${key}`);
       mkdirSync(join(home, ".docker"), { recursive: true });
       // ~/.docker/config.json as the Docker backend writes it (installBuildProxy): the proxy of the builds.
@@ -284,7 +332,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     await docker("a", ["compose", "-p", "bk", "down", "-t", "1"], join(dir, "compose"));
     for (const child of brokers) child.kill();
     await Promise.all(brokers.map((child) => child.exited));
-    for (const sandbox of [sandboxA, sandboxB, sandboxC, sandboxD]) {
+    slowEngine?.stop(true);
+    for (const sandbox of [sandboxA, sandboxB, sandboxC, sandboxD, sandboxE]) {
       const all = [
         ...(await engine(["ps", "-aq", "--filter", `label=sand.broker=${sandbox}`])).out.split(/\s+/),
         ...(await engine(["ps", "-aq", "--filter", `label=${LABEL_BUILDER}=${sandbox}`])).out.split(/\s+/),
@@ -306,7 +355,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(env).toEqual({ code: 0, out: "", err: "" });
     // The shell gets BUILDX_BUILDER=sand: `docker build` (the Docker CLI hands it to buildx) uses the builder named by
     // BUILDX_BUILDER, else the builder of the Docker context ("default"), not the global builder of `buildx use`.
-    for (const key of ["a", "b", "c", "d"] as const) {
+    for (const key of ["a", "b", "c", "d", "e"] as const) {
       const shell = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")} && printf %s "$BUILDX_BUILDER"`], client[key]);
       expect(shell).toEqual({ code: 0, out: "sand", err: "" });
       client[key].BUILDX_BUILDER = shell.out;
@@ -441,7 +490,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect((await docker("a", ["buildx", "create", "--name", "own", "--driver", "docker-container"])).code).toBe(0);
     const own = await docker("a", ["buildx", "inspect", "--bootstrap", "own"]);
     expect(own.code).not.toBe(0);
-    expect(own.err).toContain("privileged containers are not allowed");
+    expect(own.err).toContain("sand: privileged containers are not allowed");
     await docker("a", ["buildx", "rm", "own"]);
     // The BuildKit of the engine (the builder "default", the driver docker): refused, with a hint to the builder sand.
     const engineBuildKit = await docker("a", ["buildx", "build", "--builder", "default", "."], join(dir, "plain"));
@@ -452,7 +501,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(classic.code).not.toBe(0);
     expect(classic.err.toLowerCase()).toContain("network");
     const privileged = await docker("a", ["run", "--rm", "--privileged", ALPINE, "true"]);
-    expect(privileged.err).toContain("privileged containers are not allowed");
+    expect(privileged.err).toContain("sand: privileged containers are not allowed");
   }, 600_000);
 
   test("another sandbox: its own builder; the builder and the images of sandbox A are out of reach", async () => {
@@ -526,5 +575,27 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const listed = (await docker("d", ["images", "--all", "--digests", "--no-trunc", "--format", "{{.Repository}} {{.Digest}} {{.ID}}"])).out;
     expect(listed).not.toContain(builderId);
     expect(listed).not.toContain("sand-builder.invalid");
+  }, 600_000);
+
+  test("a slow start of the builder (a new Docker host on Azure): the first docker build works, with no bootstrap first", async () => {
+    // No builder yet: the first build makes it, and the engine takes SLOW_START_MS to start it (more than the 20 s of
+    // the connect of gRPC and the 20 s of the bootstrap of buildx together). The broker answers the dial of buildx at
+    // once and holds its bytes until buildkitd runs (docs/docker-design.md, "A slow start of the builder").
+    expect((await engine(["container", "inspect", builderName(sandboxE)])).code).not.toBe(0);
+    const began = performance.now();
+    const built = await docker("e", ["build", "--progress", "plain", "-t", `bk-slow-${id}`, "."], join(dir, "plain"));
+    const seconds = Math.round((performance.now() - began) / 1000);
+    console.log(`the first build of sandbox E (a slow start of the builder): ${seconds} s, exit ${built.code}\n${built.err.split("\n").slice(0, 8).join("\n")}`);
+    expect(built.code, built.err).toBe(0);
+    expect(built.err).not.toContain("context deadline exceeded");
+    expect(built.err).toContain('building with "sand" instance using remote driver');
+    // The start was slow (the delay was there, once), and the builder of sandbox E runs.
+    expect(slowStarts).toBe(1);
+    expect(performance.now() - began).toBeGreaterThanOrEqual(SLOW_START_MS);
+    expect((await engine(["container", "inspect", "--format", "{{.State.Running}}", builderName(sandboxE)])).out).toBe("true");
+    // A second build: the builder runs, no slow start.
+    const again = await docker("e", ["build", "-t", `bk-slow-${id}`, "."], join(dir, "plain"));
+    expect(again.code, again.err).toBe(0);
+    expect(slowStarts).toBe(1);
   }, 600_000);
 });

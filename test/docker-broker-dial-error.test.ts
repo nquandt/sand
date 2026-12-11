@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { connect as connectH2 } from "node:http2";
 import { createServer, type Server } from "node:net";
-import { GRPC_FAILED_PRECONDITION, GrpcRefusal, grpcMessage, stdFrame } from "../src/docker-broker/dial-error.ts";
+import { GRPC_FAILED_PRECONDITION, GrpcRefusal, grpcMessage, h2Frame, h2Settings, SettingsAckFilter, stdFrame } from "../src/docker-broker/dial-error.ts";
 
 const MESSAGE = "sand: the BuildKit builder of the sandbox needs the image moby/buildkit@sha256:00, and the engine cannot pull it: 100% «denied»";
 let server: Server;
@@ -70,4 +70,25 @@ test("no HTTP/2 preface: the connection ends; a Docker exec frame has the stream
   expect(new GrpcRefusal(MESSAGE, () => {}).push(Buffer.from("GET / HTTP/1.1\r\n"))).toBe(false);
   expect(written).toEqual([]);
   expect([...stdFrame(2, Buffer.from("ab"))]).toEqual([2, 0, 0, 0, 0, 0, 0, 2, 0x61, 0x62]);
+});
+
+test("the held dial: the filter gives buildkitd the bytes of the client with no ACK of the SETTINGS of the broker, in any chunks", () => {
+  const preface = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  const settings = h2Frame(0x4, 0, 0, Buffer.from([0, 4, 0, 0x10, 0, 0]));
+  const ack = h2Frame(0x4, 0x1, 0);
+  const headers = h2Frame(0x1, 0x4, 1, Buffer.from([0x83, 0x86]));
+  const later = Buffer.concat([ack, h2Frame(0x0, 0x1, 1, Buffer.from("data"))]);
+  const all = Buffer.concat([preface, settings, ack, headers, later]);
+  const expected = Buffer.concat([preface, settings, headers, later]);
+  expect(h2Settings().equals(h2Frame(0x4, 0, 0))).toBe(true);
+  for (const size of [1, 2, 7, 9, 24, 1000]) {
+    const filter = new SettingsAckFilter();
+    const out: Buffer[] = [];
+    for (let at = 0; at < all.length; at += size) out.push(filter.push(all.subarray(at, at + size)));
+    expect(Buffer.concat(out).equals(expected)).toBe(true);
+  }
+  // Bytes that are not HTTP/2 go on as they are.
+  const other = new SettingsAckFilter();
+  expect(other.push(Buffer.from("hello")).toString()).toBe("hello");
+  expect(other.push(ack).equals(ack)).toBe(true);
 });

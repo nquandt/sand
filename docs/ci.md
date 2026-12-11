@@ -46,5 +46,6 @@ runner (`ubuntu-24.04`), the broker as a process in front of it, and `test/build
   (`SAND_TEST_BUILDKIT_ARCHIVE`), which loads it as the base image of an Azure Docker host does.
 
 The test waits on signals (the log lines of the proxy and the brokers, the exit of each command), with no sleep and no
-retry. It pulls pinned images (alpine, oven/bun, moby/buildkit, docker/dockerfile, all by digest) from Docker Hub and the Alpine packages.
-It runs in about 2 minutes.
+retry. The one delay is in a fake: the slow engine of sandbox E holds the start of its builder container for 45 s, a
+slow Docker host ("A slow start of the builder"). It pulls pinned images (alpine, oven/bun, moby/buildkit,
+docker/dockerfile, all by digest) from Docker Hub and the Alpine packages. It runs in about 3 minutes.

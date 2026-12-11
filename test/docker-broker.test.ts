@@ -83,6 +83,8 @@ describe("docker broker: a new container", () => {
       const error = refusal(() => planContainer(scope, { Image: "alpine", HostConfig: host }));
       expect(error.status).toBe(403);
       expect(error.message).toContain(text);
+      // A refusal of Sand, as the other refusals of the broker.
+      expect(error.message).toStartWith("sand: ");
     }
   });
 
@@ -838,7 +840,7 @@ if (engineSocketIsAvailable()) {
       expect((await docker(hostA, ["run", "--rm", "alpine:latest", "echo", "hello"])).out).toBe("hello");
       const refused = await docker(hostA, ["run", "--rm", "--privileged", "alpine:latest", "true"]);
       expect(refused.code).not.toBe(0);
-      expect(refused.err).toContain("privileged containers are not allowed");
+      expect(refused.err).toContain("sand: privileged containers are not allowed");
     }, 120_000);
 
     test("compose up, exec and ps see the names without the prefix; another sandbox sees nothing", async () => {
@@ -876,7 +878,7 @@ if (engineSocketIsAvailable()) {
       expect(labelled("network").length).toBeGreaterThanOrEqual(1);
       // A path of the engine host stays refused.
       const host = await docker(hostA, ["run", "--rm", "-v", "/etc:/x", "alpine:latest", "true"]);
-      expect(host.err).toContain("bind mounts of paths are not allowed");
+      expect(host.err).toContain("sand: bind mounts of paths are not allowed");
       // The workspace volume itself is not an object of the agent.
       expect((await docker(hostA, ["volume", "rm", "workspace"])).err.toLowerCase()).toContain("no such volume");
     }, 300_000);
