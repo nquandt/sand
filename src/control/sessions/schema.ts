@@ -164,7 +164,9 @@ export async function migrate(db: SqliteDb): Promise<void> {
   // Idempotent: SQLite has no ADD COLUMN IF NOT EXISTS, thus it checks the columns first.
   // The time of the last checkpoint (docs/session-state.md): the "Saved at" of the session.
   // The actor of the current turn (docs/agent-host.md, section 5): the author of the running prompt.
-  for (const column of ["via", "last_checkpoint_at", "turn_actor"]) {
+  // The chain of services of a session of an agent host with `x-via` (docs/agent-host.md, section 15): principals,
+  // comma-separated, the origin first and the host last. Null: no chain.
+  for (const column of ["via", "last_checkpoint_at", "turn_actor", "via_chain"]) {
     if (!(await db.all<{ name: string }>("PRAGMA table_info(sessions)")).some((entry) => entry.name === column)) {
       await db.exec(`ALTER TABLE sessions ADD COLUMN ${column} TEXT`);
     }

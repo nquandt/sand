@@ -8,7 +8,8 @@ import { z } from "zod";
 /**
  * How a service may call. `delegated`: an on-behalf-of user token. `app`: an app-only token plus a grant of the person.
  * `agent-host`: an app-only token with the role `Sand.AgentHost`; the owner is an agent identity, not a person
- * (docs/agent-host.md).
+ * (docs/agent-host.md). An agent host may also have `app` (R-7, docs/agent-host.md section 15): it then also acts for a
+ * person, as a carrier of the service named first in `x-via`.
  */
 export const ServiceMode = z.enum(["delegated", "app", "agent-host"]);
 export type ServiceMode = z.infer<typeof ServiceMode>;
@@ -65,7 +66,7 @@ export const ServiceApp = z
     relay: ServiceRelay.optional(),
     /**
      * Only with the mode `agent-host` (docs/agent-host.md): the agent identities (`SAND_IDENTITIES`) that this host may
-     * own. `["*"]`: all of them.
+     * own. `["*"]`: all of them. With the mode `app` too, the host also acts for people (R-7).
      */
     agentHost: z.object({ identities: z.array(z.string().min(1)).min(1).max(500) }).strict().optional(),
   })
@@ -131,6 +132,35 @@ export function parseActor(value: string): string | null {
   if (/^agent:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(text)) return text;
   return null;
 }
+
+/**
+ * The header of the chain of services (platform ADR 0015, decision 2): principals, comma-separated, first to last. Sand
+ * reads it only from an agent host (docs/agent-host.md, section 15); from every other caller it is dropped.
+ */
+export const VIA_HEADER = "x-via";
+/** The most services in `x-via`. */
+export const MAX_VIA = 8;
+/** The prefix of a service principal. */
+export const SERVICE_PRINCIPAL_PREFIX = "service:";
+
+/**
+ * The services of `x-via` (`service:<app ID>`, lower case), or null when the value is malformed: an entry that is not
+ * `service:<GUID>`, an empty entry, or more than `MAX_VIA` entries. An empty or blank value: an empty list.
+ */
+export function parseVia(value: string): string[] | null {
+  if (value.trim() === "") return [];
+  const entries = value.split(",").map((entry) => entry.trim().toLowerCase());
+  if (entries.length > MAX_VIA) return null;
+  const pattern = /^service:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  return entries.every((entry) => pattern.test(entry)) ? entries : null;
+}
+
+/** The app ID of the first service of a chain (the origin), or null for no chain. */
+export function viaOrigin(chain: readonly string[] | null | undefined): string | null {
+  const first = chain?.[0];
+  return first?.startsWith(SERVICE_PRINCIPAL_PREFIX) ? first.slice(SERVICE_PRINCIPAL_PREFIX.length) : null;
+}
+
 /** Durable, transcript-free events exposed to an app-only service principal with Sand.Service. */
 export const ServiceEventType = z.enum([
   "session.created", "session.stopped", "session.deleted", "prompt.queued", "prompt.started",

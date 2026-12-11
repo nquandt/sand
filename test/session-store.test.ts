@@ -192,6 +192,24 @@ for (const [name, open] of stores) {
       const results = await Promise.all([1, 2, 3, 4].map(() => store.startNextPrompt(s.id)));
       expect(results.filter(Boolean).length).toBe(1);
     });
+
+    test("prompts in the same millisecond keep their arrival order: the queue, the start and the last prompt", async () => {
+      const own = await open();
+      own.now = () => "2026-12-11T10:00:00.000Z";
+      const s = await own.createSession({ ownerUserId: A, tenantId: T, title: "fifo", harness: "omp", backend: "docker", mode: "chat", source: "bridge", status: "idle" });
+      const ids: string[] = [];
+      for (let i = 0; i < 8; i++) ids.push((await own.queuePrompt(s.id, { clientRequestId: `client-fifo-${i}`, content: `p${i}`, intent: "queue", author: A })).prompt.id);
+      expect((await own.queue(s.id)).map((prompt) => prompt.id)).toEqual(ids);
+      const started: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        started.push((await own.startNextPrompt(s.id))!.prompt.id);
+        await own.db.run("UPDATE prompts SET status = 'completed' WHERE session_id = ? AND status = 'processing'", s.id);
+      }
+      expect(started).toEqual(ids.slice(0, 4));
+      await own.db.run("UPDATE prompts SET status = 'failed', error = 'x' WHERE id = ?", ids[7]);
+      expect((await own.lastFailure(s.id))?.promptId).toBe(ids[7]);
+      await own.db.close();
+    });
   });
 }
 

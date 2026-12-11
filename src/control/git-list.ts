@@ -19,7 +19,12 @@ export type RefusalReason =
   /** No repository key for the path. */
   | "no_key"
   /** S7: the key is not in `policy.repositories` of the session of the sandbox (no approval request). */
-  | "not_in_run_policy";
+  | "not_in_run_policy"
+  /**
+   * `outside: "ask"`, but the sandbox has a run policy (`policy.repositories`; always for a session that a service or an
+   * agent host makes for a person): refused, no approval request, as no person is there to approve (ADR 0015, decision 4).
+   */
+  | "not_in_deployment_list";
 
 export type GitDecision =
   | { allow: true }

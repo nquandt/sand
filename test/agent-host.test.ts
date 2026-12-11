@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { parseGitRepositories, type GitRepositories } from "@sand/repo-key/pattern";
 import { FakeBackend } from "../src/backends/fake.ts";
 import type { ExecRequest, ExecResult, Placement } from "../src/contract/types.ts";
 import { AGENT_HOST_ROLE, ON_BEHALF_OF_HEADER, parseActor, SERVICE_ROLE, type ServiceApp } from "../src/contract/service.ts";
@@ -12,6 +13,7 @@ import type { ProviderAdapter } from "../src/control/provider.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
+import { SessionApiError, type SessionApi } from "../src/control/sessions/api.ts";
 import { openDatabase, SqliteStore } from "../src/control/store.ts";
 import { FakeLink } from "./fake-link.ts";
 
@@ -100,7 +102,7 @@ const fakeProvider: ProviderAdapter<{ account: string }, string> = {
   },
 };
 
-async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?: ServiceApp[]; identities?: string; gitHosts?: GitHost[] } = {}) {
+async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?: ServiceApp[]; identities?: string; gitHosts?: GitHost[]; gitRepositories?: GitRepositories } = {}) {
   const db = openDatabase(":memory:");
   const source = { read: () => db, write: async () => db };
   const store = new SqliteStore(source);
@@ -144,6 +146,7 @@ async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?
     gateway,
     agents: { tenantId: TENANT, settings: parseAgentSettings(options.identities ?? IDENTITIES), tokens },
     ...(options.gitHosts ? { gitHosts: options.gitHosts } : {}),
+    ...(options.gitRepositories ? { gitRepositories: options.gitRepositories } : {}),
     relayTokens: { token: async () => "mi-token" },
     relayFetch,
     gateways: [{ name: "switchboard", url: "https://switchboard.example.test", auth: { kind: "entra", audience: "api://switchboard" }, tokenResources: ["api://upstream"] }],
@@ -194,7 +197,7 @@ describe("the settings", () => {
     const [host] = parseServices(JSON.stringify([{ appId: HOST, name: "agentplane", modes: ["agent-host"], agentHost: { identities: ["supply-dev", "supply-dev"] } }]));
     expect(host).toEqual({ appId: HOST, name: "agentplane", modes: ["agent-host"], agentHost: { identities: ["supply-dev"] } });
     for (const bad of [
-      { modes: ["agent-host", "app"], agentHost: { identities: ["a"] } },
+      { modes: ["agent-host", "delegated"], agentHost: { identities: ["a"] } },
       { modes: ["agent-host"] },
       { modes: ["app"], agentHost: { identities: ["a"] } },
       { modes: ["agent-host"], agentHost: { identities: [] } },
@@ -209,6 +212,9 @@ describe("the settings", () => {
     const relay = { url: "https://agentplane.example.test/v1/run-tools", audience: "api://agentplane", mcp: true };
     const [withRelay] = parseServices(JSON.stringify([{ appId: HOST, name: "agentplane", modes: ["agent-host"], agentHost: { identities: ["a"] }, relay }]));
     expect(withRelay).toMatchObject({ name: "agentplane", modes: ["agent-host"], relay: { audience: "api://agentplane", mcp: true } });
+    // R-7: a host may also have the mode "app" (it then acts for people too).
+    const [both] = parseServices(JSON.stringify([{ appId: HOST, name: "agentplane", modes: ["agent-host", "app"], agentHost: { identities: ["a"] } }]));
+    expect(both).toEqual({ appId: HOST, name: "agentplane", modes: ["agent-host", "app"], agentHost: { identities: ["a"] } });
     // A relay name is unique among all services, hosts too.
     expect(() =>
       parseServices(JSON.stringify([
@@ -256,7 +262,7 @@ describe("the agent host", () => {
     expect(bob.status).toBe(202);
     expect(bob.body.prompt.author).toBe(`user:${BOB}`);
     expect((await call("POST", `/v1/sessions/${sessionId}/prompts`, host, { clientRequestId: "p-3-request", content: "Review" }, as("agent:reviewer"))).body.prompt.author).toBe("agent:reviewer");
-    const prompts = db.query("SELECT author, source FROM prompts WHERE session_id = ? ORDER BY created_at, id").all(sessionId);
+    const prompts = db.query("SELECT author, source FROM prompts WHERE session_id = ? ORDER BY created_at, rowid").all(sessionId);
     expect(prompts).toEqual([
       { author: `user:${ALICE}`, source: `host:${HOST}` },
       { author: `user:${BOB}`, source: `host:${HOST}` },
@@ -775,3 +781,231 @@ describe("R-15: the policy of a session (docs/git.md, \"The policy of a session\
     expect(relayed.length).toBe(before + 1);
   });
 });
+
+describe("R-7: an agent host that acts for a person (docs/agent-host.md, section 15)", () => {
+  const FOOTING = "f0f0f0f0-0000-0000-0000-0000000000f0";
+  const RELAY = { url: "https://agentplane.example.test/v1/run-tools", audience: "api://agentplane", mcp: true };
+  const POLICY = { git: "read", repositories: ["nquandt/sand"] };
+  const CHAIN = [`service:${FOOTING}`, `service:${HOST}`];
+  const carrierServices = (): ServiceApp[] => [
+    ...services().map((item) => (item.appId === HOST ? { ...item, modes: ["agent-host", "app"] as ServiceApp["modes"], relay: RELAY } : item)),
+    { appId: FOOTING, name: "footing", modes: ["app"] },
+  ];
+  /** The headers of a host call for Alice, with Footing as the origin (or another `x-via`, or none). */
+  const forAlice = (via: string | null = `service:${FOOTING}`): Record<string, string> => ({
+    [ON_BEHALF_OF_HEADER]: ALICE, "x-sand-actor": `user:${ALICE}`, ...(via === null ? {} : { "x-via": via }),
+  });
+  /** The bridge path of a sandbox of Alice, past its token check (the sandbox token is not the subject here). */
+  const bridgeStatus = async (service: ControlPlane, sandboxId: string, sessionId: string) => {
+    // A test seam: the session API is a private field of the control plane.
+    const api = (service as unknown as { sessions: SessionApi }).sessions;
+    try {
+      const answer = await api.bridge(
+        new Request(`https://control.test/bridge/v1/sessions/${sessionId}/commands`),
+        ["bridge", "v1", "sessions", sessionId, "commands"], sandboxId, ALICE,
+      );
+      await answer.body?.cancel();
+      return answer.status;
+    } catch (error) {
+      if (error instanceof SessionApiError) return error.status;
+      throw error;
+    }
+  };
+
+  async function personSetup(options: { services?: ServiceApp[]; gitHosts?: GitHost[]; gitRepositories?: GitRepositories } = {}) {
+    const env = await setup({ services: carrierServices(), ...options });
+    const alice = await userToken(ALICE);
+    expect((await env.call("GET", "/v1/me", alice)).status).toBe(200);
+    const login = async () => {
+      const start = await env.call("POST", "/v1/logins/fake-model/start", alice);
+      expect((await env.call("POST", "/v1/logins/fake-model/poll", alice, { ticket: start.body.ticket })).body.status).toBe("ok");
+    };
+    const grant = async (appId: string) => expect((await env.call("PUT", `/v1/services/${appId}/grant`, alice)).status).toBe(200);
+    const create = async (body: Record<string, unknown> = {}, headers = forAlice()) =>
+      env.call("POST", "/v1/sessions", await appToken(HOST), {
+        harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "Draft", labels: { "agentplane.run": "run-1" }, policy: POLICY, ...body,
+      }, headers);
+    return { ...env, alice, login, grant, create };
+  }
+
+  test("a host without the mode app gets 403 for x-sand-on-behalf-of, with an audit row", async () => {
+    const { call, db } = await setup();
+    const alice = await userToken(ALICE);
+    expect((await call("GET", "/v1/me", alice)).status).toBe(200);
+    const refused = await call("POST", "/v1/sessions", await appToken(HOST), { harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "x", policy: POLICY }, forAlice());
+    expect([refused.status, refused.body.error.code]).toEqual([403, "forbidden"]);
+    expect(refused.body.error.message).toContain('does not have the mode "app"');
+    expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM audit WHERE action = 'service.refused'").get()).toEqual({ n: 1 });
+  });
+
+  test("with the mode app, the grant of the origin and the policy: 201, the person owns it, the chain is recorded", async () => {
+    const { create, login, grant, call, store, link, alice } = await personSetup();
+    await login();
+    await grant(FOOTING);
+    const runs = link.runs.length;
+    const made = await create({ prompt: "Draft it", clientRequestId: "run-1-create" });
+    expect([made.status, made.status === 201 ? null : made.body]).toEqual([201, null]);
+    expect(made.body.session).toMatchObject({ ownerUserId: ALICE, via: HOST, viaChain: CHAIN, policy: POLICY });
+    const sessionId = made.body.session.id as string;
+    await until(async () => link.runs.length > runs);
+    // The sandbox is the person's: their record, no agent identity, the host as via.
+    const sandbox = (await store.getSandbox(ALICE, made.body.sandbox.sandboxId))!;
+    expect([sandbox.userId, sandbox.identity, sandbox.via]).toEqual([ALICE, null, HOST]);
+    // The audit: the person is the owner, the actor is recorded, `via` is the chain.
+    const row = (await store.listAudit(100)).find((entry) => entry.action === "service.session")!;
+    expect(row).toMatchObject({ actor: `user:${ALICE}`, via: CHAIN.join(","), detail: { owner: `user:${ALICE}` } });
+    // The prompt has the actor as its author.
+    const snapshot = await call("GET", `/v1/sessions/${sessionId}`, await appToken(HOST), undefined, forAlice());
+    expect(snapshot.status).toBe(200);
+    expect((snapshot.body.queue as { author: string }[]).map((prompt) => prompt.author)).toEqual([`user:${ALICE}`]);
+    // The person sees it in their own list.
+    expect((await call("GET", `/v1/sessions/${sessionId}`, alice)).status).toBe(200);
+    // The host with a different origin (itself, with its own grant) does not see the session of the Footing origin.
+    await grant(HOST);
+    expect((await call("GET", `/v1/sessions/${sessionId}`, await appToken(HOST), undefined, forAlice(null))).status).toBe(404);
+    // A person in x-sand-owner and on-behalf-of for another person: refused.
+    expect((await call("GET", `/v1/sessions/${sessionId}`, await appToken(HOST), undefined, { ...forAlice(), "x-sand-owner": OWNER })).status).toBe(403);
+  });
+
+  test("no grant of the origin: 403 grant_required; with no x-via the host itself needs the grant", async () => {
+    const { create, login, grant, db } = await personSetup();
+    await login();
+    const refused = await create();
+    expect([refused.status, refused.body.error.code]).toEqual([403, "grant_required"]);
+    expect(refused.body.error.message).toContain('"footing"');
+    // The grant of the host does not stand in for the grant of the origin.
+    await grant(HOST);
+    expect((await create()).body.error.code).toBe("grant_required");
+    // With no x-via the host is the origin: its own grant holds.
+    const own = await create({}, forAlice(null));
+    expect(own.status).toBe(201);
+    expect(own.body.session.viaChain).toEqual([`service:${HOST}`]);
+    // An origin that is not a service with the mode app of this control plane: 403 forbidden.
+    expect((await create({}, forAlice(`service:${UNKNOWN_APP}`))).body.error.code).toBe("forbidden");
+    // A malformed x-via: 400.
+    expect((await create({}, forAlice(`user:${ALICE}`))).status).toBe(400);
+    const codes = db.query<{ detail: string }, []>("SELECT detail FROM audit WHERE action = 'service.refused'").all().map((row) => JSON.parse(row.detail).code);
+    expect(codes.filter((code) => code === "grant_required")).toHaveLength(2);
+  });
+
+  test("a revoke of the origin's grant ends the sessions of that origin: streams, bridges and calls", async () => {
+    const { create, login, grant, call, service, link, alice, store, cloud } = await personSetup();
+    await login();
+    await grant(FOOTING);
+    await grant(HOST);
+    const runs = link.runs.length;
+    const footing = await create();
+    const own = await create({}, forAlice(null));
+    expect([footing.status, own.status]).toEqual([201, 201]);
+    await until(async () => link.runs.length >= runs + 2);
+    const ids = (made: typeof footing) => [made.body.sandbox.sandboxId as string, made.body.session.id as string] as const;
+    expect(await bridgeStatus(service, ...ids(footing))).toBe(200);
+    // The relay of the host (its run tools) serves the person's sandbox while the grant of the origin holds.
+    const entry = (await store.getSandbox(ALICE, ids(footing)[0]))!;
+    const sandboxToken = (cloud.rules.get(entry.cloud!.ref) ?? []).find((item) => item.path === "/relay/*")!.headers.authorization!.replace(/^Bearer /, "");
+    const relay = () => call("POST", "/relay/agentplane/mcp", sandboxToken, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect((await relay()).status).toBe(200);
+    const stream = await service.fetch(new Request(`https://control.test/v1/sessions/${footing.body.session.id}/stream`, {
+      headers: { authorization: `Bearer ${await appToken(HOST)}`, ...forAlice() },
+    }));
+    expect(stream.status).toBe(200);
+    const closed = ends(stream, 2000);
+
+    expect((await call("DELETE", `/v1/services/${FOOTING}/grant`, alice)).status).toBe(200);
+    expect(await closed).toBe(true);
+    expect(await bridgeStatus(service, ...ids(footing))).toBe(404);
+    expect((await relay()).status).toBe(403);
+    const after = await call("GET", `/v1/sessions/${footing.body.session.id}`, await appToken(HOST), undefined, forAlice());
+    expect([after.status, after.body.error.code]).toEqual([403, "grant_required"]);
+    // The session of the other origin (the host itself) goes on.
+    expect(await bridgeStatus(service, ...ids(own))).toBe(200);
+  });
+
+  test("x-via of a caller that is not an agent host is dropped", async () => {
+    const { call, store, alice, grant } = await personSetup();
+    await grant(SERVICE);
+    const body = { harness: "omp", backend: "cloud", title: "x", policy: POLICY, sandbox: { new: {} } };
+    const byService = await call("POST", "/v1/sessions", await appToken(SERVICE, [SERVICE_ROLE]), body, { [ON_BEHALF_OF_HEADER]: ALICE, "x-via": `service:${FOOTING}` });
+    expect(byService.status).toBe(201);
+    expect(byService.body.session).toMatchObject({ via: SERVICE, viaChain: null });
+    const byPerson = await call("POST", "/v1/sessions", alice, body, { "x-via": `service:${FOOTING}` });
+    expect(byPerson.status).toBe(201);
+    expect(byPerson.body.session).toMatchObject({ via: null, viaChain: null });
+    const rows = (await store.listAudit(100)).filter((entry) => entry.action === "service.session");
+    expect(rows.map((entry) => entry.via)).toEqual([SERVICE]);
+  });
+
+  test("the agent-owned host path is unchanged: no person, no grant; x-via is only recorded", async () => {
+    const { make, store, call, db } = await personSetup();
+    const reads: string[] = [];
+    const original = store.getServiceGrant.bind(store);
+    store.getServiceGrant = (userId: string, appId: string) => (reads.push(`${userId} ${appId}`), original(userId, appId));
+    const { sessionId } = await make();
+    const session = await call("GET", `/v1/sessions/${sessionId}`, await appToken(HOST), undefined, as(null));
+    expect(session.body.session).toMatchObject({ ownerUserId: OWNER, via: HOST, viaChain: null });
+    const recorded = await call("POST", "/v1/sessions", await appToken(HOST), { harness: "omp", backend: "cloud", title: "x" }, as(`user:${ALICE}`, OWNER, { "x-via": `service:${FOOTING}` }));
+    expect(recorded.status).toBe(201);
+    expect(recorded.body.session).toMatchObject({ ownerUserId: OWNER, viaChain: CHAIN });
+    expect(reads).toEqual([]);
+    const vias = db.query<{ via: string }, []>("SELECT via FROM audit WHERE action = 'service.session'").all().map((row) => row.via);
+    expect(vias).toEqual([HOST, CHAIN.join(",")]);
+  });
+
+  test("the person pays: no model login or no Git login is 409 login_required; no policy is 400 policy_required", async () => {
+    const github = new GitHubHost({ clientId: "app", host: "github.com", upstream: "http://127.0.0.1:9" });
+    const { create, login, grant, db } = await personSetup({ gitHosts: [github] });
+    await grant(FOOTING);
+    const noModel = await create();
+    expect([noModel.status, noModel.body.error.code]).toEqual([409, "login_required"]);
+    expect(noModel.body.error.message).toContain("model login");
+    await login();
+    const noGit = await create();
+    expect([noGit.status, noGit.body.error.code]).toEqual([409, "login_required"]);
+    expect(noGit.body.error.message).toContain("github.com");
+    // A policy with no Git access needs no Git login.
+    expect((await create({ policy: { git: "none", repositories: [] } })).status).toBe(201);
+    for (const policy of [undefined, { git: "read" }, { repositories: ["nquandt/sand"] }]) {
+      const answer = await create({ policy });
+      expect([JSON.stringify(policy), answer.status, answer.body.error?.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
+    }
+    expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 1 });
+  });
+
+  test("a repository outside the deployment list (outside \"ask\"): 403 not_allowed, no approval request; a person's own session keeps the approval", async () => {
+    const github = new GitHubHost({ clientId: "app", host: "github.com", upstream: "http://127.0.0.1:9" });
+    const list = parseGitRepositories({ read: ["github.com/nquandt/sand"], outside: "ask" })!;
+    const { create, login, grant, call, alice, db } = await personSetup({ gitHosts: [github], gitRepositories: list });
+    await login();
+    await grant(FOOTING);
+    const refused = await create({ policy: { git: "read", repositories: ["nquandt/sand", "contoso/tool"] }, repos: [{ repo: "contoso/tool" }] });
+    expect([refused.status, refused.body.error.code]).toEqual([403, "not_allowed"]);
+    expect(refused.body.error.message).toContain("github.com/contoso/tool is not on the repository list of this deployment");
+    expect(refused.body.error.message).toContain("no person to approve it");
+    expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM git_access_requests").get()).toEqual({ n: 0 });
+    // The person's own session with no run policy: the selection approves it (as before), no refusal.
+    const own = await call("POST", "/v1/sessions", alice, { harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "mine", repos: [{ repo: "contoso/tool" }] });
+    expect([own.status, own.status === 201 ? null : own.body]).toEqual([201, null]);
+  });
+});
+
+const UNKNOWN_APP = "e0e0e0e0-0000-0000-0000-0000000000e0";
+
+async function ends(answer: Response, ms: number): Promise<boolean> {
+  const reader = answer.body!.getReader();
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      void reader.cancel().catch(() => {});
+      return false;
+    }
+    const next = await Promise.race([reader.read(), Bun.sleep(left).then(() => null)]);
+    if (next === null) {
+      void reader.cancel().catch(() => {});
+      return false;
+    }
+    if (next.done) return true;
+  }
+}

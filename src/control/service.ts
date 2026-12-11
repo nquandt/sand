@@ -47,7 +47,8 @@ import { ActivityRun, lastLineOf, lifecycleRow, type ActivityWriter, type Lifecy
 import { IdentityError, type UserVerifier, type VerifiedToken } from "./identity.ts";
 import {
   ACTOR_HEADER, ACTOR_NAME_HEADER, AGENT_HOST_LABEL_PREFIX, AGENT_HOST_ROLE, AGENT_OWNER_PREFIX, isAgentOwner, ON_BEHALF_OF_HEADER,
-  OWNER_HEADER, parseActor, SERVICE_GRANT_DAYS, SERVICE_ROLE, type ServiceApp, type ServiceList, type ServiceMode,
+  OWNER_HEADER, parseActor, parseVia, SERVICE_GRANT_DAYS, SERVICE_PRINCIPAL_PREFIX, SERVICE_ROLE, type ServiceApp, type ServiceList,
+  type ServiceMode, VIA_HEADER, viaOrigin,
 } from "../contract/service.ts";
 import { LoginExpired, type LoginResult, type ProviderAdapter } from "./provider.ts";
 import type { Sealer } from "./seal.ts";
@@ -366,7 +367,15 @@ type Caller =
    * A service that acts for `user` (docs/service-callers.md). A separate kind, thus every check that wants a person
    * (`userOnly`, `requireAdmin`) refuses it, and a new path is closed to services until it is in `serviceRequest`.
    */
-  | { kind: "service"; user: User; service: ServiceApp; mode: ServiceMode; expiresAt: number | null; host?: HostFacts };
+  | {
+    kind: "service"; user: User; service: ServiceApp; mode: ServiceMode; expiresAt: number | null; host?: HostFacts;
+    /**
+     * The chain of services of an agent host call (`x-via`, then the host; docs/agent-host.md, section 15): principals,
+     * the origin first. Only from an agent host; not there: no chain (the audit `via` is the app ID).
+     */
+    chain?: string[];
+    carrier?: CarrierFacts;
+  };
 
 /**
  * The facts of a call of an agent host (docs/agent-host.md). The caller is a `service` with the mode `agent-host`;
@@ -377,6 +386,18 @@ interface HostFacts {
   /** `user:<object ID>` or `agent:<id>` (x-sand-actor). Null: the call did not name one (a read). */
   actor: string | null;
   /** The display name of the actor (x-sand-actor-name). */
+  actorName: string | null;
+}
+
+/**
+ * R-7 (docs/agent-host.md, section 15): an agent host with the mode `app` acts for a person (`x-sand-on-behalf-of`).
+ * The caller is a `service` with the mode `app`; its `user` is the person.
+ */
+interface CarrierFacts {
+  /** The app ID of the first service of the chain: the grant of the person to it holds. */
+  origin: string;
+  /** `x-sand-actor`, else the person (`user:<object ID>`). Recorded only. */
+  actor: string;
   actorName: string | null;
 }
 
@@ -794,7 +815,7 @@ export class ControlPlane {
             roll: async (userId, sandboxId) => { await this.rollSandbox(userId, sandboxId, { interrupt: false, waitSeconds: 0 }); },
           }
         : undefined),
-      serviceAllowed: (userId, via, app) => this.serviceAllowed(userId, via, app),
+      serviceAllowed: (userId, via, app, origin) => this.serviceAllowed(userId, via, app, origin ?? null),
       files: this.sessionFiles,
       sealer: this.sealer,
       keepAliveBackend: this.cloud?.kind,
@@ -1935,8 +1956,9 @@ export class ControlPlane {
       const via = entry.via ?? null;
       const own = via ? this.services.get(via.toLowerCase()) : undefined;
       if (!via || !own?.relay || parts[1] !== own.name) throw refused();
-      // The service may still act for the person (a bridge does not know the mode; neither does the relay).
-      if (!(await this.serviceAllowed(caller.user.id, via, null))) throw refused();
+      // The service may still act for the person (a bridge does not know the mode; neither does the relay). A host that
+      // acts for the person (R-7): the grant of the origin of the session.
+      if (!(await this.serviceAllowed(caller.user.id, via, null, viaOrigin(session?.viaChain)))) throw refused();
       if (!session || (session.via ?? "").toLowerCase() !== own.appId) throw refused();
       service = own;
     }
@@ -2249,8 +2271,8 @@ export class ControlPlane {
       const key = listKey ?? `${host.host}/?`;
       const owner = caller.kind === "sandbox" ? `${caller.user.id}/${caller.token.sandboxId}` : caller.user.id;
       if (outcome.refusedRecord && this.gitRefusals.shouldRecord(owner, key, access)) {
-        // S7: the session whose policy refused the repository.
-        const sessionId = outcome.reason === "not_in_run_policy" && caller.kind === "sandbox"
+        // S7: the session whose policy refused the repository, or whose run policy left no person to approve it.
+        const sessionId = (outcome.reason === "not_in_run_policy" || outcome.reason === "not_in_deployment_list") && caller.kind === "sandbox"
           ? await this.sessionStore?.policySession(caller.user.id, caller.token.sandboxId)
           : null;
         await this.audit(caller, "git.refused", {
@@ -2535,9 +2557,10 @@ export class ControlPlane {
   }
 
   /**
-   * A refused call of a known service: an audit row (docs/service-callers.md), then the 403. The actor is the person
-   * only when sand verified the person (a delegated token, or a call that passed the checks); else the app, with the
-   * person that the header claimed in the detail.
+   * A refused call of a known service: an audit row (docs/service-callers.md), then the 403 (`code`: `forbidden`, or
+   * `grant_required` for a grant of the origin that does not hold, R-7). The actor is the person only when sand
+   * verified the person (a delegated token, or a call that passed the checks); else the app, with the person that the
+   * header claimed in the detail.
    */
   private async serviceRefused(
     appId: string,
@@ -2546,32 +2569,58 @@ export class ControlPlane {
     message: string,
     claimed: string | null = null,
     extra: Record<string, unknown> = {},
+    code = "forbidden",
   ): Promise<HttpError> {
     await this.store.audit({
       at: this.now().toISOString(),
       actor: userId ? (isAgentOwner(userId) ? userId : `user:${userId}`) : `app:${appId}`,
       action: "service.refused",
-      detail: { path, reason: message, ...(claimed ? { onBehalfOf: claimed } : {}), ...extra },
+      detail: { path, reason: message, ...(claimed ? { onBehalfOf: claimed } : {}), ...(code !== "forbidden" ? { code } : {}), ...extra },
       via: appId,
     }).catch((error) => console.error("the audit of a refused service call failed", error));
-    return new HttpError(403, "forbidden", message);
+    return new HttpError(403, code, message);
   }
 
   /**
    * Whether a service may still act for a person: allowed, the person admitted, and for an app-only call (`app`
    * true) a grant that holds. `app` null: either mode (a bridge, that does not know how the service called).
+   * An agent host with the mode `app` (R-7, docs/agent-host.md section 15): the grant of the person to `origin` (the
+   * first service of the chain of the session) holds; with no origin, the grant to the host itself.
    */
-  private async serviceAllowed(userId: string, via: string, app: boolean | null): Promise<boolean> {
+  private async serviceAllowed(userId: string, via: string, app: boolean | null, origin: string | null = null): Promise<boolean> {
     const service = this.services.get(via.toLowerCase());
     // An agent owner: only its host, while the host lists the identity (docs/agent-host.md). No grant.
     if (isAgentOwner(userId)) return this.ownerHost(userId, via) !== null;
-    if (service?.agentHost) return false;
+    if (service?.agentHost) {
+      if (!service.modes.includes("app") || !(await this.isAllowedUser(userId))) return false;
+      return (await this.grantProblem(userId, origin ?? service.appId)) === null;
+    }
     if (!service || !(await this.isAllowedUser(userId))) return false;
     const delegated = service.modes.includes("delegated");
     if (app === false || (app === null && delegated)) return delegated;
     if (!service.modes.includes("app")) return false;
+    return (await this.grantProblem(userId, service.appId)) === null;
+  }
+
+  /**
+   * Why the grant of a person to a service does not hold now, or null: it holds. The service must be in
+   * `SAND_SERVICES` with the mode `app` (else `forbidden`); the grant must exist, not be revoked, and not have ended
+   * (else `grant_required`).
+   */
+  private async grantProblem(userId: string, appId: string): Promise<{ code: string; message: string } | null> {
+    const service = this.services.get(appId.toLowerCase());
+    if (!service || !service.modes.includes("app")) {
+      return { code: "forbidden", message: `the service ${appId} is not an allowed service with the mode "app" of this control plane; a person cannot grant it` };
+    }
     const grant = await this.store.getServiceGrant(userId.toLowerCase(), service.appId);
-    return grant !== null && grant.revokedAt === null && this.grantEnd(grant.createdAt) > this.now().toISOString();
+    // A revoked grant stays revoked, also when the app leaves the list and comes back; only a new grant opens it.
+    if (!grant || grant.revokedAt !== null) {
+      return { code: "grant_required", message: `the person did not let the service "${service.name}" act for them; the person grants it in Sand (sand services grant ${service.name})` };
+    }
+    if (this.grantEnd(grant.createdAt) <= this.now().toISOString()) {
+      return { code: "grant_required", message: `the grant of the person for the service "${service.name}" expired; the person must grant it again` };
+    }
+    return null;
   }
 
   /** The end of the grant of a person, from its time of grant. */
@@ -2618,9 +2667,10 @@ export class ControlPlane {
   }
 
   /**
-   * An app-only token of an agent host (docs/agent-host.md). The role `Sand.AgentHost`, no person, and the owner
-   * `agent:<identity>` in `x-sand-owner`, an identity in the list of this host. The actor is only recorded: the host
-   * authorized it.
+   * An app-only token of an agent host (docs/agent-host.md). The role `Sand.AgentHost`, and one of:
+   * - the owner `agent:<identity>` in `x-sand-owner`, an identity in the list of this host (the agent path; no grant);
+   * - a person in `x-sand-on-behalf-of`, when the host also has the mode `app` (R-7, section 15): `carrierCaller`.
+   * The actor is only recorded: the host authorized it. `x-via` is taken from a host only, and recorded.
    */
   private async hostCaller(
     request: Request,
@@ -2637,23 +2687,61 @@ export class ControlPlane {
     if (serviceEvents && request.method === "GET" && path === "/v1/events") {
       return { kind: "service-feed", service, expiresAt: verified.expiresAt ?? null };
     }
-    if (request.headers.has(ON_BEHALF_OF_HEADER)) throw await refuse(`an agent host acts for no person; send ${OWNER_HEADER}, not ${ON_BEHALF_OF_HEADER}`);
-    if (!owner) throw await refuse(`an agent host call must name the owner in the header ${OWNER_HEADER}: agent:<identity>`);
-    if (!owner.startsWith(AGENT_OWNER_PREFIX)) throw await refuse("the owner of an agent host call must be an agent identity (agent:<identity>), not a person");
+    if (request.headers.has(ON_BEHALF_OF_HEADER)) {
+      if (!service.modes.includes("app")) {
+        throw await refuse(`the agent host "${service.name}" may not act for a person: its SAND_SERVICES entry does not have the mode "app"`);
+      }
+      return this.carrierCaller(request, verified, service, path, owner);
+    }
+    if (!owner) throw await refuse(`an agent host call must name the owner in the header ${OWNER_HEADER}: agent:<identity>, or the person in ${ON_BEHALF_OF_HEADER}`);
+    if (!owner.startsWith(AGENT_OWNER_PREFIX)) {
+      throw await refuse(`the owner in ${OWNER_HEADER} must be an agent identity (agent:<identity>); for a person, send ${ON_BEHALF_OF_HEADER}`);
+    }
     const identity = owner.slice(AGENT_OWNER_PREFIX.length);
     if (this.hostOf(identity)?.appId !== service.appId) throw await refuse(`the agent host "${service.name}" may not own the identity "${identity}"`);
-    const rawActor = request.headers.get(ACTOR_HEADER);
-    const actor = rawActor === null ? null : parseActor(rawActor);
-    if (rawActor !== null && !actor) throw new HttpError(400, "invalid", `the header ${ACTOR_HEADER} must be "user:<object ID>" or "agent:<id>"`);
-    const actorName = request.headers.get(ACTOR_NAME_HEADER);
-    if (actorName !== null && (actorName.length > 200 || /[\x00-\x1f\x7f]/.test(actorName))) {
-      throw new HttpError(400, "invalid", `the header ${ACTOR_NAME_HEADER} must be at most 200 characters, with no control character`);
-    }
+    const { actor, actorName } = hostActor(request);
+    const chain = hostChain(request, service);
     const user: User = { id: owner, tenant: this.agents?.tenantId ?? "", login: owner };
     await this.store.upsertUser(user);
     return {
       kind: "service", user, service, mode: "agent-host", expiresAt: verified.expiresAt ?? null,
-      host: { identity, actor, actorName: actorName?.trim() || null },
+      host: { identity, actor, actorName },
+      ...(chain ? { chain } : {}),
+    };
+  }
+
+  /**
+   * R-7 (docs/agent-host.md, section 15): an agent host with the mode `app` acts for the person in
+   * `x-sand-on-behalf-of`. The owner is the person: admitted and signed in once. The first service of `x-via` is the
+   * origin, and the grant of the person to it must hold (`grant_required`); with no `x-via` the host is the origin
+   * and needs the grant itself. The chain is `x-via` and then the host.
+   */
+  private async carrierCaller(
+    request: Request,
+    verified: Extract<VerifiedToken, { kind: "app" }>,
+    service: ServiceApp,
+    path: string,
+    owner: string,
+  ): Promise<ServiceCaller> {
+    const named = (request.headers.get(ON_BEHALF_OF_HEADER) ?? "").trim().toLowerCase();
+    const objectId = OBJECT_ID_PATTERN.test(named) ? named : null;
+    const refuse = (message: string, extra: Record<string, unknown> = {}, code = "forbidden") =>
+      this.serviceRefused(service.appId, null, path, message, objectId ?? (named.slice(0, 200) || null), extra, code);
+    if (!objectId) throw await refuse(`an agent host that acts for a person must name the person (an object ID) in the header ${ON_BEHALF_OF_HEADER}`);
+    if (owner && owner.toLowerCase() !== `user:${objectId}`) {
+      throw await refuse(`send the owner in one header: ${OWNER_HEADER} (agent:<identity>) or ${ON_BEHALF_OF_HEADER} (a person), not both`, { owner: owner.slice(0, 200) });
+    }
+    const { actor, actorName } = hostActor(request);
+    const chain = hostChain(request, service) ?? [`${SERVICE_PRINCIPAL_PREFIX}${service.appId}`];
+    const origin = viaOrigin(chain)!;
+    const problem = await this.grantProblem(objectId, origin);
+    if (problem) throw await refuse(problem.message, { via: chain.join(",") }, problem.code);
+    if (!(await this.isAllowedUser(objectId))) throw await refuse("this user is not admitted to this control plane");
+    const user = await this.store.getUser(objectId);
+    if (!user) throw await refuse("the person has not signed in to this control plane");
+    return {
+      kind: "service", user, service, mode: "app", expiresAt: verified.expiresAt ?? null, chain,
+      carrier: { origin, actor: actor ?? `user:${objectId}`, actorName },
     };
   }
 
@@ -2753,9 +2841,12 @@ export class ControlPlane {
       return json({ revoked: await this.deleteSandbox(caller, caller.user, id) });
     }
     if (area === "sessions" && this.sessions) {
+      const facts = caller.host ?? caller.carrier;
       const user = {
         ...caller.user, via: appId, until: caller.expiresAt, app: caller.mode === "app",
-        ...(caller.host ? { host: { actor: caller.host.actor, actorName: caller.host.actorName } } : {}),
+        ...(facts ? { host: { actor: facts.actor, actorName: facts.actorName } } : {}),
+        ...(caller.chain ? { chain: caller.chain } : {}),
+        ...(caller.carrier ? { origin: caller.carrier.origin } : {}),
       };
       const answer = await this.sessions.client(request, url, parts, user, this.sandboxHost(caller, caller.user, origin));
       if (!answer) throw forbidden();
@@ -2847,7 +2938,8 @@ export class ControlPlane {
       // A grant of an app that is no longer allowed stays in the list (unlisted), thus the person can revoke it.
       const unlisted = [...grants.values()].filter((grant) => !this.services.has(grant.appId));
       return json({
-        services: [...this.services.values()].filter((service) => !service.agentHost).map((service) => {
+        // An agent host is listed only with the mode `app` (R-7): a person grants it when it is itself the origin.
+        services: [...this.services.values()].filter((service) => !service.agentHost || service.modes.includes("app")).map((service) => {
           const grant = grants.get(service.appId);
           // The relay settings (an address and an audience) stay in the control plane.
           return { appId: service.appId, name: service.name, modes: service.modes, grant: grant ? grantView(grant) : null };
@@ -3777,7 +3869,11 @@ export class ControlPlane {
       // After "start" the bridge must start again: a stop ends all processes of the sandbox.
       await run.step("bridge", async (log) => {
         log.line(`Starting the chat bridge of the agent ${harness}.`);
-        const { sessionId, bridge } = await this.sessions!.ensureChat(user, { sandboxId: entry.sandboxId, name: entry.name, backend: entry.backend, harness, via: entry.via ?? null });
+        const { sessionId, bridge } = await this.sessions!.ensureChat(user, {
+          sandboxId: entry.sandboxId, name: entry.name, backend: entry.backend, harness, via: entry.via ?? null,
+          // R-7: a sandbox that an agent host made for a person: its chat session keeps the chain (the origin's grant).
+          ...(caller.kind === "service" && caller.carrier && caller.chain ? { viaChain: caller.chain } : {}),
+        });
         await this.audit(caller, "session.bridge", { sandboxId: entry.sandboxId, sessionId, state: bridge.state, ...(bridge.state === "failed" ? { message: bridge.message } : {}) });
         if (bridge.state === "failed") log.line(bridge.message, "error");
         else log.line(bridge.state === "running" ? "The bridge runs." : "The bridge started. The agent connects in some seconds.");
@@ -3923,6 +4019,29 @@ export class ControlPlane {
     return `no Git host of this control plane serves ${key}`;
   }
 
+  /**
+   * R-7 (docs/agent-host.md, section 15; platform ADR 0015, decision 7): why a person cannot pay for a session that an
+   * agent host makes for them, or null. The person needs a valid model login (when this control plane has a model
+   * gateway) and, with `git` other than `none`, a Git login for the host of each repository of the policy. Never the
+   * login of the agent: no fallback.
+   */
+  private async ownerLoginProblem(user: User, policy: SessionPolicy | null): Promise<string | null> {
+    if (this.gateway && (await this.gatewayLogins(user.id)).length === 0) {
+      return 'the person has no valid model login; the person signs in to a model provider in Sand (Settings, or "sand login <provider>"). The login of the agent is never used for a person';
+    }
+    if (!policy || policy.git === "none") return null;
+    const seen = new Set<string>();
+    const missing: GitHost[] = [];
+    for (const repo of policy.repositories ?? []) {
+      const target = this.cloneTarget(repo);
+      if (typeof target === "string" || seen.has(target.host.host)) continue;
+      seen.add(target.host.host);
+      if ((await this.gitLogin(user.id, target.host)) === null) missing.push(target.host);
+    }
+    if (missing.length === 0) return null;
+    return `the person has no Git login for ${missing.map((host) => host.host).join(", ")}; the person signs in with ${missing.map((host) => `"sand login ${host.name}"`).join(", ")}`;
+  }
+
   /** The login of a person for a Git host, refreshed if it is due. Null: no usable login. */
   private async gitLogin(userId: string, host: GitHost): Promise<unknown | null> {
     // An agent owner has no Git login: the Git policy of its identity is its only Git access (ADR 0005).
@@ -3985,14 +4104,21 @@ export class ControlPlane {
    * (docs/repository-approvals.md, section 4). With `outside: "ask"`, a person who selects the key approves it for
    * the new sandbox (Q4: a grant `via: "create"` before the clone); a service for a person gets `needs_approval`
    * (the person approves; nobody approves for a person). An agent host, and each caller with `outside: "deny"`:
-   * refused.
+   * refused. `runPolicy` (the new sandbox gets `policy.repositories`), and an agent host that acts for a person
+   * (R-7): refused too, as the Git proxy refuses them (`not_in_deployment_list`; platform ADR 0015, decision 4).
    */
-  private repoListProblem(caller: Caller, repo: string): { code: string; message: string } | null {
+  private repoListProblem(caller: Caller, repo: string, runPolicy = false): { code: string; message: string } | null {
     const access = this.listOf(repo);
     if (!access || access.read) return null;
     const shown = displayKey(this.listKey(repo));
     if (caller.kind === "service" && caller.host) {
       return { code: "forbidden", message: `${shown} is not on the repository list of this deployment (gitRepositories); an operator can add it` };
+    }
+    if (runPolicy || (caller.kind === "service" && caller.carrier)) {
+      return {
+        code: "not_allowed",
+        message: `${shown} is not on the repository list of this deployment (gitRepositories), and a run with "policy.repositories" has no person to approve it; an operator can add it`,
+      };
     }
     if (access.outside === "ask" && caller.kind === "user" && !isAgentOwner(caller.user.id)) return null;
     if (access.outside === "ask" && caller.kind === "service") {
@@ -4243,7 +4369,9 @@ export class ControlPlane {
         const target = this.cloneTarget(repo);
         return typeof target === "string" ? target : null;
       },
-      repoListProblem: (repo) => this.repoListProblem(caller, repo),
+      repoListProblem: (repo, runPolicy) => this.repoListProblem(caller, repo, runPolicy),
+      // R-7: a host that acts for a person; the person pays with their own logins (docs/agent-host.md, section 15).
+      ...(caller.kind === "service" && caller.carrier ? { loginProblem: (policy: SessionPolicy | null) => this.ownerLoginProblem(user, policy) } : {}),
       newSandbox: async ({ repos, progress, instructions, from, labels, feeds, ...input }) => {
         // Start fresh (0.20.0): the size, the egress, the labels and the image of the old sandbox; an empty workspace.
         const source = from ? await this.store.getSandbox(user.id, from) : null;
@@ -5405,24 +5533,56 @@ export class ControlPlane {
 
   private actorOf(caller: Caller): string {
     if (caller.kind === "sandbox") return `sandbox:${caller.token.sandboxId}`;
-    // An agent host: the actor that the host named, else the agent owner (docs/agent-host.md).
+    // An agent host: the actor that the host named, else the agent owner (docs/agent-host.md). For a person (R-7): the
+    // actor that the host named, else the person.
     if (caller.kind === "service" && caller.host) return caller.host.actor ?? caller.user.id;
+    if (caller.kind === "service" && caller.carrier) return caller.carrier.actor;
     return isAgentOwner(caller.user.id) ? caller.user.id : `user:${caller.user.id}`;
   }
 
   private async audit(caller: Caller, action: string, detail: Record<string, unknown>): Promise<void> {
+    const facts = caller.kind === "service" ? (caller.host ?? caller.carrier) : undefined;
     await this.store.audit({
       at: this.now().toISOString(),
       actor: this.actorOf(caller),
       action,
-      // An agent host: the owner is the agent, the actor is who acted (docs/agent-host.md).
-      detail: caller.kind === "service" && caller.host
-        ? { ...detail, owner: caller.user.id, ...(caller.host.actorName ? { actorName: caller.host.actorName } : {}) }
+      // An agent host: the owner is the agent or the person (R-7), the actor is who acted (docs/agent-host.md).
+      detail: caller.kind === "service" && facts
+        ? { ...detail, owner: isAgentOwner(caller.user.id) ? caller.user.id : `user:${caller.user.id}`, ...(facts.actorName ? { actorName: facts.actorName } : {}) }
         : detail,
-      // A service acted for the user (docs/service-callers.md): its app ID next to the user.
-      ...(caller.kind === "service" ? { via: caller.service.appId } : {}),
+      // A service acted for the user (docs/service-callers.md): its app ID next to the user. An agent host call with
+      // `x-via`: the chain, the origin first and the host last (docs/agent-host.md, section 15).
+      ...(caller.kind === "service" ? { via: caller.chain ? caller.chain.join(",") : caller.service.appId } : {}),
     });
   }
+}
+
+/** The actor headers of an agent host call (docs/agent-host.md, section 5). Malformed: 400. */
+function hostActor(request: Request): { actor: string | null; actorName: string | null } {
+  const rawActor = request.headers.get(ACTOR_HEADER);
+  const actor = rawActor === null ? null : parseActor(rawActor);
+  if (rawActor !== null && !actor) throw new HttpError(400, "invalid", `the header ${ACTOR_HEADER} must be "user:<object ID>" or "agent:<id>"`);
+  const actorName = request.headers.get(ACTOR_NAME_HEADER);
+  if (actorName !== null && (actorName.length > 200 || /[\x00-\x1f\x7f]/.test(actorName))) {
+    throw new HttpError(400, "invalid", `the header ${ACTOR_NAME_HEADER} must be at most 200 characters, with no control character`);
+  }
+  return { actor, actorName: actorName?.trim() || null };
+}
+
+/**
+ * The chain of an agent host call (platform ADR 0015, decision 2; docs/agent-host.md, section 15): the services of
+ * `x-via`, then the host (not twice when the host already is last). Null: no `x-via`. Malformed: 400.
+ */
+function hostChain(request: Request, host: ServiceApp): string[] | null {
+  const raw = request.headers.get(VIA_HEADER);
+  if (raw === null) return null;
+  const via = parseVia(raw);
+  if (via === null) {
+    throw new HttpError(400, "invalid", `the header ${VIA_HEADER} must be at most 8 comma-separated service principals "service:<app ID>", the origin first`);
+  }
+  if (via.length === 0) return null;
+  const self = `${SERVICE_PRINCIPAL_PREFIX}${host.appId}`;
+  return via.at(-1) === self ? via : [...via, self];
 }
 
 /**

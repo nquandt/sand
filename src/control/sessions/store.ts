@@ -84,6 +84,8 @@ export interface CreateSession {
   capabilities?: string[];
   /** The app ID of the service that makes the session for its owner (docs/service-callers.md). */
   via?: string | null;
+  /** The chain of services of an agent host call with `x-via` (docs/agent-host.md, section 15). Null: none. */
+  viaChain?: string[] | null;
   /** Opaque labels (validated by the caller: contract `LabelMap`). Sand sets `sand.*` keys only. */
   labels?: Record<string, string>;
   /** S5: the limits that the control plane enforces (validated by the caller). Not there: none. */
@@ -214,6 +216,7 @@ interface SessionRow {
   updated_at: string;
   archived_at: string | null;
   via?: string | null;
+  via_chain?: string | null;
   last_read_seq?: number | null;
   last_checkpoint_at?: string | null;
 }
@@ -302,6 +305,7 @@ const toSession = (
   usedRepos: repos.used,
   reportedRepos: repos.reported,
   via: row.via ?? null,
+  viaChain: row.via_chain ? row.via_chain.split(",") : null,
   labels,
   lastSeq: num(row.last_seq),
   lastReadSeq: num(row.last_read_seq),
@@ -406,11 +410,11 @@ export class SessionStore {
     await this.db.tx(async (tx) => {
       await tx.run(
         `INSERT INTO sessions (id, project_id, title, owner_user_id, visibility, mode, source, harness, status, status_version,
-          attention, current_sandbox_id, backend, capabilities, native_key, last_seq, last_turn_end_seq, created_at, updated_at, via)
-         VALUES (?, ?, ?, ?, 'private', ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+          attention, current_sandbox_id, backend, capabilities, native_key, last_seq, last_turn_end_seq, created_at, updated_at, via, via_chain)
+         VALUES (?, ?, ?, ?, 'private', ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
         id, projectId, input.title, input.ownerUserId, input.mode, input.source, input.harness, status,
         input.currentSandboxId ?? null, input.backend, JSON.stringify(input.capabilities ?? []), input.nativeKey ?? null, at, at,
-        input.via ?? null,
+        input.via ?? null, input.viaChain?.length ? input.viaChain.join(",") : null,
       );
       const approvalMode = input.approvalMode ?? "auto";
       const approvalStatus = input.mode === "chat" && input.source === "bridge" ? "pending" : "applied";
@@ -988,9 +992,16 @@ export class SessionStore {
     return rows.map((row) => row.id);
   }
 
-  /** The IDs of the sessions of a person that a service made (`via`). */
-  async sessionIdsVia(userId: string, via: string): Promise<string[]> {
-    const rows = await this.db.all<{ id: string }>("SELECT id FROM sessions WHERE owner_user_id = ? AND via = ?", userId, via);
+  /**
+   * The IDs of the sessions of a person that act on the grant of this app: those that the service made (`via`, no
+   * chain), and those that an agent host made with this app first in the chain (R-7, docs/agent-host.md section 15).
+   */
+  async sessionIdsOfOrigin(userId: string, appId: string): Promise<string[]> {
+    const origin = `service:${appId}`;
+    const rows = await this.db.all<{ id: string }>(
+      "SELECT id FROM sessions WHERE owner_user_id = ? AND ((via = ? AND via_chain IS NULL) OR via_chain = ? OR via_chain LIKE ?)",
+      userId, appId, origin, `${origin},%`,
+    );
     return rows.map((row) => row.id);
   }
 
@@ -1473,9 +1484,13 @@ export class SessionStore {
     return sumUsageEvents(rows.map((row) => JSON.parse(row.data) as UsageEventData));
   }
 
+  /**
+   * The queue in arrival order. Two prompts can have the same `created_at` (one millisecond); the `rowid` (the order of
+   * the inserts, one write at a time) breaks the tie, never the random `id`.
+   */
   async queue(sessionId: string): Promise<Prompt[]> {
     const rows = await this.db.all<PromptRow>(
-      "SELECT * FROM prompts WHERE session_id = ? AND status IN ('queued', 'processing') ORDER BY created_at, id", sessionId,
+      "SELECT * FROM prompts WHERE session_id = ? AND status IN ('queued', 'processing') ORDER BY created_at, rowid", sessionId,
     );
     return rows.map(toPrompt);
   }
@@ -1488,7 +1503,7 @@ export class SessionStore {
     return this.db.tx(async (tx) => {
       const busy = await tx.get("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId);
       if (busy) return null;
-      const next = await tx.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1", sessionId);
+      const next = await tx.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, rowid LIMIT 1", sessionId);
       if (!next) return null;
       return this.startIn(tx, sessionId, next);
     });
@@ -2003,7 +2018,7 @@ export class SessionStore {
           },
         });
       }
-      const queued = await tx.all<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, id", sessionId);
+      const queued = await tx.all<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'queued' ORDER BY created_at, rowid", sessionId);
       for (const prompt of queued) {
         await tx.run("UPDATE prompts SET status = 'canceled', error = ?, completed_at = ? WHERE id = ?", reason, at, prompt.id);
         events.push({ type: "prompt.canceled", actor: "control", promptId: prompt.id, data: { promptId: prompt.id, reason } });
@@ -2137,7 +2152,7 @@ export class SessionStore {
 
   /** The last prompt if it failed: the person can retry it. Null if a later prompt exists or the last one did not fail. */
   async lastFailure(sessionId: string): Promise<{ promptId: string; content: string; error: string; recovery: string; model?: string } | null> {
-    const row = await this.db.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", sessionId);
+    const row = await this.db.get<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", sessionId);
     if (!row || row.status !== "failed") return null;
     const error = redact(row.error ?? "") || "no reason";
     const model = await this.modelIn(this.db, sessionId);

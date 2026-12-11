@@ -284,6 +284,10 @@ test("a service profile may be an agent host; it is checked as at the start of t
   const relay = { url: "https://agentplane.example.test/v1/run-tools", audience: "api://agentplane", mcp: true };
   const withRelay = parseDeploymentArgs([], profile({ services: [{ appId: service, mode: "agent-host", name: "agentplane", agentHost: { identities: ["supply-dev"] }, relay }] }));
   expect(JSON.parse(withRelay.values.services!)[0].relay).toEqual(relay);
+  // R-7: a host that also acts for people: "mode": ["agent-host", "app"]. Another list of modes is refused.
+  const both = parseDeploymentArgs([], profile({ services: [{ appId: service, mode: ["agent-host", "app"], name: "agentplane", agentHost: { identities: ["supply-dev"] } }] }));
+  expect(JSON.parse(both.values.services!)[0].modes).toEqual(["agent-host", "app"]);
+  expect(() => parseDeploymentArgs([], profile({ services: [{ appId: service, mode: ["agent-host", "delegated"], name: "agentplane", agentHost: { identities: ["supply-dev"] } }] }))).toThrow(/mode/);
 });
 
 test("--skip-entra is off by default and requires the reuse of existing registrations", () => {

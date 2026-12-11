@@ -108,7 +108,8 @@ app-only service has a window of one minor release (platform ADR 0015: the old f
 release): in 0.32.0 its session without them is made, with the audit record `session.policy_missing` (`caller`,
 `owner`, `sessionId`, `sandboxId`; `src/control/sessions/api.ts:1078`) and the answer header
 `x-sand-deprecation: policy-required-next-minor`; its sandbox then has no repository list (approvals as before).
-0.33.0 removes the window (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:102`): then `400
+The window goes on in 0.33.0, as Orchestra does not send the policy yet; the release that ends it sets
+`APP_RUN_POLICY_REQUIRED` (`src/control/sessions/api.ts:114`) to true: then `400
 policy_required`. A person's own session (CLI, web), a delegated token of a service and an agent owner: optional, as
 before.
 
@@ -140,7 +141,11 @@ thus a refusal never reaches the Git host:
   `remote: sand: Do not try another way to get this repository. Tell the user, and do other work.` Audit
   `git.refused` with `reason: "not_in_run_policy"`, `repository`, `access`, `sandboxId` and `sessionId` (the
   session that made the policy), at most once an hour for each sandbox, repository and access. A key in
-  `repositories` that the deployment list does not have still goes to the approvals of the person
+  `repositories` that the deployment list does not have (with `outside: "ask"`) is refused too, with no approval
+  request (platform ADR 0015, decision 4): `remote: sand: github.com/<owner>/<name> is not on the repository list of
+  this deployment, and this run has no person to approve it: this sandbox cannot use it.`, the same second line, and
+  `git.refused` with `reason: "not_in_deployment_list"` and the `sessionId`. A `repos` clone of such a key at the
+  create is `403 not_allowed`. A sandbox with no run policy (a person's own session) keeps the approvals
   (repository-approvals.md).
 
 **Pull requests.** Sand has no pull-request API of its own: an agent opens a pull request with an MCP tool of a

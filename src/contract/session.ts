@@ -417,6 +417,12 @@ export const Session = z.object({
   reportedRepos: z.array(z.string()).default([]),
   /** The app ID of the service that created the session for its owner (docs/service-callers.md). Null: the owner. */
   via: z.string().nullable().default(null),
+  /**
+   * The chain of services of a session that an agent host made with `x-via` (platform ADR 0015, decision 2; R-7):
+   * principals, the origin first and the host last, for example `["service:<origin>", "service:<host>"]`. For a host
+   * that acts for a person, the grant of the person to the first service holds. Null: no chain.
+   */
+  viaChain: z.array(z.string()).nullable().default(null),
   /** Opaque labels of the caller (and `sand.*` labels that sand sets). Sand never interprets the others. */
   labels: LabelMap.default({}),
   lastSeq: z.number().int(),
