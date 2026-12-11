@@ -8,7 +8,7 @@ export const VERSION: string = manifest.version;
  * the recipe changes something that the CLI or the service relies on.
  * The image holds the number in the file IMAGE_VERSION_PATH.
  */
-export const IMAGE_VERSION = 31;
+export const IMAGE_VERSION = 32;
 export const IMAGE_VERSION_PATH = "/etc/sand-image";
 /** The first image recipe with a bridge that restores a session (docs/session-state.md, section 5). A move needs it. */
 export const RESTORE_IMAGE_VERSION = 15;

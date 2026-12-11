@@ -18,7 +18,12 @@
  * starts at the start of the program and after each Docker connection that gets an answer; it stops when the Docker
  * host does not answer (it is stopped or gone). The routes stay until the next answer.
  *
- * The file uses only Bun, the built-in modules, forwarder.ts, names.ts, relay.ts and dial.ts. The base image has it as
+ * The held dial of the builder (held-dial.ts, docs/docker-design.md, "A slow start of the builder"): while the Docker
+ * host does not answer, the dial of buildx (`docker exec -i sand-builder buildctl dial-stdio`) gets its answers here,
+ * and its bytes go to the broker when the Docker host answers. Each other request goes to the Docker host as before.
+ *
+ * The file uses only Bun, the built-in modules, forwarder.ts, names.ts, relay.ts, dial.ts, held-dial.ts and
+ * dial-error.ts. The base image has it as
  * a compiled program, /usr/local/bin/sand-docker-tunnel. The control plane starts it (DOCKER_TUNNEL_START in
  * src/control/docker-host.ts).
  *
@@ -35,6 +40,7 @@
  * - SAND_TOKEN_FILE: the token file (default $HOME/.sand/token).
  * - SAND_IROH: the relay tool (default /usr/local/bin/sand-iroh; not there: exec only). SAND_IROH_KEY: its key file.
  * - SAND_DOCKER_RELAY: "0" never asks for the relay mode.
+ * - SAND_DOCKER_HELD_DIAL: "0" turns off the held dial of the builder.
  */
 
 import { mkdirSync, readFileSync, watch } from "node:fs";
@@ -42,6 +48,7 @@ import { dirname } from "node:path";
 import { Duplex } from "node:stream";
 import { applyNames, Forwarder, Router, routesOf, type Dial, type PortsAnswer } from "../docker-broker/forwarder.ts";
 import { AUTHORITY_DIR } from "../docker-broker/names.ts";
+import { HeldDials, type HeldDialOptions, type LocalStream, parseRequest } from "./held-dial.ts";
 import { RelayTunnel } from "./relay.ts";
 
 export const BROKER_PORT = 2375;
@@ -111,6 +118,12 @@ export interface TunnelConnection {
   onclose: (error?: string) => void;
   /** Bytes that wait for the WebSocket. */
   readonly buffered: number;
+  /**
+   * False until the port in the Docker host is connected (the exec tunnel: the text "ready"), then `onready` is called.
+   * Not set: connected when the promise of the connection resolves (the relay, after its frame "r").
+   */
+  readonly ready?: boolean;
+  onready?: () => void;
 }
 
 /**
@@ -125,6 +138,7 @@ export function dial(port: number, address: TunnelAddress = readTokenFile(), opt
     socket.binaryType = "arraybuffer";
     let open = false;
     let closed = false;
+    let ready = false;
     let failure: string | undefined;
     let closeHandler: (error?: string) => void = () => undefined;
     let attached = false;
@@ -153,6 +167,10 @@ export function dial(port: number, address: TunnelAddress = readTokenFile(), opt
       get buffered() {
         return socket.bufferedAmount;
       },
+      get ready() {
+        return ready;
+      },
+      onready: () => undefined,
     };
     socket.onopen = () => {
       open = true;
@@ -165,7 +183,11 @@ export function dial(port: number, address: TunnelAddress = readTokenFile(), opt
       }
       if (event.data === EOF) deliver(() => connection.onend());
       else if (event.data.startsWith(ERROR)) failure = event.data.slice(ERROR.length);
-      // READY: nothing to do; the data can pass before it.
+      else if (event.data === READY && !ready) {
+        // The data can pass before it; the held dial (held-dial.ts) waits for it.
+        ready = true;
+        deliver(() => connection.onready?.());
+      }
     };
     socket.onerror = () => undefined;
     socket.onclose = (event) => {
@@ -400,6 +422,19 @@ interface Client {
   ending: boolean;
   received: boolean;
   closed: boolean;
+  /**
+   * With the held dial (held-dial.ts): "head" while the first request head is read, then "pipe" (the bytes go to the
+   * Docker host) or "local" (this program answers). Without it: "pipe" from the start.
+   */
+  phase: "head" | "pipe" | "local";
+  /** The port in the Docker host is connected. */
+  ready: boolean;
+  /** The wait for a running Docker host (GRACE_MS). */
+  grace: ReturnType<typeof setTimeout> | null;
+  /** The answer of this program ("local"). */
+  local: LocalStream | null;
+  /** The request is a ping: its answer gives the API version of the broker. */
+  ping: boolean;
 }
 
 type ClientSocket = Bun.Socket<Client>;
@@ -447,7 +482,7 @@ function fail(socket: ClientSocket, message: string, log: (line: string) => void
 }
 
 /** Open the WebSocket of one TCP connection, and connect the two. */
-function open(socket: ClientSocket, dialer: Dialer, log: (line: string) => void, onUse?: () => void): void {
+function open(socket: ClientSocket, dialer: Dialer, log: (line: string) => void, onUse?: () => void, held?: HeldDials): void {
   let opening: Promise<TunnelConnection>;
   try {
     opening = dialer(socket.data.port);
@@ -458,23 +493,120 @@ function open(socket: ClientSocket, dialer: Dialer, log: (line: string) => void,
     (connection) => {
       const state = socket.data;
       if (state.closed) return connection.close();
+      if (state.closed || state.phase === "local") return connection.close();
       state.connection = connection;
       connection.ondata = (data) => {
         if (!state.received) onUse?.();
+        if (!state.received && state.ping) held?.learn(data);
         state.received = true;
         send(socket, data);
       };
       connection.onend = () => endClient(socket);
+      const ready = () => {
+        if (state.ready) return;
+        state.ready = true;
+        held?.noteReady();
+        if (held) decide(socket, held);
+      };
+      connection.onready = ready;
       connection.onclose = (error) => {
         if (error) return fail(socket, error, log);
         endClient(socket);
       };
-      for (const data of state.early.splice(0)) connection.write(data);
-      if (state.earlyEnd) connection.end();
-      socket.resume();
+      if (connection.ready !== false) ready();
+      if (state.phase === "pipe") toBroker(socket);
     },
-    (error: unknown) => fail(socket, error instanceof Error ? error.message : String(error), log),
+    (error: unknown) => {
+      if (socket.data.phase === "local") return;
+      fail(socket, error instanceof Error ? error.message : String(error), log);
+    },
   );
+}
+
+/** The bytes of the client go to the Docker host (now, or when the connection is open). */
+function toBroker(socket: ClientSocket): void {
+  const state = socket.data;
+  state.phase = "pipe";
+  if (state.grace) clearTimeout(state.grace);
+  state.grace = null;
+  const connection = state.connection;
+  if (!connection) {
+    // Read no more until the connection is open.
+    socket.pause();
+    return;
+  }
+  for (const data of state.early.splice(0)) connection.write(data);
+  if (state.earlyEnd) connection.end();
+  socket.resume();
+}
+
+/**
+ * The first request of a connection, with the held dial (held-dial.ts): to the Docker host, or answered here while
+ * the Docker host does not answer.
+ */
+function decide(socket: ClientSocket, held: HeldDials): void {
+  const state = socket.data;
+  if (state.phase !== "head" || state.closed) return;
+  const bytes = Buffer.concat(state.early);
+  const request = parseRequest(bytes);
+  if (request === null) return;
+  if (request === "other") return toBroker(socket);
+  // The body of an exec create in the builder is needed (small); no other body is waited for.
+  if (held.needsBody(request) && bytes.length < request.headLength + request.bodyLength) return;
+  const kind = held.kind(request, bytes.subarray(request.headLength));
+  if (kind === null) return toBroker(socket);
+  state.ping = kind === "ping";
+  if (kind !== "held") {
+    if (state.ready) return toBroker(socket);
+    if (!held.cold && held.graceMs > 0) {
+      state.grace ??= setTimeout(() => {
+        state.grace = null;
+        if (state.phase !== "head" || state.ready) return;
+        held.noteCold();
+        decide(socket, held);
+      }, held.graceMs);
+      return;
+    }
+  }
+  if (state.grace) clearTimeout(state.grace);
+  state.grace = null;
+  const client = {
+    write: (data: Uint8Array) => send(socket, data),
+    end: () => endClient(socket),
+    destroy: () => socket.terminate(),
+    pause: () => socket.pause(),
+    resume: () => socket.resume(),
+  };
+  const outcome = held.answer(kind, request, bytes, client);
+  if ("pipe" in outcome) {
+    state.early = [outcome.pipe];
+    return toBroker(socket);
+  }
+  state.phase = "local";
+  state.early = [];
+  state.local = outcome.local;
+  // The connection to the Docker host is not used (the Docker host still starts: the control plane does not stop it).
+  const unused = state.connection;
+  state.connection = null;
+  if (unused) {
+    unused.ondata = () => undefined;
+    unused.onend = () => undefined;
+    unused.onready = () => undefined;
+    unused.onclose = () => undefined;
+    unused.close();
+  }
+  if (state.earlyEnd) outcome.local.end();
+  socket.resume();
+}
+
+/** The client is gone. */
+function closeClient(socket: ClientSocket): void {
+  const state = socket.data;
+  state.closed = true;
+  if (state.grace) clearTimeout(state.grace);
+  state.grace = null;
+  state.connection?.close();
+  state.local?.close();
 }
 
 /** Wait until the WebSocket has sent most of its data, then read from the client again. */
@@ -496,6 +628,11 @@ export function serveTunnel(options: {
   log?: (line: string) => void;
   /** A connection to the broker got an answer (the Docker host runs). */
   onUse?: () => void;
+  /**
+   * The held dial of the builder (held-dial.ts): the dial of buildx gets its answers here while the Docker host starts.
+   * Not set: each byte goes to the Docker host.
+   */
+  heldDial?: Omit<HeldDialOptions, "dialer" | "onUse" | "log">;
 }): Bun.TCPSocketListener<Client> {
   const host = options.host ?? "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
@@ -504,6 +641,7 @@ export function serveTunnel(options: {
   const address = options.address ?? (() => readTokenFile());
   const dialer = options.dialer ?? execDialer(address);
   const log = options.log ?? (() => undefined);
+  const held = options.heldDial && (options.target ?? BROKER_PORT) === BROKER_PORT ? new HeldDials({ ...options.heldDial, dialer, onUse: options.onUse, log }) : undefined;
   return Bun.listen<Client>({
     hostname: host,
     port: options.port ?? BROKER_PORT,
@@ -511,12 +649,31 @@ export function serveTunnel(options: {
     allowHalfOpen: true,
     socket: {
       open(socket) {
-        socket.data = { port: options.target ?? BROKER_PORT, connection: null, early: [], earlyEnd: false, queue: [], ending: false, received: false, closed: false };
-        open(socket, dialer, log, options.onUse);
+        socket.data = {
+          port: options.target ?? BROKER_PORT,
+          connection: null,
+          early: [],
+          earlyEnd: false,
+          queue: [],
+          ending: false,
+          received: false,
+          closed: false,
+          phase: held ? "head" : "pipe",
+          ready: false,
+          grace: null,
+          local: null,
+          ping: false,
+        };
+        open(socket, dialer, log, options.onUse, held);
       },
       data(socket, chunk) {
         const state = socket.data;
         const data = new Uint8Array(chunk);
+        if (state.phase === "local") return state.local?.push(Buffer.from(data));
+        if (state.phase === "head") {
+          state.early.push(data);
+          return decide(socket, held!);
+        }
         if (!state.connection) {
           state.early.push(data);
           // Read no more until the WebSocket is open.
@@ -533,16 +690,16 @@ export function serveTunnel(options: {
         flush(socket);
       },
       end(socket) {
-        if (socket.data.connection) socket.data.connection.end();
-        else socket.data.earlyEnd = true;
+        const state = socket.data;
+        if (state.phase === "local") return state.local?.end();
+        if (state.phase === "pipe" && state.connection) state.connection.end();
+        else state.earlyEnd = true;
       },
       close(socket) {
-        socket.data.closed = true;
-        socket.data.connection?.close();
+        closeClient(socket);
       },
       error(socket) {
-        socket.data.closed = true;
-        socket.data.connection?.close();
+        closeClient(socket);
       },
     },
   } as Bun.TCPSocketListenOptions<Client>);
@@ -563,7 +720,9 @@ if (import.meta.main) {
   const authorityDir = process.env.SAND_NAMES_CA_DIR || AUTHORITY_DIR;
   const onAnswer = (answer: PortsAnswer) => relay?.noteContainers(answer.ports.length + (answer.names?.length ?? 0));
   const poller = forwarder ? new PortsPoller({ forwarder, router, authorityDir, address, dialer, onAnswer, hosts: listen, ready: (signal) => waitForTokenFile(tokenFilePath(), signal) }) : null;
-  serveTunnel({ host, port: Number(port), target, dialer, onUse: () => poller?.poke(), log });
+  // The held dial of the builder (held-dial.ts): SAND_DOCKER_HELD_DIAL=0 turns it off.
+  const heldDial = process.env.SAND_DOCKER_HELD_DIAL === "0" ? undefined : {};
+  serveTunnel({ host, port: Number(port), target, dialer, onUse: () => poller?.poke(), log, heldDial });
   console.log(`sand-docker-tunnel: ${host}:${port} goes to the port ${target} of the Docker host`);
   process.on("SIGTERM", () => {
     forwarder?.close();

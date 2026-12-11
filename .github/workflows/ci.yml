@@ -112,7 +112,8 @@ jobs:
   # BuildKit in a sandbox with a real engine (test/buildkit-engine.test.ts; docs/ci.md): the Docker broker in front of
   # the engine of the runner, the docker CLI, Compose and buildx of the base image (the versions and checksums of
   # images/base/Dockerfile), the builder `sand` of /etc/sand-env, builds, Compose, the egress proxy of Sand on an
-  # internal network, the refusals and a second sandbox.
+  # internal network, the refusals and a second sandbox; a slow start of the builder (sandbox E) and of the Docker host
+  # (sandbox F: the tunnel client of the sandbox with the held dial).
   buildkit:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

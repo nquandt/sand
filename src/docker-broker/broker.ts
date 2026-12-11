@@ -97,7 +97,7 @@ import { hostNames, httpPort, LABEL_DOMAIN, LABEL_HTTP_PORT } from "./names.ts";
 import { IMAGE_DOMAIN, isReserved, namespaceOf, NamespaceStream, ownEvent, parseImageName, sandboxImage, sandboxRepository, streamsImageNames, visibleImage, visibleImages } from "./images.ts";
 import { BUILDER_APPARMOR_PROFILE, BUILDER_CA_DIR, BUILDER_CONFIG_DIR, BUILDER_CONFIG_FILE, BUILDER_NAME, BUILDKIT_DIGEST, BUILDKIT_LOCAL_IMAGE, type BuilderSettings, builderAppArmor, builderConfig, builderContainer, builderImages, certificateArchive, imageDigest, isBuilderImage, isCertificate, builderExec, builderName, DEFAULT_BUILDER, fileArchive, LABEL_BUILDER, LABEL_BUILDER_CONFIG } from "./builder.ts";
 import { REGISTRY_CACHE_MB, startRegistry } from "./registry.ts";
-import { GrpcRefusal, h2Settings, SettingsAckFilter, stdFrame } from "./dial-error.ts";
+import { dialAnswered, execStreamHead, GrpcRefusal, h2Settings, heldExecInspect, MAX_DIAL_MESSAGE, SettingsAckFilter, startingBuilderInspect, stdFrame } from "./dial-error.ts";
 import { ChunkedBody, ChunkEncoder, LengthBody, LoadRefusal, LoadRewriter } from "./load.ts";
 
 export const LABEL_SANDBOX = "sand.sandbox";
@@ -1875,8 +1875,6 @@ function loadRoute(options: BrokerOptions, plan: RequestPlan, incoming: Incoming
 const FAILED_EXEC = "sand-builder-failed-";
 /** The most execs of a failed builder that the broker keeps (the oldest goes). */
 const MAX_FAILED_EXECS = 64;
-/** The longest message in a gRPC answer (one HTTP/2 frame). */
-const MAX_DIAL_MESSAGE = 4000;
 
 /**
  * The builder cannot run (ensureBuilder failed): `docker exec -i sand-builder buildctl dial-stdio` (buildx) must still
@@ -1905,23 +1903,19 @@ function failedExecRoute(state: PortsState, client: HalfOpenSocket, incoming: In
   const { message, stdin } = state.failedExecs.get(id)!;
   if (action === "json") {
     state.failedExecs.delete(id);
-    const exec = { ID: id, Running: false, ExitCode: 1, ContainerID: "", OpenStdin: true, ProcessConfig: { entrypoint: "buildctl", arguments: ["dial-stdio"], tty: false } };
-    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(exec)));
+    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(heldExecInspect(id, true, true))));
   }
   if (action === "resize" || incoming.method !== "POST") return send(client, 200, [], Buffer.alloc(0));
   const upgrade = incoming.headers.some((header) => /^upgrade:/i.test(header));
-  client.write(
-    upgrade
-      ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
-      : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n",
-  );
+  client.write(execStreamHead(upgrade));
   client.write(stdFrame(2, Buffer.from(`${message}\n`)));
   // No stdin (a person ran the exec, not buildx): the message only.
   if (!stdin) return void client.end();
   const server = new GrpcRefusal(message, (bytes) => {
     if (!client.destroyed) client.write(stdFrame(1, bytes));
   });
-  server.start();
+  // `X-Sand-Dial: answered`: the tunnel client of a cloud sandbox already sent the SETTINGS of a server.
+  if (!dialAnswered(incoming.headers)) server.start();
   const feed = (chunk: Buffer) => {
     if (!server.push(chunk)) client.end();
   };
@@ -2000,7 +1994,7 @@ function startingExec(state: PortsState, client: HalfOpenSocket, ready: Promise<
 
 /** The answer of an inspect of the builder while it starts: it is there, not running yet (and the last error). */
 function startingBuilderAnswer(state: PortsState): Json {
-  return { Id: "", Name: `/${BUILDER_NAME}`, State: { Status: "created", Running: false, ExitCode: 0, Error: state.builderError }, Config: { Labels: {} } };
+  return startingBuilderInspect(state.builderError) as Json;
 }
 
 /**
@@ -2010,6 +2004,11 @@ function startingBuilderAnswer(state: PortsState): Json {
  * SettingsAckFilter), and pipes the stream both ways: buildkitd answers the held requests. When the builder cannot
  * start: the `sand:` message on stderr and, with stdin, the gRPC error of dial-error.ts for each request. `json`: the
  * exec of the engine, else ended with the code 1 (failed or not started). `resize`: nothing to do.
+ *
+ * A start with `X-Sand-Dial: answered` comes from the tunnel client of a cloud sandbox, which answered the dial itself
+ * while the Docker host started (src/docker-host/held-dial.ts): the broker holds it the same way, but sends no
+ * SETTINGS and takes out no ACK, since that layer did both. So the client gets one SETTINGS of Sand, and one ACK is
+ * taken out.
  */
 async function startingExecRoute(options: BrokerOptions, state: PortsState, client: HalfOpenSocket, incoming: IncomingHead, id: string, action: string): Promise<void> {
   const held = state.startingExecs.get(id)!;
@@ -2021,19 +2020,16 @@ async function startingExecRoute(options: BrokerOptions, state: PortsState, clie
     }
     // A failed dial ended: the broker forgets it after this answer.
     if (held.failed) state.startingExecs.delete(id);
-    const exec = { ID: id, Running: !held.failed, ExitCode: held.failed ? 1 : 0, ContainerID: "", OpenStdin: held.stdin, ProcessConfig: { entrypoint: "buildctl", arguments: ["dial-stdio"], tty: false } };
-    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(exec)));
+    return send(client, 200, ["Content-Type: application/json"], Buffer.from(JSON.stringify(heldExecInspect(id, held.failed === true, held.stdin))));
   }
   if (action === "resize" || incoming.method !== "POST") return send(client, 200, [], Buffer.alloc(0));
   const upgrade = incoming.headers.some((header) => /^upgrade:/i.test(header));
-  client.write(
-    upgrade
-      ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
-      : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n",
-  );
-  if (held.stdin) client.write(stdFrame(1, h2Settings()));
+  // The other layer (the tunnel client in the sandbox) answered the dial: no SETTINGS here, and no ACK to take out.
+  const answered = dialAnswered(incoming.headers);
+  client.write(execStreamHead(upgrade));
+  if (held.stdin && !answered) client.write(stdFrame(1, h2Settings()));
   // The bytes of the client: all (for the gRPC error), and those for buildkitd.
-  const filter = new SettingsAckFilter();
+  const filter = answered ? { push: (chunk: Buffer) => chunk } : new SettingsAckFilter();
   const raw: Buffer[] = [];
   const kept: Buffer[] = [];
   let ended = false;

@@ -15,6 +15,8 @@ import { brokerSettings, buildProxies } from "../src/backends/docker.ts";
 import { BUILDKIT_DIGEST, BUILDKIT_IMAGE, BUILDKIT_LOCAL_IMAGE, builderName, LABEL_BUILDER } from "../src/docker-broker/builder.ts";
 import { KNOWN_CONTENT_HOSTS } from "../src/control/feeds.ts";
 import { connectHalfOpen, type HalfOpenSocket, listenHalfOpen } from "../src/docker-broker/half-open.ts";
+import { serveTunnel } from "../src/docker-host/tunnel.ts";
+import { fakeDialer } from "./fake-tunnel.ts";
 
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd get their tokens there. */
 const MITM_HOST = "auth.docker.io";
@@ -40,6 +42,12 @@ const ARCHIVE = process.env.SAND_TEST_BUILDKIT_ARCHIVE ?? "";
  * take. A delay of the fake engine, not a wait of the test.
  */
 const SLOW_START_MS = 45_000;
+/**
+ * The start of the Docker host of sandbox F (a new Azure Docker host): the tunnel of the sandbox reaches the broker only
+ * this long after its first connection. Longer than the 20 s of the connect of gRPC and the 20 s of the bootstrap of
+ * buildx together. A delay of the fake Docker host, not a wait of the test.
+ */
+const HOST_START_MS = 50_000;
 /**
  * The egress allow list of sandbox A: Docker Hub (the content hosts of src/control/feeds.ts, and the other blob hosts
  * of the Docker allow list: Docker Hub picks one) and the Alpine packages.
@@ -98,6 +106,16 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   const sandboxD = `${id}d`;
   /** Sandbox E: a slow start of the builder (an engine in front of the engine delays it), on network B. */
   const sandboxE = `${id}e`;
+  /**
+   * Sandbox F: a slow start of the Docker host (a new Azure Docker host). Its docker CLI talks to the tunnel client of
+   * the sandbox (src/docker-host/tunnel.ts, with the held dial), and the tunnel reaches the broker of F only
+   * HOST_START_MS after its first connection.
+   */
+  const sandboxF = `${id}f`;
+  let tunnelF: ReturnType<typeof serveTunnel> | null = null;
+  /** The starts of the Docker host of sandbox F, and the lines of its tunnel. */
+  let hostStarts = 0;
+  const tunnelLines: string[] = [];
   /** The slow engine of sandbox E, and the starts of the builder that it delayed. */
   let slowEngine: Bun.SocketListener<HalfOpenSocket> | null = null;
   let slowStarts = 0;
@@ -109,9 +127,10 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
   const brokers: Bun.Subprocess[] = [];
   /** The address of the local registry of each broker (its start line). */
   const registries: Record<string, string> = {};
+  type Key = "a" | "b" | "c" | "d" | "e" | "f";
   /** The environment of the docker CLI of each sandbox: its HOME (with ~/.docker) and DOCKER_HOST. */
-  const client: Record<"a" | "b" | "c" | "d" | "e", Record<string, string>> = { a: {}, b: {}, c: {}, d: {}, e: {} };
-  const docker = (sandbox: "a" | "b" | "c" | "d" | "e", args: string[], cwd?: string, extra: Record<string, string> = {}) =>
+  const client: Record<Key, Record<string, string>> = { a: {}, b: {}, c: {}, d: {}, e: {}, f: {} };
+  const docker = (sandbox: Key, args: string[], cwd?: string, extra: Record<string, string> = {}) =>
     run(["docker", ...args], { ...client[sandbox], ...extra }, cwd);
 
   /**
@@ -231,12 +250,23 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
       SAND_BROKER_ENGINE: startSlowEngine(),
       SAND_BROKER_BUILDKIT_APPARMOR: restricted ? "sand-builder" : "unconfined",
     });
+    // Sandbox F: the tunnel of the sandbox with the held dial, as the base image runs it (sand-docker-tunnel), in front of
+    // the broker of F. Its Docker host starts at the first connection and runs HOST_START_MS later.
+    const brokerF = Number(new URL((await startBroker(sandboxF, networkB, {}, false)).replace(/^tcp:/, "http:")).port);
+    let hostUp: Promise<void> | null = null;
+    const hostOfF = () =>
+      (hostUp ??= new Promise<void>((resolve) => {
+        hostStarts += 1;
+        setTimeout(resolve, HOST_START_MS);
+      }));
+    tunnelF = serveTunnel({ host: "127.0.0.1", port: 0, dialer: fakeDialer(() => brokerF, hostOfF, true), log: (line) => tunnelLines.push(line), heldDial: {} });
+    const hostF = `tcp://127.0.0.1:${tunnelF.port}`;
     // The engine has no preloaded image yet: sandbox D loads it from the archive.
     await engine(["rmi", BUILDKIT_LOCAL_IMAGE]);
     // The IP of the proxy on the network of sandbox A, as the Docker backend reads it (networkAddress).
     const proxyIp = (await engine(["inspect", "--format", `{{(index .NetworkSettings.Networks "${networkA}").IPAddress}}`, proxyName])).out;
     expect(proxyIp).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
-    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}], ["c", hostC, {}], ["d", hostD, {}], ["e", hostE, {}]] as ["a" | "b" | "c" | "d" | "e", string, Record<string, string>][]) {
+    for (const [key, host, env] of [["a", hostA, settingsA.env], ["b", hostB, {}], ["c", hostC, {}], ["d", hostD, {}], ["e", hostE, {}], ["f", hostF, {}]] as [Key, string, Record<string, string>][]) {
       const home = join(dir, `home-${key}`);
       mkdirSync(join(home, ".docker"), { recursive: true });
       // ~/.docker/config.json as the Docker backend writes it (installBuildProxy): the proxy of the builds.
@@ -333,7 +363,8 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     for (const child of brokers) child.kill();
     await Promise.all(brokers.map((child) => child.exited));
     slowEngine?.stop(true);
-    for (const sandbox of [sandboxA, sandboxB, sandboxC, sandboxD, sandboxE]) {
+    tunnelF?.stop(true);
+    for (const sandbox of [sandboxA, sandboxB, sandboxC, sandboxD, sandboxE, sandboxF]) {
       const all = [
         ...(await engine(["ps", "-aq", "--filter", `label=sand.broker=${sandbox}`])).out.split(/\s+/),
         ...(await engine(["ps", "-aq", "--filter", `label=${LABEL_BUILDER}=${sandbox}`])).out.split(/\s+/),
@@ -355,7 +386,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     expect(env).toEqual({ code: 0, out: "", err: "" });
     // The shell gets BUILDX_BUILDER=sand: `docker build` (the Docker CLI hands it to buildx) uses the builder named by
     // BUILDX_BUILDER, else the builder of the Docker context ("default"), not the global builder of `buildx use`.
-    for (const key of ["a", "b", "c", "d", "e"] as const) {
+    for (const key of ["a", "b", "c", "d", "e", "f"] as const) {
       const shell = await run(["sh", "-c", `. ${join(root, "images/base/sand-env")} && printf %s "$BUILDX_BUILDER"`], client[key]);
       expect(shell).toEqual({ code: 0, out: "sand", err: "" });
       client[key].BUILDX_BUILDER = shell.out;
@@ -597,5 +628,30 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const again = await docker("e", ["build", "-t", `bk-slow-${id}`, "."], join(dir, "plain"));
     expect(again.code, again.err).toBe(0);
     expect(slowStarts).toBe(1);
+  }, 600_000);
+
+  test("a slow start of the Docker host (a new Azure Docker host): the tunnel of the sandbox holds the dial, the first docker build works", async () => {
+    // The Docker host of sandbox F does not run yet: the first build starts it, and it takes HOST_START_MS (more than the
+    // 20 s of the connect of gRPC and the 20 s of the bootstrap of buildx together). The tunnel of the sandbox answers
+    // the dial of buildx at once and holds its bytes until the broker answers (docs/docker-design.md, "A slow start of
+    // the builder").
+    expect(hostStarts).toBe(0);
+    const began = performance.now();
+    const built = await docker("f", ["build", "--progress", "plain", "-t", `bk-host-${id}`, "."], join(dir, "plain"));
+    const seconds = Math.round((performance.now() - began) / 1000);
+    console.log(`the first build of sandbox F (a slow start of the Docker host): ${seconds} s, exit ${built.code}\n${built.err.split("\n").slice(0, 8).join("\n")}\nthe tunnel: ${tunnelLines.join(" | ")}`);
+    expect(built.code, built.err).toBe(0);
+    expect(built.err).not.toContain("context deadline exceeded");
+    expect(built.err).toContain('building with "sand" instance using remote driver');
+    // The Docker host started once and was slow; the tunnel held the dial (and gave it to the broker).
+    expect(hostStarts).toBe(1);
+    expect(performance.now() - began).toBeGreaterThanOrEqual(HOST_START_MS);
+    expect(tunnelLines.filter((line) => line.startsWith("the dial of the builder is held"))).toHaveLength(1);
+    expect(tunnelLines.filter((line) => line.startsWith("the held dial of the builder goes on to the exec"))).toHaveLength(1);
+    expect((await engine(["container", "inspect", "--format", "{{.State.Running}}", builderName(sandboxF)])).out).toBe("true");
+    // A second build: the Docker host runs, nothing is held.
+    const again = await docker("f", ["build", "-t", `bk-host-${id}`, "."], join(dir, "plain"));
+    expect(again.code, again.err).toBe(0);
+    expect(tunnelLines.filter((line) => line.startsWith("the dial of the builder is held"))).toHaveLength(1);
   }, 600_000);
 });

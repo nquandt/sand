@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LineFilter, NamespaceStream, ownEvent } from "../src/docker-broker/images.ts";
 import { GRPC_FAILED_PRECONDITION, grpcErrorBlock, h2Frame, stdFrame } from "../src/docker-broker/dial-error.ts";
+import { serveTunnel } from "../src/docker-host/tunnel.ts";
+import { fakeDialer, gate } from "./fake-tunnel.ts";
 import { ChunkedBody, ChunkEncoder, entryPath, LengthBody, LoadRefusal, LoadRewriter, rewriteIndex, rewriteManifest } from "../src/docker-broker/load.ts";
 
 const scope: BrokerScope = {
@@ -668,6 +670,43 @@ describe("BuildKit: the request handler with a fake engine", () => {
     }
     return frames;
   }
+  /**
+   * An engine in front of the fake engine: the start of the exec x1 is a hijacked stream, and buildctl echoes each
+   * byte that it gets (in stdout frames, and in `echoed`).
+   */
+  async function echoFront(echoed: Buffer[]): Promise<Server> {
+    const front: Server = createServer((socket: Socket) => {
+      let head = Buffer.alloc(0);
+      const onHead = (chunk: Buffer) => {
+        head = Buffer.concat([head, chunk]);
+        const end = head.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        socket.off("data", onHead);
+        const text = head.subarray(0, end).toString();
+        if (/^POST \/v[\d.]+\/exec\/x1\/start /.test(text)) {
+          const length = Number(/content-length: (\d+)/i.exec(text)?.[1] ?? 0);
+          seen.push({ method: "POST", path: "/exec/x1/start", search: "", body: head.subarray(end + 4, end + 4 + length) });
+          socket.write("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+          const echo = (data: Buffer) => {
+            if (data.length === 0) return;
+            echoed.push(data);
+            socket.write(stdFrame(1, data));
+          };
+          echo(head.subarray(end + 4 + length));
+          socket.on("data", (data: Buffer) => echo(Buffer.from(data)));
+          return;
+        }
+        const upstream = connect({ host: "127.0.0.1", port: engine.port! }, () => upstream.write(head));
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+        upstream.on("error", () => socket.destroy());
+      };
+      socket.on("data", onHead);
+      socket.on("error", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => front.listen(0, "127.0.0.1", resolve));
+    return front;
+  }
   const json = ["Content-Type: application/json"];
   const take = () => seen.splice(0, seen.length).map((entry) => `${entry.method} ${entry.path}${entry.search}`);
 
@@ -815,39 +854,8 @@ describe("BuildKit: the request handler with a fake engine", () => {
     let open: () => void = () => {};
     startGate = new Promise<void>((resolve) => (open = resolve));
     const reached = new Promise<void>((resolve) => (atGate = resolve));
-    // An engine in front of the fake engine: the start of the exec x1 is a hijacked stream, and buildctl echoes each
-    // byte that it gets (in stdout frames).
     const echoed: Buffer[] = [];
-    const front: Server = createServer((socket: Socket) => {
-      let head = Buffer.alloc(0);
-      const onHead = (chunk: Buffer) => {
-        head = Buffer.concat([head, chunk]);
-        const end = head.indexOf("\r\n\r\n");
-        if (end < 0) return;
-        socket.off("data", onHead);
-        const text = head.subarray(0, end).toString();
-        if (/^POST \/v[\d.]+\/exec\/x1\/start /.test(text)) {
-          const length = Number(/content-length: (\d+)/i.exec(text)?.[1] ?? 0);
-          seen.push({ method: "POST", path: "/exec/x1/start", search: "", body: head.subarray(end + 4, end + 4 + length) });
-          socket.write("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
-          const echo = (data: Buffer) => {
-            if (data.length === 0) return;
-            echoed.push(data);
-            socket.write(stdFrame(1, data));
-          };
-          echo(head.subarray(end + 4 + length));
-          socket.on("data", (data: Buffer) => echo(Buffer.from(data)));
-          return;
-        }
-        const upstream = connect({ host: "127.0.0.1", port: engine.port! }, () => upstream.write(head));
-        socket.pipe(upstream);
-        upstream.pipe(socket);
-        upstream.on("error", () => socket.destroy());
-      };
-      socket.on("data", onHead);
-      socket.on("error", () => socket.destroy());
-    });
-    await new Promise<void>((resolve) => front.listen(0, "127.0.0.1", resolve));
+    const front = await echoFront(echoed);
     const slow = startBroker({ scope, engine: { host: "127.0.0.1", port: (front.address() as { port: number }).port } }, "127.0.0.1:0");
     const own = port;
     port = (await slow.ready).port!;
@@ -925,6 +933,124 @@ describe("BuildKit: the request handler with a fake engine", () => {
       port = own;
       slow.close();
       front.close();
+      take();
+    }
+  });
+
+  test("the two layers of the held dial (a cold Docker host, then a slow builder): one SETTINGS for the client, buildkitd gets no ACK", async () => {
+    take();
+    builder = null;
+    hasImage = true;
+    let open: () => void = () => {};
+    startGate = new Promise<void>((resolve) => (open = resolve));
+    const reached = new Promise<void>((resolve) => (atGate = resolve));
+    const echoed: Buffer[] = [];
+    const front = await echoFront(echoed);
+    const slow = startBroker({ scope, engine: { host: "127.0.0.1", port: (front.address() as { port: number }).port } }, "127.0.0.1:0");
+    const brokerPort = (await slow.ready).port!;
+    // The tunnel client of the sandbox (the held dial) to this broker; its Docker host starts until `host` opens.
+    const host = gate();
+    const tunnel = serveTunnel({ host: "127.0.0.1", port: 0, dialer: fakeDialer(() => brokerPort, () => host.promise, true), heldDial: { graceMs: 0 } });
+    const own = port;
+    port = tunnel.port;
+    try {
+      // The dial of buildx: answered by the tunnel (the Docker host is cold).
+      const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+      const id = JSON.parse(made.body).Id as string;
+      expect(id).toMatch(/^sand-dial-held-[0-9a-f]{12}$/);
+      const socket = connect({ host: "127.0.0.1", port });
+      let all = Buffer.alloc(0);
+      const waiters: { done: () => boolean; resolve: () => void }[] = [];
+      const until = (done: () => boolean) => new Promise<void>((resolve) => (done() ? resolve() : waiters.push({ done, resolve })));
+      socket.on("data", (chunk) => {
+        all = Buffer.concat([all, Buffer.from(chunk)]);
+        for (const waiter of waiters.splice(0)) if (waiter.done()) waiter.resolve();
+        else waiters.push(waiter);
+      });
+      const startBody = JSON.stringify({ Detach: false, Tty: false });
+      socket.write(`POST /v1.47/exec/${id}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${startBody.length}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n${startBody}`);
+      const stdout = () => {
+        const end = all.indexOf("\r\n\r\n");
+        const out: Buffer[] = [];
+        for (let rest = end < 0 ? Buffer.alloc(0) : all.subarray(end + 4); rest.length >= 8 && rest.length >= 8 + rest.readUInt32BE(4); rest = rest.subarray(8 + rest.readUInt32BE(4))) {
+          if (rest[0] === 1) out.push(rest.subarray(8, 8 + rest.readUInt32BE(4)));
+        }
+        return Buffer.concat(out);
+      };
+      await until(() => stdout().length >= 9);
+      expect(stdout().equals(h2Frame(0x4, 0, 0))).toBe(true);
+      const preface = Buffer.concat([Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), h2Frame(0x4, 0, 0, Buffer.from([0, 4, 0, 0x10, 0, 0]))]);
+      const request = h2Frame(0x1, 0x4, 1, Buffer.from([0x83, 0x86]));
+      socket.write(Buffer.concat([preface, h2Frame(0x4, 0x1, 0), request]));
+      // The Docker host runs: the broker gets the dial (X-Sand-Dial: answered) and holds it while the builder starts.
+      host.open();
+      await reached;
+      expect(take()).toEqual(["POST /volumes/create", "POST /containers/create?name=sand-builder-s1", "POST /containers/sand-builder-s1/start"]);
+      // The builder runs: buildctl gets the kept bytes with no ACK; the client got one SETTINGS only (of the tunnel).
+      open();
+      const expected = Buffer.concat([preface, request]);
+      await until(() => stdout().length >= 9 + expected.length);
+      expect(Buffer.concat(echoed).equals(expected)).toBe(true);
+      expect(stdout().equals(Buffer.concat([h2Frame(0x4, 0, 0), expected]))).toBe(true);
+      expect(seen.splice(0, seen.length).map((entry) => `${entry.method} ${entry.path}`)).toEqual(["POST /containers/sand-builder-s1/exec", "POST /exec/x1/start"]);
+      // The ACK of the SETTINGS of buildkitd goes on to buildkitd (no layer takes it out).
+      const later = Buffer.concat([h2Frame(0x4, 0x1, 0), h2Frame(0x0, 0x1, 1, Buffer.from("data"))]);
+      socket.write(later);
+      await until(() => stdout().length >= 9 + expected.length + later.length);
+      expect(Buffer.concat(echoed).equals(Buffer.concat([expected, later]))).toBe(true);
+      socket.destroy();
+    } finally {
+      host.open();
+      open();
+      startGate = Promise.resolve();
+      atGate = () => {};
+      await slow.builderIdle();
+      port = own;
+      tunnel.stop(true);
+      slow.close();
+      front.close();
+      take();
+    }
+  });
+
+  test("X-Sand-Dial: answered (the tunnel of the sandbox sent the SETTINGS): a failed builder gives no second SETTINGS", async () => {
+    take();
+    builder = null;
+    hasImage = false;
+    pullError = "connection refused";
+    const message = `sand: the BuildKit builder of the sandbox needs the image ${BUILDKIT_IMAGE}, and the engine cannot pull it: connection refused`;
+    try {
+      const made = await send("POST", "/v1.47/containers/sand-builder/exec", json, JSON.stringify({ Cmd: ["buildctl", "dial-stdio"], AttachStdin: true, AttachStdout: true, AttachStderr: true }));
+      const id = JSON.parse(made.body).Id as string;
+      const stream = await new Promise<{ stdout: Buffer; stderr: string }>((resolve, reject) => {
+        const body = JSON.stringify({ Detach: false, Tty: false });
+        const socket = connect({ host: "127.0.0.1", port }, () => {
+          socket.write(`POST /v1.47/exec/${id}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nX-Sand-Dial: answered\r\n\r\n${body}`);
+          // The kept bytes of the tunnel: no ACK (the tunnel took out the ACK of its own SETTINGS).
+          socket.write(Buffer.concat([Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), h2Frame(0x4, 0, 0), h2Frame(0x1, 0x5, 1, Buffer.from([0x83, 0x86])), h2Frame(0x7, 0, 0, Buffer.alloc(8))]));
+        });
+        let all = Buffer.alloc(0);
+        socket.on("data", (chunk) => (all = Buffer.concat([all, Buffer.from(chunk)])));
+        socket.on("end", () => {
+          const out: Buffer[] = [];
+          let err = "";
+          for (let rest = all.subarray(all.indexOf("\r\n\r\n") + 4); rest.length >= 8; rest = rest.subarray(8 + rest.readUInt32BE(4))) {
+            const data = rest.subarray(8, 8 + rest.readUInt32BE(4));
+            if (rest[0] === 1) out.push(data);
+            else err += data.toString();
+          }
+          resolve({ stdout: Buffer.concat(out), stderr: err });
+        });
+        socket.on("error", reject);
+      });
+      expect(stream.stderr).toBe(`${message}\n`);
+      // The ACK of the client's SETTINGS and the gRPC error; no SETTINGS of the broker.
+      const frames = h2Frames(stream.stdout);
+      expect(frames.map((frame) => [frame.type, frame.flags, frame.stream])).toEqual([[0x4, 0x1, 0], [0x1, 0x5, 1]]);
+      expect(frames[1]!.payload.equals(grpcErrorBlock(GRPC_FAILED_PRECONDITION, message))).toBe(true);
+      await broker.builderIdle();
+    } finally {
+      pullError = null;
       take();
     }
   });
