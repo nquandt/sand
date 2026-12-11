@@ -25,7 +25,10 @@ export interface DockerHostSettings {
   diskGb: number;
   /** The time with no tunnel and no running container before the sweep stops a Docker host. */
   idleMs: number;
-  /** The disk image. Not there: the default image of the control plane. */
+  /**
+   * The disk image (SAND_DOCKER_HOST_IMAGE). Not there: the default image of the control plane. A sandbox made with an
+   * image of its own gets a Docker host on that image instead (dockerHostImage).
+   */
   image?: string;
   /**
    * The Docker tunnel (docs/docker-design.md, "The tunnel through a relay in the VNet (design)"): "exec" (the default)
@@ -64,6 +67,17 @@ const RELAY_ADDRESS = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a
 export function networkOf(placement: Placement): string | undefined {
   const network = (placement as { network?: unknown }).network;
   return typeof network === "string" && network ? network : undefined;
+}
+
+/**
+ * The disk image of a new Docker host of the sandbox: the image that the person gave for the sandbox (`spec.image`),
+ * else SAND_DOCKER_HOST_IMAGE, else the default image of the control plane (SAND_AZURE_IMAGE). The image of the sandbox
+ * comes first: its tunnel client and the broker of its Docker host are then of the same recipe, and a disk image under
+ * a test name (the deploy option --stage-image) tests the broker too. A sandbox on the default image has no image in
+ * its spec: it gets SAND_DOCKER_HOST_IMAGE or the default, as before.
+ */
+export function dockerHostImage(entry: Pick<SandboxEntry, "cloud">, settings: Pick<DockerHostSettings, "image">, defaultImage: string): string {
+  return entry.cloud?.spec?.image || settings.image || defaultImage;
 }
 
 /** The settings from the environment (src/control/serve.ts has the list). */
@@ -251,11 +265,12 @@ export class DockerHostManager {
       if (info) await this.backend.remove(this.placement(ref), { keepState: false }).catch(() => undefined);
     }
     const egress = entry.cloud.spec?.egress ?? { mode: "open" as const, allowHosts: [] };
+    const image = dockerHostImage(entry, this.settings, this.image);
     const placement = await this.backend.dockerHosts.create({
       sandboxId,
       userId,
       name: entry.name,
-      image: this.settings.image ?? this.image,
+      image,
       limits: { cpus: this.settings.cpus, memoryMb: this.settings.memoryMb, diskGb: this.settings.diskGb },
       egress,
     });
@@ -266,7 +281,7 @@ export class DockerHostManager {
       throw new SandError("bad_state", "the sandbox changed during the start of its Docker host");
     }
     const network = networkOf(placement);
-    const dockerHost = { ref: placement.ref, createdAt: this.now().toISOString(), ...(network ? { network } : {}) };
+    const dockerHost = { ref: placement.ref, createdAt: this.now().toISOString(), image, ...(network ? { network } : {}) };
     const made = { ...fresh, cloud: { ...fresh.cloud, dockerHost } };
     await this.store.putSandbox(made);
     await this.ready(made, placement);

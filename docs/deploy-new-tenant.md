@@ -307,18 +307,40 @@ After a change of the base image recipe (a new `sand` version), build the image 
 ### Test a new disk image before everyone gets it
 
 New sandboxes, the rolls of running cloud sandboxes (`docs/sandbox-updates-and-names.md`, part 2) and the Docker hosts
-use the newest disk image of the default name: `--sandbox-image` of the deploy (default `sand-base`), which the
-deploy gives the service as `SAND_AZURE_IMAGE`. So a new disk image under the default name reaches everyone. To try a
-new recipe first:
+of sandboxes on the default image use the newest disk image of the default name: `--sandbox-image` of the deploy
+(default `sand-base`), which the deploy gives the service as `SAND_AZURE_IMAGE`. So a new disk image under the default
+name reaches everyone. To try a new recipe first:
 
-1. From a checkout of the new version, make the disk image under another name, for example `sand-base-next`: the steps
-   by hand above, with `--name sand-base-next`. Do not use a deploy with `--sandbox-image sand-base-next` for this:
-   the deploy also makes that name the default of the service, so each new sandbox gets it.
+1. From a checkout of the new version, stage the disk image under a test name, for example `sand-base-next`:
+
+   ```
+   bun scripts/deploy-control.ts --config <profile> --stage-image sand-base-next
+   ```
+
+   With `--stage-image <name>` (or `"stageImage": "<name>"` in the profile), the deploy makes a new disk image of the
+   checkout under that name, as `--base-image` does (the platform builds it from the committed files, with the labels
+   `sand.recipe` and `sand.version`; the deployer gets the data role on the sandbox group; a fresh Azure login before
+   each step in GitHub Actions), and stops. It runs no other step: no registration, no base resources, no release
+   upload, no service image and no service update, so the settings of the service (`SAND_AZURE_IMAGE`) do not change
+   and no sandbox gets the image unless it asks for it. `--base-image` and `--base-image-if-needed` are left out (a
+   note says so). The name must not be the default name (`--sandbox-image`): that is `--base-image`. It needs
+   `--sandbox-group` and the `aca` program, as `--base-image`. Do not use a deploy with `--sandbox-image
+   sand-base-next` for this: that makes the name the default of the service, so each new sandbox gets it. Do not
+   leave `stageImage` in a profile that a normal deploy uses: each deploy with it only stages.
 2. Test it: `sand new <name> --backend azure --image sand-base-next`. A sandbox made with its own image does not roll
-   to the default image. Its Docker host still uses the default disk image (`SAND_DOCKER_HOST_IMAGE`, else
-   `SAND_AZURE_IMAGE`), so a change of the broker in the Docker host is tested only after the deploy.
+   to the default image, and its Docker host is made on the same disk image (the image of the sandbox comes before
+   `SAND_DOCKER_HOST_IMAGE`, see [Docker design](docker-design.md), "The image"), so the broker and the engine of the
+   new recipe are tested too. A sandbox made before the deploy of the control plane with this rule (or a Docker host
+   made before it) keeps its Docker host until it is made again (`sand delete` and a new sandbox is the simple way).
+   The control plane under test must be of a version with this rule; the service code of the new version is not
+   staged: it reaches everyone with the deploy of step 3.
 3. When it works, deploy the new version with the default name (`--base-image-if-needed`, or the deploy-poc
-   workflow). The deploy makes the disk image of `sand-base` for the new recipe, and new sandboxes get it.
+   workflow). The deploy makes the disk image of `sand-base` for the new recipe, and new sandboxes get it. To stage
+   again, run step 1 again: the newest disk image of the name wins. A staged disk image that no sandbox uses any more
+   can be deleted: find its ID with `aca sandboxgroup disk list --group <sandbox group> -g <sandbox resource group>`,
+   then `aca sandboxgroup disk delete --group <sandbox group> -g <sandbox resource group> --id <ID>`.
+
+The steps by hand above (with `--name sand-base-next`) still work, for a computer that cannot run the deploy script.
 
 ## 5. Sign in with Entra (`sand signin`)
 

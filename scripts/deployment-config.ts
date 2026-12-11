@@ -59,6 +59,8 @@ const options = {
   "base-image": { type: "boolean", default: false },
   // Make the disk image only when the newest one is missing or has an older recipe (the deploy-poc workflow).
   "base-image-if-needed": { type: "boolean", default: false },
+  // A disk image under a test name, made the same way, and nothing else: no service, no settings (stageImagePlan).
+  "stage-image": { type: "string" },
   // The relay of the Docker tunnel (docs/docker-design.md, "Slice 3 of the relay: built"). Off by default.
   "docker-relay": { type: "boolean", default: false },
   "relay-address-space": { type: "string", default: "10.61.0.0/16" },
@@ -83,7 +85,7 @@ const fields = {
   identities: "identities", releaseDir: "release-dir", services: "services",
   personClients: "person-clients", webOrigins: "web-origins", gateway: "gateway", gateways: "gateway",
   mcpServers: "mcp-servers", noRelease: "no-release", noWeb: "no-web", appsOnly: "apps-only",
-  baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", diskIdentity: "disk-identity",
+  baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", stageImage: "stage-image", diskIdentity: "disk-identity",
   dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space", buildkitMirror: "buildkit-mirror",
   gitRepositories: "git-repositories", tokenAudienceDeny: "token-audience-deny", feeds: "feeds",
 } as const;
@@ -275,6 +277,50 @@ export function diskImagePlan(
     message: `${state}; this checkout has the recipe ${recipe}. To make a new disk image, run again with --base-image (or --base-image-if-needed)`,
     warning: true,
   };
+}
+
+/** A name of a disk image of the sandbox group: letters, digits, `.`, `_` and `-`, at most 63, a letter or digit first. */
+const DISK_IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/**
+ * The deploy option `--stage-image <name>` (profile "stageImage"; docs/deploy-new-tenant.md, "Test a new disk image
+ * before everyone gets it"): the deploy makes a disk image of this checkout under the name, as `--base-image` does (the
+ * labels `sand.recipe` and `sand.version`), and stops. It changes nothing else: not the registrations, the base
+ * resources, the release, the service or its settings, so `SAND_AZURE_IMAGE` keeps the default name and no sandbox
+ * gets the new image unless it asks for it (`sand new --image <name>`). Null: no `--stage-image`. Throws on a name that
+ * is the default name of the service (that is `--base-image`), on a name that is not valid, with no sandbox group, and
+ * with `--apps-only`. `notes`: the options of a full deploy that a staged deploy leaves out.
+ */
+export function stageImagePlan(values: {
+  "stage-image"?: string;
+  "sandbox-group"?: string;
+  "sandbox-image"?: string;
+  "base-image"?: boolean;
+  "base-image-if-needed"?: boolean;
+  "apps-only"?: boolean;
+}): { name: string; notes: string[] } | null {
+  const name = values["stage-image"];
+  if (name === undefined) return null;
+  if (!DISK_IMAGE_NAME.test(name)) {
+    throw new Error(`--stage-image: "${name}" is not a disk image name (letters, digits, ".", "_" and "-", at most 63, a letter or digit first)`);
+  }
+  if (!values["sandbox-group"]) throw new Error("--stage-image needs --sandbox-group");
+  if (name === (values["sandbox-image"] || "sand-base")) {
+    throw new Error(
+      `--stage-image ${name}: that is the default disk image of the service (--sandbox-image), which each new sandbox gets. ` +
+        "Give a test name (for example sand-base-next), or deploy with --base-image to make the default image",
+    );
+  }
+  if (values["apps-only"]) throw new Error("--stage-image and --apps-only cannot go together: each one does only its own step");
+  const left = [
+    ...(values["base-image"] ? ["--base-image"] : []),
+    ...(values["base-image-if-needed"] ? ["--base-image-if-needed"] : []),
+  ];
+  const notes = [
+    `--stage-image ${name}: only the disk image "${name}" is made; the service, its settings and the default disk image do not change`,
+    ...(left.length ? [`--stage-image: ${left.join(" and ")} ${left.length === 1 ? "is" : "are"} left out (a deploy with no --stage-image makes the default disk image)`] : []),
+  ];
+  return { name, notes };
 }
 
 /**

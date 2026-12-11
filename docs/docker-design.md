@@ -269,7 +269,16 @@ What is built (`src/control/docker-host.ts`, `src/control/docker-tunnel.ts`, `sr
   image, and the base image already has Bun, the broker and the Docker CLI. Recipe 17 adds the engine (`dockerd`,
   `containerd`, `runc` from the same static Docker tarball as the CLI), `iptables`, `sand-docker-dial` and the tunnel
   client. The engine does not run in an agent sandbox: nothing starts it there, and the agent user cannot start it
-  without root. `SAND_DOCKER_HOST_IMAGE` sets a different image.
+  without root. The disk image of a new Docker host: the image of its sandbox when the sandbox was made with one
+  (`sand new --image <name>`, `spec.image` of the record), else `SAND_DOCKER_HOST_IMAGE`, else the default image
+  (`SAND_AZURE_IMAGE`). The image of the sandbox comes first: the tunnel client of the sandbox and the broker of its
+  Docker host are then of one recipe, and a disk image under a test name (the deploy option `--stage-image`) tests
+  the broker and the engine too. `SAND_DOCKER_HOST_IMAGE` stays the image of the Docker hosts of the sandboxes on the
+  default image. The record keeps the image of the Docker host (`cloud.dockerHost.image`; not there on one made
+  before). A Docker host that is made again (gone, failed, or after a roll or a retirement of the sandbox) gets the
+  image by the same rule: a sandbox with an image of its own keeps it in a roll, so its Docker host does too. A Docker
+  host is not made again only because its image differs: one made before this rule keeps the default image until it
+  is made again.
 - **When and what.** The first request on `/docker/v1/<port>` makes the Docker host of the sandbox. It is an Azure
   sandbox with the label `sand.docker-host=<sandbox ID>` (not `sand.sandbox`, so it is not in the sandbox list), the
   owner label, the egress policy of the agent sandbox, no sandbox token, no environment of the agent, and no port. Its

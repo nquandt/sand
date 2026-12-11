@@ -365,6 +365,8 @@ describe("the deprecated feed selection", () => {
     expect(feedSelectionDeprecation({ profile: null, feed: false, noDefaults: false })).toBeNull();
     const one = feedSelectionDeprecation({ profile: null, feed: true, noDefaults: false })!;
     expect(one).toStartWith("sand: --feed is deprecated");
+    expect(one).toContain("deprecated since 0.25.0 and will be removed in a future release");
+    expect(one).not.toContain("next release");
     expect(one).not.toContain("sand profile unset");
     const all = feedSelectionDeprecation({ profile: "work", feed: true, noDefaults: true })!;
     expect(all).toContain('the key "feeds" of the profile "work", --feed, --no-default-feeds are deprecated');

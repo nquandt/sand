@@ -34,7 +34,7 @@ export function feedSelectionDeprecation(used: { profile: string | null; feed: b
   ];
   if (parts.length === 0) return null;
   const remove = used.profile !== null ? ` Remove it: sand profile unset ${used.profile} feeds` : "";
-  return `sand: ${parts.join(", ")} ${parts.length === 1 ? "is" : "are"} deprecated and will be removed in the next release. A sandbox gets each package feed with a credential that it may use without a selection; the selection now changes only the public feeds (default: true in the catalog).${remove}`;
+  return `sand: ${parts.join(", ")} ${parts.length === 1 ? "is" : "are"} deprecated since 0.25.0 and will be removed in a future release. A sandbox gets each package feed with a credential that it may use without a selection; the selection now changes only the public feeds (default: true in the catalog).${remove}`;
 }
 
 /** The most names in one selection or one list. */

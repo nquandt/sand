@@ -36,6 +36,11 @@
  *    group (the disk images are data of the group). With neither, the script reads the recipe of the newest disk
  *    image and warns if it is older than the recipe of this checkout. In all cases the script warns if the sandbox
  *    group has a managed identity: each sandbox can get a token of that identity.
+ *    With `--stage-image <name>` (or "stageImage" in the profile) and `--sandbox-group`: only a new disk image of this
+ *    checkout under the test name, made as with `--base-image` (the same labels and data role), then the script stops.
+ *    No other step runs: the service and its settings (SAND_AZURE_IMAGE) do not change, so only a sandbox made with
+ *    `--image <name>` gets it, and its Docker host too (docs/deploy-new-tenant.md, "Test a new disk image before
+ *    everyone gets it").
  * 7. The image of the service `sand-control:<tag>` must be in the registry: the deploy does not build it. GitHub Actions
  *    builds and pushes it (.github/workflows/deploy-poc.yml, job "image"). With `--build local`, the script builds a
  *    missing image with the local `docker buildx` and pushes it (a computer or a new tenant with no CI). No ACR Task.
@@ -107,7 +112,7 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds } from "./deployment-config.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
@@ -738,6 +743,72 @@ async function deployer(): Promise<{ id: string; type: "User" | "ServicePrincipa
   return { id: claims.oid, type: "ServicePrincipal" };
 }
 
+const sandboxGroup = values["sandbox-group"]!;
+const sandboxResourceGroup = values["sandbox-resource-group"] ?? group;
+const sandboxGroupScope = `/subscriptions/${subscription}/resourceGroups/${sandboxResourceGroup}/providers/Microsoft.App/sandboxGroups/${sandboxGroup}`;
+/** The region of the sandbox group for `aca` (sandboxGroupRegion), read one time. */
+let acaRegion: string | undefined;
+const tag = (await Bun.$`git -C ${import.meta.dir}/.. rev-parse --short HEAD`.text()).trim();
+
+/** The deployer gets the data role on the sandbox group: the disk images are data of the group. */
+async function diskDataRole(objectId: string, type: string): Promise<void> {
+  // A service principal of a workflow has no data role from Owner. The new role can need some minutes (newestDisk).
+  await az([
+    "role", "assignment", "create", "--subscription", subscription,
+    "--assignee-object-id", objectId, "--assignee-principal-type", type,
+    "--role", SANDBOX_DATA_ROLE, "--scope", sandboxGroupScope, "-o", "none",
+  ]);
+}
+
+/**
+ * A new disk image of this checkout under the name, built by the platform from the source (no registry, no pull, so the
+ * sandbox group needs no identity), with the labels `sand.recipe` and `sand.version`. A fresh login first.
+ */
+async function buildDisk(name: string): Promise<void> {
+  await ensureFreshLogin();
+  const context = await baseImageContext();
+  try {
+    await aca(
+      [
+        "sandboxgroup", "disk", "create", "--group", sandboxGroup, "--name", name, "--source", ".",
+        "--label", `sand.recipe=${IMAGE_VERSION}`, "--label", `sand.version=${VERSION}-${tag}`, "-o", "json",
+      ],
+      context,
+    );
+  } finally {
+    rmSync(context, { recursive: true, force: true });
+  }
+  console.log(`disk image "${name}": built from ${tag} (recipe ${IMAGE_VERSION})`);
+}
+
+// --stage-image: only a disk image under a test name (stageImagePlan). Before the first other step, so it changes
+// nothing else in Azure: no registration, no base resources, no release, no service, no settings.
+let stage: ReturnType<typeof stageImagePlan>;
+try {
+  stage = stageImagePlan(values);
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(2);
+}
+if (stage) {
+  for (const note of stage.notes) console.log(`note: ${note}`);
+  step(`Staged disk image "${stage.name}"`);
+  await ensureFreshLogin();
+  const who = await deployer();
+  await diskDataRole(who.id, who.type);
+  // The list waits for the new role and shows what the name had before. A failure stops here: the create would fail too.
+  const before = await newestDisk(stage.name, true);
+  console.log(`disk image "${stage.name}": ${before ? `the newest has the recipe ${before.labels?.["sand.recipe"] ?? "(no label)"}` : "none yet"}; making a new one (recipe ${IMAGE_VERSION})`);
+  await buildDisk(stage.name);
+  await ensureFreshLogin();
+  await groupIdentityCheck();
+  console.log(`
+The disk image "${stage.name}" is staged. The service still gives new sandboxes "${values["sandbox-image"]}".`);
+  console.log(`Test it: sand new <name> --backend azure --image ${stage.name} (its Docker host gets the same disk image).`);
+  console.log("Then deploy with no --stage-image (and --base-image-if-needed) to make the default disk image for everyone.");
+  process.exit(0);
+}
+
 step("Entra app registration");
 const tenantId = await az(["account", "show", "--subscription", subscription, "--query", "tenantId", "-o", "tsv"]);
 const skipEntra = Boolean(values["skip-entra"]);
@@ -753,7 +824,6 @@ if (values["apps-only"]) {
   process.exit(0);
 }
 
-const tag = (await Bun.$`git -C ${import.meta.dir}/.. rev-parse --short HEAD`.text()).trim();
 // The tag of the service image (platform ADR 0008): the version when the checkout is the release tag v<version>,
 // else the commit (a deploy of a branch from a computer).
 const imageTag = await checkoutServiceImageTag();
@@ -838,9 +908,6 @@ if (web) await ensureSecret(vault, "link-key", () => random(32, "hex"));
 // The access token of the relay of the Docker tunnel: the relay container and the service read it; nothing prints it.
 if (dockerRelay) await ensureSecret(vault, "relay-token", () => random(32, "hex"));
 
-const sandboxGroup = values["sandbox-group"]!;
-const sandboxResourceGroup = values["sandbox-resource-group"] ?? group;
-const sandboxGroupScope = `/subscriptions/${subscription}/resourceGroups/${sandboxResourceGroup}/providers/Microsoft.App/sandboxGroups/${sandboxGroup}`;
 if (sandboxGroup) {
   step("Role on the sandbox group");
   const scope = sandboxGroupScope;
@@ -925,7 +992,6 @@ if (azureDevOpsOrgs && !skipEntra) {
  * The region of the data plane of the sandbox group: `--sandbox-region`, else the location of the group. `aca` needs it
  * for the disk images; with no `--region` it reads `aca config`, which a computer can have and a workflow runner has not.
  */
-let acaRegion: string | undefined;
 async function sandboxGroupRegion(): Promise<string> {
   acaRegion ??= values["sandbox-region"] || (await az(["resource", "show", "--ids", sandboxGroupScope, "--query", "location", "-o", "tsv"]));
   return acaRegion.toLowerCase().replace(/\s+/g, "");
@@ -1030,15 +1096,8 @@ if ((baseImage || baseImageIfNeeded) && !sandboxGroup) {
 if (sandboxGroup) {
   step("Disk image");
   await ensureFreshLogin();
-  if (baseImage || baseImageIfNeeded) {
-    // The disk images are data of the sandbox group: the deployer needs the data role to list and make them
-    // (a service principal of a workflow has no data role from Owner). The new role can need some minutes.
-    await az([
-      "role", "assignment", "create", "--subscription", subscription,
-      "--assignee-object-id", deployerObjectId, "--assignee-principal-type", deployerType,
-      "--role", SANDBOX_DATA_ROLE, "--scope", sandboxGroupScope, "-o", "none",
-    ]);
-  }
+  // The disk images are data of the sandbox group: the deployer needs the data role to list and make them.
+  if (baseImage || baseImageIfNeeded) await diskDataRole(deployerObjectId, deployerType);
   let disk: DiskImage | undefined | null;
   try {
     disk = await newestDisk(diskName, baseImage || baseImageIfNeeded);
@@ -1053,23 +1112,7 @@ if (sandboxGroup) {
   // With no option and no list, there is only the warning above. --base-image makes the disk image in each case.
   const plan = disk === null && !baseImage ? undefined : diskImagePlan(disk ?? undefined, IMAGE_VERSION, { always: baseImage, ifNeeded: baseImageIfNeeded });
   if (plan) (plan.warning ? console.warn : console.log)(`${plan.warning ? "warning: " : ""}disk image "${diskName}": ${plan.message}`);
-  if (plan?.build) {
-    // The platform builds the disk image from the source: no registry, no pull, so the sandbox group needs no identity.
-    await ensureFreshLogin();
-    const context = await baseImageContext();
-    try {
-      await aca(
-        [
-          "sandboxgroup", "disk", "create", "--group", sandboxGroup, "--name", diskName, "--source", ".",
-          "--label", `sand.recipe=${IMAGE_VERSION}`, "--label", `sand.version=${VERSION}-${tag}`, "-o", "json",
-        ],
-        context,
-      );
-    } finally {
-      rmSync(context, { recursive: true, force: true });
-    }
-    console.log(`disk image "${diskName}": built from ${tag} (recipe ${IMAGE_VERSION})`);
-  }
+  if (plan?.build) await buildDisk(diskName);
   // A new login of the workflow for each later az use if the build (or the list) was long.
   await ensureFreshLogin();
   await groupIdentityCheck();

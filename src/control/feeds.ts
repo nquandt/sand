@@ -270,7 +270,7 @@ export function catalogView(catalog: FeedCatalog): CatalogFeedView[] {
 }
 
 /**
- * The selection of a sandbox with none recorded: the public feeds with `default: true`. Deprecated, removed in the next release
+ * The selection of a sandbox with none recorded: the public feeds with `default: true`. Deprecated since 0.25.0, removed in a future release
  * (docs/package-feeds.md, section 5.2): the selection affects only public feeds.
  */
 export const DEFAULT_SELECTION: FeedSelection = { names: [], defaults: true };

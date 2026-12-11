@@ -95,7 +95,8 @@ const DRAIN_MS = 18_000;
  *     SAND_DOCKER_HOST_CPUS (default 2), SAND_DOCKER_HOST_MEMORY_MB (default 4096), SAND_DOCKER_HOST_DISK_GB
  *     (default 40): the size of one Docker host. SAND_DOCKER_HOST_IDLE_MINUTES (default 30): the time with no tunnel
  *     and no running container before the service stops it. SAND_DOCKER_HOST_IMAGE: its disk image (default:
- *     SAND_AZURE_IMAGE; recipe 17 or later). SAND_DOCKER_TUNNEL (default "exec"): "relay" sends the tunnel clients
+ *     SAND_AZURE_IMAGE; recipe 17 or later); a sandbox made with an image of its own gets a Docker host on that
+ *     image instead (dockerHostImage in docker-host.ts). SAND_DOCKER_TUNNEL (default "exec"): "relay" sends the tunnel clients
  *     through the relay at SAND_DOCKER_RELAY_URL (required then; docs/docker-design.md, "Slice 1 of the relay: built").
  *     With "relay" also required: SAND_DOCKER_RELAY_ADDRESSES (the private addresses of the relay, comma separated;
  *     the host of the URL is one of them) and SAND_DOCKER_RELAY_TOKEN (the shared token of the relay, from Key Vault;
