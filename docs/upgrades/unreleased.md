@@ -2,7 +2,7 @@
 version: unreleased
 from: 0.31.0
 deploy: same-flags
-image-recipe: 33
+image-recipe: 34
 database: additive
 rollback: yes
 cli: any
