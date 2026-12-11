@@ -483,8 +483,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const reach = await docker("b", ["build", "--progress", "plain", "--no-cache", "--build-arg", `REGISTRY=${registries[sandboxA]}`, "."], join(dir, "local-reach"));
     console.log(`a step of sandbox B to the local registry of sandbox A:\n${reach.err.split("\n").filter((line) => /served|refused/.test(line)).join("\n")}`);
     expect(reach.code, reach.err).toBe(0);
-    expect(reach.err).toContain("refused: ");
-    expect(reach.err).not.toContain("served: ");
+    // The output lines of the step ("#5 0.040 refused: ..."), not the echo of the RUN command.
+    expect(reach.err).toMatch(/#\d+ [\d.]+ refused: .*(403 Forbidden|refused|timed out|unreachable)/);
+    expect(reach.err).not.toMatch(/#\d+ [\d.]+ served: /);
   }, 600_000);
 
   test("a # syntax= frontend and RUN --network=none: a new network namespace with only the loopback device", async () => {
