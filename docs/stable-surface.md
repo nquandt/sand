@@ -14,7 +14,7 @@ The team can change all other parts with no notice.
 
 | Number | Where it is | When it changes |
 | --- | --- | --- |
-| `sand` version (`0.30.0`) | `package.json`; `sand version`; the header `x-sand-version` of the control plane | Each release. The CLI and the control plane come from one commit. |
+| `sand` version (`0.31.0`) | `package.json`; `sand version`; the header `x-sand-version` of the control plane | Each release. The CLI and the control plane come from one commit. |
 | API number (`1`) | The path prefix `/v1`; `GET /v1/version` | A change that breaks a client gets a new prefix (`/v2`). |
 | Base image recipe (`16`) | The file `/etc/sand-image` in the image; the column `IMAGE` of `sand list` | A change of the image that the CLI or the control plane relies on. |
 | `config.json` format (`1`) | The key `schema` in the file | A change that an older `sand` cannot read. |
