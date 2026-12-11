@@ -1152,7 +1152,7 @@ function headerProxy(relayPort: number, token: string, hold: (line: string) => b
 describe.skipIf(missing.length > 0)("the relay path with a local sand-relay and sand-iroh", () => {
   const dir = mkdtempSync(join(tmpdir(), "sand-relay-"));
   const children: Bun.Subprocess[] = [];
-  const stops: (() => void)[] = [];
+  const stops: (() => unknown)[] = [];
   let relayUrl = "";
   /** The relay with no proxy: no token. */
   let directUrl = "";
@@ -1171,7 +1171,8 @@ describe.skipIf(missing.length > 0)("the relay path with a local sand-relay and 
   /** A sand-relay on a free port of 127.0.0.1 with the master secret `token`. */
   const startRelay = async (env: Record<string, string> = {}) => {
     const port = await freePort();
-    spawn([relayBin!], { IROH_RELAY_ACCESS_TOKEN: token, SAND_RELAY_BIND: `127.0.0.1:${port}`, SAND_RELAY_METRICS: "", ...env });
+    // RUST_LOG=warn: nobody reads its output, and a log line for each connection could fill the pipe and stop the relay.
+    spawn([relayBin!], { IROH_RELAY_ACCESS_TOKEN: token, SAND_RELAY_BIND: `127.0.0.1:${port}`, SAND_RELAY_METRICS: "", RUST_LOG: "warn", ...env });
     await waitForPort(port, 15_000);
     return port;
   };
@@ -1208,11 +1209,21 @@ describe.skipIf(missing.length > 0)("the relay path with a local sand-relay and 
     relayUrl = `http://127.0.0.1:${proxy.port}`;
     directUrl = `http://127.0.0.1:${relayPort}`;
   });
-  afterAll(() => {
+  afterAll(async () => {
+    // Each stop runs, also after one that throws: a timer or a control plane left running slows or stops the files after this one.
+    const errors: unknown[] = [];
+    for (const stop of stops.reverse()) {
+      try {
+        await stop();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
     for (const child of children) child.kill();
-    for (const stop of stops) stop();
+    await Promise.all(children.map((child) => child.exited));
     echo?.server.close();
     rmSync(dir, { recursive: true, force: true });
+    if (errors.length > 0) throw errors[0];
   });
 
   test("the key is made once, kept, and only its endpoint ID is printed", () => {
