@@ -258,11 +258,14 @@ A sandbox gets only the gateway URL and an **inference token** (`sit_...`):
 - **Scoped.** It opens only `/inference/v1/*` (and the old `/gateway/*` while it exists). Not `/git`, `/relay`,
   `/bridge`, `/identity` or `/v1`. It names one sandbox, its owner, and its chat session.
 - **Short-lived.** One hour (open question 3). The control plane makes a new one before the end.
-- **A cloud sandbox** keeps the placeholder `outside`, as today. The egress proxy holds the inference token and
-  gets a new one. The harness sees no change.
-- **A Docker sandbox on the person's computer** (credentials inside) gets the token in a file. The harness reads it
-  through a helper: Claude Code's `apiKeyHelper` setting runs a small command (proposed) that reads the file that
-  `sand agent` refreshes. Check that OMP can read the key of `models.yml` from a command too, before the slice.
+- **A sandbox with the credentials `outside`** keeps the placeholder `outside`, as today. This is every cloud
+  sandbox, and a Docker sandbox on the person's computer with `credentials: "outside"`: the Docker backend already
+  starts the proxy container (`src/proxy/proxy.ts`) that holds the token and adds it to `/gateway/*`. The proxy
+  holds the inference token and gets a new one. The harness sees no change and holds no key.
+- **A Docker sandbox with the credentials `inside`** has no proxy. It is the only case that needs a key in the
+  sandbox. Prefer `outside` for a sandbox that uses inference. If a sandbox must stay `inside`, it gets the token in a
+  file, and the harness reads it through a helper (Claude Code's `apiKeyHelper`). Check that OMP can read its key
+  from a command before G10 builds this helper; if it cannot, `inside` sandboxes keep today's behaviour.
 - **The sandbox token `sbt_` stays** for the other paths, until those paths have scoped tokens of their own. This
   design does not change them.
 - **An agent run** gets its inference token from the agent host in the session create, or the control plane makes one
@@ -387,7 +390,7 @@ one release), the store of logins, the refresh job, and a token path for Sand's 
 | Today | After | Change for users |
 | --- | --- | --- |
 | `/gateway/v1/*` | `/inference/v1/*`. `/gateway/*` stays as an alias for one minor release after harness settings move, then it is removed with an upgrade note. | None: `sand agent` writes the new settings. |
-| Sandbox token `sbt_` in harness settings | Inference token `sit_` (section 8) | None for cloud sandboxes. Local sandboxes get the token helper with `sand agent`. |
+| Sandbox token `sbt_` in harness settings | Inference token `sit_` (section 8) | None for sandboxes with the credentials `outside` (cloud, and local Docker with the proxy). Only `inside` sandboxes need the token helper. |
 | `credentials` rows for OAuth logins | The same rows; a new `kind` column (`oauth`, `key`, `endpoint`) | None. |
 | `sand admin agent-login <identity> github-copilot` | Stays. Later, a company endpoint assigned to the identity can replace it. | None. |
 | A service cannot use the gateway (service-callers rule 4) | A service with `inference: true` can, for a person, under the same grant | The rule in service-callers.md changes with that slice. |
@@ -411,7 +414,7 @@ Small slices. Each one is one pull request with tests and an upgrade note, and w
 | G7 | The Anthropic fidelity test and `sand inference test`; the `harness` flag on models. | G6 |
 | G8 | `entra` auth: the person (OBO login, refreshed) and the agent identity. | G6 |
 | G9 | Company endpoints in the deploy profile, assigned to groups, agents and services. Agent Plane's `inference` field. | G8, G3 |
-| G10 | Inference token `sit_` for sandboxes; egress proxy rotation; token helper for local harnesses. | G1 |
+| G10 | Inference token `sit_` for sandboxes; egress proxy rotation; token helper only for `inside` sandboxes. | G1 |
 | G11 | Quotas and budgets for each owner, sub-limits for callers, `429` codes. | G2 |
 | G12 | Prompt capture, off by default. | G2, open question 5 |
 | G13 | Service-owned inference (`service:<app ID>`, `Sand.Inference`). | G9 |
@@ -427,7 +430,7 @@ already have. G5 to G9 add company-paid inference.
    split invisible?
 2. A separate delegated scope for inference (for example `Sand.Inference.Use`), so that a service can get inference
    and no other Sand access? Recommended: yes.
-3. The life of an inference token: one hour? And can every harness that Sand ships read its key from a command?
+3. The life of an inference token: one hour, renewed by the proxy? (A harness reads a key from a command only in an `inside` sandbox.)
 4. Budgets: who sets the defaults, and is the first version hard (refuse) or soft (warn)?
 5. Prompt capture: where is it stored, for how long, and who can read it?
 6. Company endpoints: assigned in the deploy profile only, or also through an admin API?
