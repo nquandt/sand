@@ -41,6 +41,8 @@ A section with nothing to do contains the line "Nothing.".
 
 WARNING: Get the approval of the owner before step 6. A deploy changes the service that the engineers use. An agent must not do step 6 or a later step with no approval in the conversation.
 
+CAUTION: Never run `aca sandbox list -o json` (or `show`) in a log, a ticket or the output of an agent: it prints the egress policies, with their tickets and relay tokens. Use `--query` with fields that hold no secret, for example `aca sandbox list --query "[].{name:name, state:properties.state}" -o table`.
+
 CAUTION: Do not change the prefix in the profile. A prefix change makes a new Key Vault and a new storage account, and the stored logins then cannot be opened.
 
 1. Find the version that runs.

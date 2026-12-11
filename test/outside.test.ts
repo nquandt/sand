@@ -117,7 +117,7 @@ async function api(token: string, method: string, path: string, body?: unknown) 
   return { status: answer.status, body: (await answer.json()) as any };
 }
 
-/** The sandbox token in the rules of the control plane host. The rules have the path limits. */
+/** The egress ticket in the rules of the control plane host. The rules have the path limits. */
 function ruleToken(ref: string): string {
   const rules = cloud.rules.get(ref) ?? [];
   expect(rules.slice(0, 4).map((rule) => [rule.host, rule.scheme, rule.path, rule.methods])).toEqual([
@@ -133,6 +133,15 @@ function ruleToken(ref: string): string {
   return token;
 }
 
+/**
+ * The status of a call on a path of the egress rules (GET /bridge/v1/program): 401 if the service refuses the
+ * credential, else 200. An egress ticket is valid only on those paths, never on "/v1".
+ */
+async function egress(token: string): Promise<number> {
+  const answer = await service.fetch(new Request("http://control.test/bridge/v1/program", { headers: { authorization: `Bearer ${token}` } }));
+  return answer.status === 401 ? 401 : 200;
+}
+
 const refOf = async (id: string) => (await store.getSandbox("id-alice", id))!.cloud!.ref;
 
 test("the service prepares a cloud sandbox: the token is in the rules, not in the sandbox", async () => {
@@ -144,8 +153,10 @@ test("the service prepares a cloud sandbox: the token is in the rules, not in th
   expect((await api("alice", "GET", "/v1/sandboxes")).body.sandboxes[0].credentialsOutside).toBe(true);
 
   const token = ruleToken(await refOf(id));
-  expect(token).toMatch(/^sbt_/);
-  expect((await api(token, "GET", "/v1/me")).body.sandboxId).toBe(id);
+  expect(token).toMatch(/^sbe_/);
+  expect(await egress(token)).toBe(200);
+  // The ticket is not a token of "/v1".
+  expect((await api(token, "GET", "/v1/me")).status).toBe(401);
   // No input of the sandbox has a token.
   expect(cloud.inputs.length).toBeGreaterThan(3);
   for (const input of cloud.inputs) expect(input).not.toContain("sbt_");
@@ -171,7 +182,7 @@ test("a second token request keeps the token and the rules, and gives the answer
   expect(second.body).toEqual({ token: OUTSIDE_TOKEN, sandboxId: id, credentialsOutside: true, rules: "kept" });
   expect(cloud.ruleCalls).toBe(1);
   expect(ruleToken(ref)).toBe(one);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(one)).toBe(200);
   // The record in the answers has no data of the rules.
   expect((await api("alice", "GET", `/v1/sandboxes/${id}`)).body.sandbox.rules).toBeUndefined();
 
@@ -193,14 +204,14 @@ test("two token requests at the same time set the rules one time", async () => {
   expect(cloud.ruleCalls).toBe(1);
 });
 
-/** A child token of a parent token, as an earlier version of the service made it. */
-async function oldChild(parent: string, sandboxId = "sbx_child"): Promise<string> {
+/** A child token of the token record of the rules of a sandbox, as an earlier version of the service made it. */
+async function oldChild(id: string, sandboxId = "sbx_child"): Promise<string> {
   const child = `sbt_child_${sandboxId}`;
   await store.putSandboxToken({
     hash: await hashToken(child),
     userId: "id-alice",
     sandboxId,
-    parentHash: await hashToken(parent),
+    parentHash: (await store.getSandbox("id-alice", id))!.rules!.hash,
     createdAt: new Date().toISOString(),
     revokedAt: null,
   });
@@ -212,15 +223,16 @@ test("a sandbox with the credentials outside cannot get a token for a delegated 
   await api("alice", "POST", `/v1/sandboxes/${id}/token`);
   const one = ruleToken(await refOf(id));
   const denied = await api(one, "POST", "/v1/sandboxes/sbx_new/token");
-  expect(denied.status).toBe(403);
-  expect(denied.body.error.message).toContain("delegated sandbox");
+  expect(denied.status).toBe(401);
+  expect(denied.body.error.message).toContain("paths of the egress rules");
   expect(JSON.stringify(denied.body)).not.toContain("sbt_");
   expect(await store.getSandbox("id-alice", "sbx_new")).toBeNull();
-  // The other paths of "/v1" are closed too. Only GET /v1/me stays.
+  // The ticket of the rules is not valid on any path of "/v1".
   for (const [method, path] of [["GET", "/v1/sandboxes"], ["GET", `/v1/sandboxes/${id}`], ["GET", "/v1/link"], ["PUT", `/v1/sandboxes/${id}`]]) {
-    expect((await api(one, method!, path!, method === "PUT" ? { state: "running" } : undefined)).status).toBe(403);
+    expect((await api(one, method!, path!, method === "PUT" ? { state: "running" } : undefined)).status).toBe(401);
   }
-  expect((await api(one, "GET", "/v1/me")).body.sandboxId).toBe(id);
+  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
+  expect(await egress(one)).toBe(200);
   // The local mode is the same.
   const local = await outsideLocal("sbx_out2");
   const answer = (await api("alice", "POST", `/v1/sandboxes/${local}/token`, { proxy: "local", held: null })).body;
@@ -248,7 +260,7 @@ test("a fresh token replaces the token in the rules, and revokes the child token
   await api("alice", "POST", `/v1/sandboxes/${id}/token`);
   const one = ruleToken(ref);
   // A child token that an earlier version made (the API does not make it now).
-  const child = await oldChild(one);
+  const child = await oldChild(id);
   expect((await api(child, "GET", "/v1/me")).status).toBe(200);
   // A child token on the forward path: it is not the token of a sandbox with the credentials outside.
   const forward = await forwarded(child, "management.azure.com", "/subscriptions?api-version=1");
@@ -260,8 +272,8 @@ test("a fresh token replaces the token in the rules, and revokes the child token
   expect(cloud.ruleCalls).toBe(2);
   const two = ruleToken(ref);
   expect(two).not.toBe(one);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
-  expect((await api(two, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(one)).toBe(401);
+  expect(await egress(two)).toBe(200);
   // A program that had the old token could have made the child: it stops too.
   expect((await api(child, "GET", "/v1/me")).status).toBe(401);
   const event = (await store.listAudit(1))[0]!;
@@ -269,7 +281,7 @@ test("a fresh token replaces the token in the rules, and revokes the child token
 
   // The delete revokes all.
   expect((await api("alice", "DELETE", `/v1/sandboxes/${id}`)).status).toBe(200);
-  for (const token of [one, two, child]) expect((await api(token, "GET", "/v1/me")).status).toBe(401);
+  for (const token of [one, two, child]) expect(await egress(token)).toBe(401);
 });
 
 test("new rules that are not fresh keep the child tokens", async () => {
@@ -277,11 +289,12 @@ test("new rules that are not fresh keep the child tokens", async () => {
   const ref = await refOf(id);
   await api("alice", "POST", `/v1/sandboxes/${id}/token`);
   const one = ruleToken(ref);
-  const child = await oldChild(one);
+  const child = await oldChild(id);
   await service.fetch(new Request(`http://other.test/v1/sandboxes/${id}/token`, { method: "POST", headers: { authorization: "Bearer alice" } }));
-  const two = cloud.rules.get(ref)![0]!.headers.authorization!.replace(/^Bearer /, "");
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
-  expect((await store.getSandboxToken(await hashToken(child)))!.parentHash).toBe(await hashToken(two));
+  expect(cloud.rules.get(ref)![0]!.headers.authorization!).not.toBe(`Bearer ${one}`);
+  expect(await egress(one)).toBe(401);
+  // The child moves to the token record of the new ticket.
+  expect((await store.getSandboxToken(await hashToken(child)))!.parentHash).toBe((await store.getSandbox("id-alice", id))!.rules!.hash);
 });
 
 test("the rules of the credentials outside need an https address of the service", async () => {
@@ -325,8 +338,8 @@ test("a different address of the service changes the rules, and the old token st
   const rules = cloud.rules.get(ref)!;
   expect(rules[0]!.host).toBe("other.test");
   const two = rules[0]!.headers.authorization!.replace(/^Bearer /, "");
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
-  expect((await api(two, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(one)).toBe(401);
+  expect(await egress(two)).toBe(200);
 });
 
 test("a new placement gets new rules, and the removal of the old placement revokes its token", async () => {
@@ -337,13 +350,13 @@ test("a new placement gets new rules, and the removal of the old placement revok
 
   // A recreate: the CLI removes the placement and makes a new one with the next generation.
   expect((await api("alice", "DELETE", `/v1/sandboxes/${id}/placement`)).body.removed).toBe(true);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
+  expect(await egress(one)).toBe(401);
   expect((await api("alice", "POST", "/v1/sandboxes", { sandboxId: id, name: "cli", generation: 2 })).status).toBe(201);
   const newRef = await refOf(id);
   expect(newRef).not.toBe(oldRef);
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
   const two = ruleToken(newRef);
-  expect((await api(two, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(two)).toBe(200);
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("kept");
 });
 
@@ -357,8 +370,8 @@ test("a placement that changes with no removal also gets new rules, and the old 
   await store.putSandbox({ ...entry, cloud: { ...entry.cloud!, ref: made.ref, generation: 2 } });
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
   const two = ruleToken(made.ref);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
-  expect((await api(two, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(one)).toBe(401);
+  expect(await egress(two)).toBe(200);
 });
 
 test("after a revoke, the next token request sets new rules", async () => {
@@ -368,9 +381,9 @@ test("after a revoke, the next token request sets new rules", async () => {
   const one = ruleToken(ref);
   // A revoke of the tokens that keeps the record.
   expect(await store.revokeSandbox("id-alice", id, new Date().toISOString())).toBe(1);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
+  expect(await egress(one)).toBe(401);
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
-  expect((await api(ruleToken(ref), "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(ruleToken(ref))).toBe(200);
 });
 
 test("if the rules cannot change, the new token is revoked and the old token stays", async () => {
@@ -386,7 +399,7 @@ test("if the rules cannot change, the new token is revoked and the old token sta
   expect(other.status).toBe(502);
   cloud.failRules = false;
   expect(ruleToken(ref)).toBe(one);
-  expect((await api(one, "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(one)).toBe(200);
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("kept");
 });
 
@@ -399,10 +412,10 @@ test("a fresh token stops the old token also if the rules cannot change", async 
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`, { fresh: true })).status).toBe(502);
   cloud.failRules = false;
   // The engineer asked for a fresh token because the old token could be known: it stops.
-  expect((await api(one, "GET", "/v1/me")).status).toBe(401);
+  expect(await egress(one)).toBe(401);
   // The next request sets new rules with a new token.
   expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
-  expect((await api(ruleToken(ref), "GET", "/v1/me")).status).toBe(200);
+  expect(await egress(ruleToken(ref))).toBe(200);
 });
 
 test("the CLI path writes only the placeholder", async () => {
@@ -769,7 +782,7 @@ test("a move from the cloud to a computer keeps the credentials outside, and the
   const local = (await api("alice", "POST", `/v1/sandboxes/${id}/token`, { proxy: "local", held: null })).body;
   expect(local.rules).toBe("local");
   // The token of the cloud rules stopped.
-  expect((await store.getSandboxToken(await hashToken(cloudToken)))!.revokedAt).not.toBeNull();
+  expect(await egress(cloudToken)).toBe(401);
   // The CLI removes the cloud copy (the rollback copy) later.
   expect((await api("alice", "DELETE", `/v1/sandboxes/${id}/placement`)).status).toBeLessThan(300);
   const entry = (await store.getSandbox("id-alice", id))!;

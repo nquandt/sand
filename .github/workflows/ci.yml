@@ -26,10 +26,11 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       # The Rust steps and the tests with a local relay run only when the relay code changes (relay=true). The paths
-      # are the code that test/docker-relay.test.ts loads and that is only for the relay: sand-iroh and fetch-relay.ts,
-      # the client and the server of the tunnel (src/docker-host), the Docker host and the grants and life of the relay
-      # in the control plane, the test and its fake hosts, and this file. A push to main (and a manual run) always has
-      # relay=true, so a change in shared code (service.ts, store.ts, ...) that breaks the relay shows on main.
+      # are the code that test/docker-relay.test.ts loads and that is only for the relay: sand-iroh, sand-relay (the
+      # relay of the image), the client and the server of the tunnel (src/docker-host), the Docker host, the grants, the
+      # grant tokens and the life of the relay in the control plane, the test and its fake hosts, and this file. A push
+      # to main (and a manual run) always has relay=true, so a change in shared code (service.ts, store.ts, ...) that
+      # breaks the relay shows on main.
       - name: relay changes
         id: changes
         env:
@@ -39,7 +40,7 @@ jobs:
             echo "relay=true ($EVENT)"; echo "relay=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           changed=$(git diff --name-only HEAD^1 HEAD)
-          hits=$(echo "$changed" | grep -Ex 'tools/sand-iroh/.*|src/docker-host/.*|src/control/(docker-host|relay-grants|relay-life)\.ts|test/(docker-relay\.test|fake-docker-hosts)\.ts|\.github/workflows/ci\.yml' || true)
+          hits=$(echo "$changed" | grep -Ex 'tools/sand-(iroh|relay)/.*|images/relay/.*|src/docker-host/.*|src/control/(docker-host|relay-grants|relay-life|relay-token)\.ts|test/(docker-relay\.test|fake-docker-hosts)\.ts|\.github/workflows/ci\.yml' || true)
           if [ -n "$hits" ]; then
             echo "relay=true; the relay paths that changed:"; echo "$hits"; echo "relay=true" >> "$GITHUB_OUTPUT"
           else
@@ -63,7 +64,7 @@ jobs:
           "$RUNNER_TEMP/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cd tools/sand-iroh && "$HOME/.cargo/bin/rustup" toolchain install && "$HOME/.cargo/bin/rustc" --version
-      # The crates and the build of sand-iroh, and the pinned iroh-relay (fetch-relay.ts puts it in target/iroh-relay).
+      # The crates and the builds of sand-iroh and sand-relay.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.changes.outputs.relay == 'true'
         with:
@@ -72,7 +73,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             tools/sand-iroh/target
-          key: sand-iroh-${{ runner.os }}-${{ hashFiles('tools/sand-iroh/Cargo.lock', 'tools/sand-iroh/rust-toolchain.toml', 'tools/sand-iroh/fetch-relay.ts') }}
+            tools/sand-relay/target
+          key: sand-iroh-${{ runner.os }}-${{ hashFiles('tools/sand-iroh/Cargo.lock', 'tools/sand-iroh/rust-toolchain.toml', 'tools/sand-relay/Cargo.lock', 'tools/sand-relay/rust-toolchain.toml') }}
           restore-keys: sand-iroh-${{ runner.os }}-
       # No debug info and no incremental files in the test build (target/debug 0.6 GB, not about 1.5 GB): a smaller cache.
       # The release step prints the free disk and the size of the builds.
@@ -87,10 +89,15 @@ jobs:
         if: steps.changes.outputs.relay == 'true'
         run: cargo build --release --locked && df -h . "$HOME" && du -sh target/debug target/release
         working-directory: tools/sand-iroh
-      # The pinned iroh-relay 1.6.0, checked against its sha256 (tools/sand-iroh/fetch-relay.ts).
-      - name: fetch iroh-relay
+      # sand-relay: the tests of its token check (the vector of test/relay-token.test.ts), and the debug build that
+      # test/docker-relay.test.ts runs (the relay of the image is the release build of images/relay/Dockerfile).
+      - name: cargo test and build (sand-relay)
         if: steps.changes.outputs.relay == 'true'
-        run: bun tools/sand-iroh/fetch-relay.ts
+        run: cargo test --locked && cargo build --locked && du -sh target/debug
+        working-directory: tools/sand-relay
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
       # SAND_TEST_DOCKER=0: the tests with a real Docker engine do not run in CI (see docs/ci.md).
       - run: bun test
         env:

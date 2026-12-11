@@ -1,24 +1,24 @@
 #!/bin/sh
 # The supervisor of the relay (docs/docker-design.md, "The idle stop of the relay"): the entry point of the relay
-# container. It runs iroh-relay and stops the relay itself when no client has been connected for a while, so that the
+# container. It runs the relay (sand-relay) and stops it when no client has been connected for a while, so that the
 # relay does not run (and cost) while the control plane is scaled to zero and cannot run its sweep.
 #
 # - Each RELAY_CHECK_SECONDS (default 15) it counts the established TCP connections on the relay port 80
 #   (/proc/net/tcp and /proc/net/tcp6). Each live grant holds one: the listener of the Docker host keeps its relay
 #   connection open while it runs. The relay cannot see the grants of the control plane; a connection is the sign of one.
 # - When no connection was seen for RELAY_IDLE_SECONDS (default 600; the time counts from the start), it stops
-#   iroh-relay and exits 0. The container group has the restart policy OnFailure: an exit 0 ends the group
+#   the relay and exits 0. The container group has the restart policy OnFailure: an exit 0 ends the group
 #   (instance state Stopped or Succeeded, no billing), and the control plane starts it again (the ARM action start)
 #   at the next Docker connection.
-# - iroh-relay that ends by itself is an error: the supervisor exits with its code (1 for 0), and Azure restarts it.
-# - SIGTERM or SIGINT (a stop of the group) goes to iroh-relay; the supervisor then exits 0.
+# - The relay that ends by itself is an error: the supervisor exits with its code (1 for 0), and Azure restarts it.
+# - SIGTERM or SIGINT (a stop of the group) goes to the relay; the supervisor then exits 0.
 #
 # The tests (test/relay-supervise.test.ts) replace the clock, the sleep, the connection tables and the relay command:
 #   RELAY_CLOCK   a command that prints the time in seconds   (default: date +%s)
 #   RELAY_SLEEP   a command that waits the given seconds      (default: sleep)
 #   RELAY_TCP     the connection tables, separated by spaces  (default: /proc/net/tcp /proc/net/tcp6)
 #   RELAY_PORT    the port in hexadecimal                     (default: 0050, port 80)
-#   RELAY_CMD     the relay command                           (default: iroh-relay with /etc/iroh-relay.toml)
+#   RELAY_CMD     the relay command                           (default: /usr/local/bin/sand-relay)
 set -u
 
 idle="${RELAY_IDLE_SECONDS:-600}"
@@ -27,7 +27,7 @@ clock="${RELAY_CLOCK:-date +%s}"
 pause="${RELAY_SLEEP:-sleep}"
 tables="${RELAY_TCP:-/proc/net/tcp /proc/net/tcp6}"
 port="${RELAY_PORT:-0050}"
-cmd="${RELAY_CMD:-/usr/local/bin/iroh-relay --config-path /etc/iroh-relay.toml}"
+cmd="${RELAY_CMD:-/usr/local/bin/sand-relay}"
 
 case "$idle$check" in
   *[!0-9]*) echo "relay-supervise: RELAY_IDLE_SECONDS and RELAY_CHECK_SECONDS must be whole numbers" >&2; exit 2 ;;
@@ -76,7 +76,7 @@ while :; do
     wait "$relay"
     code=$?
     [ "$code" = 0 ] && code=1
-    echo "relay-supervise: iroh-relay ended by itself (exit $code); the container exits for a restart" >&2
+    echo "relay-supervise: the relay ended by itself (exit $code); the container exits for a restart" >&2
     exit "$code"
   fi
   now=$($clock)

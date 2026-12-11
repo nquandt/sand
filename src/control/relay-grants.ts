@@ -1,6 +1,5 @@
-import type { RequestRule } from "../contract/backend.ts";
 import { SandError, type Placement } from "../contract/types.ts";
-import { DockerHostManager, ENDPOINT_ID, GRANT_ID, newGrantId, relayRules } from "./docker-host.ts";
+import { DockerHostManager, ENDPOINT_ID, GRANT_ID, newGrantId } from "./docker-host.ts";
 import type { RelayHold, RelayLife } from "./relay-life.ts";
 import { grantLive, type ConnectionGrant, type SandboxEntry, type Store } from "./store.ts";
 
@@ -35,10 +34,11 @@ export interface RelayGrantOptions {
   store: Store;
   hosts: DockerHostManager;
   /**
-   * Replace the relay rules of a Docker host (`owner`: its agent sandbox). The service adds the feed rules of the agent
-   * sandbox (docs/package-feeds.md, "The Docker host"), so the relay rules are not the only rules of the Docker host.
+   * Replace the relay rules of a Docker host (`owner`: its agent sandbox): those of the grant `grant` (with its grant
+   * token), or none (null). The service adds the feed rules of the agent sandbox (docs/package-feeds.md, "The Docker
+   * host"), so the relay rules are not the only rules of the Docker host.
    */
-  setRules(placement: Placement, rules: RequestRule[], owner: { userId: string; sandboxId: string }): Promise<void>;
+  setRules(placement: Placement, grant: string | null, owner: { userId: string; sandboxId: string }): Promise<void>;
   /**
    * Set the token rules of a sandbox again (the service: a token request of its owner). The rules then have the relay
    * rules if `wants` is true for it, and not if false.
@@ -50,6 +50,12 @@ export interface RelayGrantOptions {
    * starts; the end of the last grant stops it. Not there: the relay runs on its own (slices 1 and 2).
    */
   relay?: RelayLife;
+}
+
+/** The ID of the newest grant of a list (by create time, then ID), or null. */
+function newest(grants: ConnectionGrant[]): string | null {
+  const sorted = [...grants].sort((a, b) => (a.createdAt === b.createdAt ? a.id.localeCompare(b.id) : a.createdAt.localeCompare(b.createdAt)));
+  return sorted.at(-1)?.id ?? null;
 }
 
 export class RelayGrants {
@@ -70,11 +76,6 @@ export class RelayGrants {
 
   private nowText(): string {
     return this.options.now().toISOString();
-  }
-
-  /** The relay rules of a sandbox with a live grant. */
-  get rules(): RequestRule[] {
-    return relayRules(this.hosts.relaySettings);
   }
 
   /** Run one change of the grants of a sandbox after the change before it. */
@@ -99,9 +100,14 @@ export class RelayGrants {
     return (await this.live(userId, sandboxId)).length > 0;
   }
 
-  /** The relay rules that the Docker host `ref` needs now: those of a Docker host with a live grant, else none. */
-  async hostRelayRules(userId: string, sandboxId: string, ref: string): Promise<RequestRule[]> {
-    return (await this.ofHost(userId, sandboxId, ref)).length > 0 ? this.rules : [];
+  /** The newest live grant of a sandbox, whose token its relay rules hold; null: none, thus no relay rule. */
+  async grantOf(userId: string, sandboxId: string): Promise<string | null> {
+    return newest(await this.live(userId, sandboxId));
+  }
+
+  /** The grant whose token the relay rules of the Docker host `ref` hold: its newest live grant, else null (no rule). */
+  async hostGrant(userId: string, sandboxId: string, ref: string): Promise<string | null> {
+    return newest(await this.ofHost(userId, sandboxId, ref));
   }
 
   /** The live grants whose source is the Docker host `ref`. */
@@ -196,7 +202,7 @@ export class RelayGrants {
     try {
       // The rules first: the listener goes online at the relay through the egress proxy of the Docker host.
       if (!this.hostRules.has(placement.ref)) {
-        await this.options.setRules(placement, this.rules, { userId, sandboxId });
+        await this.options.setRules(placement, grant.id, { userId, sandboxId });
         this.hostRules.add(placement.ref);
       }
       await this.options.refreshRules(userId, sandboxId);
@@ -310,7 +316,7 @@ export class RelayGrants {
         );
       }
       if (remaining.length === 0 && sides.host !== "gone" && !options.keepRules) {
-        await this.options.setRules(placement, [], owner).then(
+        await this.options.setRules(placement, null, owner).then(
           () => this.hostRules.delete(ref),
           (error: unknown) => {
             if (!notRunning(error)) {

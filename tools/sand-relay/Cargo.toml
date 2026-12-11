@@ -1,0 +1,24 @@
+[package]
+name = "sand-relay"
+version = "0.1.0"
+edition = "2024"
+description = "The relay of Sand's Docker tunnel: n0's iroh-relay server with the access check of the relay grant tokens"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.22.1"
+hmac = "0.13"
+# The same release as the iroh crate of sand-iroh and the relay binary of 0.31 (docs/docker-design.md, "The relay
+# program"): only the access check is Sand's. The server feature: plain HTTP, no QUIC, metrics.
+iroh-relay = { version = "=1.6.0", default-features = false, features = ["server"] }
+sha2 = "0.11"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"

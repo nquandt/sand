@@ -12,9 +12,10 @@ runner on a public repository would run the code of each pull request.
 - The Rust work runs only when the relay code changes. An early step of the `test` job ("relay changes") sets
   `relay=true` when a pull request changes one of these paths (`git diff --name-only HEAD^1 HEAD`: on a pull request
   the checkout is the merge commit, and its first parent is the base):
-  - `tools/sand-iroh/**` (sand-iroh, its toolchain, and `fetch-relay.ts`)
+  - `tools/sand-iroh/**` (sand-iroh, its toolchain, and `fetch-relay.ts`) and `tools/sand-relay/**` (the relay)
+  - `images/relay/**` (the relay image)
   - `src/docker-host/**` (the client and the server of the tunnel)
-  - `src/control/docker-host.ts`, `src/control/relay-grants.ts`, `src/control/relay-life.ts`
+  - `src/control/docker-host.ts`, `src/control/relay-grants.ts`, `src/control/relay-life.ts`, `src/control/relay-token.ts`
   - `test/docker-relay.test.ts`, `test/fake-docker-hosts.ts`
   - `.github/workflows/ci.yml`
 
@@ -24,8 +25,8 @@ runner on a public repository would run the code of each pull request.
   relay fails on main. Add a path here and in the step when the relay tests load a new relay-only module.
 - With `relay=true` the job installs Rust (rustup-init 1.29.3, sha256 pinned; the toolchain of
   `tools/sand-iroh/rust-toolchain.toml`), runs `cargo test --locked` and `cargo build --release --locked` for
-  sand-iroh, and gets the pinned iroh-relay (`bun tools/sand-iroh/fetch-relay.ts`). The cargo crates and
-  `tools/sand-iroh/target` are cached, keyed on `Cargo.lock`. `bun test` then has `SAND_RELAY_TESTS=required`: the
+  sand-iroh, and `cargo test --locked` and `cargo build --locked` for sand-relay (the relay with the grant tokens). The
+  cargo crates and the `target` folders of both are cached, keyed on their `Cargo.lock` files. `bun test` then has `SAND_RELAY_TESTS=required`: the
   tests with a local relay in `test/docker-relay.test.ts` run, and a missing binary fails them. With `relay=false`
   those steps are skipped and the tests with a local relay skip with a warning (as they do locally with no binaries).
   The check is `test` in both cases.

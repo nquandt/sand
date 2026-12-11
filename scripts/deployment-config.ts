@@ -560,22 +560,38 @@ export function relayAddressSpace(value: string): string {
   return value.trim();
 }
 
-/** The files of the relay image (images/relay), in the order of the digest. */
-export const RELAY_IMAGE_FILES = ["Dockerfile", "relay.toml", "relay-supervise"] as const;
+/**
+ * The files of the build context of the relay image, in the order of the digest: the Dockerfile and the supervisor of
+ * images/relay at the root, and the locked source of sand-relay (tools/sand-relay) in `sand-relay/`.
+ */
+export const RELAY_IMAGE_FILES = [
+  "Dockerfile",
+  "relay-supervise",
+  "sand-relay/Cargo.toml",
+  "sand-relay/Cargo.lock",
+  "sand-relay/rust-toolchain.toml",
+  "sand-relay/src/main.rs",
+  "sand-relay/src/token.rs",
+] as const;
+
+/** The path in the repository of a file of the relay build context (RELAY_IMAGE_FILES). */
+export function relayImageSource(name: string): string {
+  return name.startsWith("sand-relay/") ? `tools/${name}` : `images/relay/${name}`;
+}
 
 /** The restart policy of the relay container group (infra/relay.bicep): the idle exit of the supervisor stops it. */
 export const RELAY_RESTART_POLICY = "OnFailure";
 
 /**
- * The tag of the relay image: `<iroh-relay version>-<12 hexadecimal characters of the SHA-256 of images/relay>`. A
- * change of the Dockerfile, of relay.toml or of the supervisor gives a new tag, thus one build for each content (as
- * the vetted tools); the same content is never built twice.
+ * The tag of the relay image: `<iroh-relay version>-<12 hexadecimal characters of the SHA-256 of its files>`
+ * (RELAY_IMAGE_FILES). A change of the Dockerfile, of the supervisor or of the source of sand-relay gives a new tag,
+ * thus one build for each content (as the vetted tools); the same content is never built twice.
  */
 export function relayImageTag(version: string, files: Record<string, Uint8Array | string>): string {
   const hash = new Bun.CryptoHasher("sha256");
   for (const name of RELAY_IMAGE_FILES) {
     const data = files[name];
-    if (data === undefined) throw new Error(`images/relay/${name} is missing`);
+    if (data === undefined) throw new Error(`${relayImageSource(name)} is missing`);
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     hash.update(`${name}\0${bytes.length}\0`);
     hash.update(bytes);

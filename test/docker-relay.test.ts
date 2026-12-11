@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dockerHostSettings, GRANT_ID, RELAY_ALLOW_SET, RELAY_DIAL_PORT as CONTROL_RELAY_DIAL_PORT, RELAY_LISTEN_START, type DockerHostSettings } from "../src/control/docker-host.ts";
 import { AzureApiError } from "../src/backends/azure-api.ts";
+import { toAzureRule } from "../src/backends/azure.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { listen } from "../src/control/listen.ts";
+import { checkRelayToken, relayGrantToken } from "../src/control/relay-token.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane } from "../src/control/service.ts";
 import type { RelayGroup, RelayGroupState } from "../src/control/relay-life.ts";
@@ -14,7 +16,6 @@ import { SqliteStore } from "../src/control/store.ts";
 import { firstFrame, frame, parseServeArgs, RELAY_DIAL_PORT, serveDial, serveStart, settingsFrom } from "../src/docker-host/dial.ts";
 import { EXEC_AGAIN_MS, parseConnectAnswer, postJson, relayConnection, RelayTunnel, TargetError } from "../src/docker-host/relay.ts";
 import type { TunnelConnection } from "../src/docker-host/tunnel.ts";
-import { relayPath } from "../tools/sand-iroh/fetch-relay.ts";
 import { DockerCloud, echoServer, fakeExecStream, type FakeExecServer } from "./fake-docker-hosts.ts";
 
 /**
@@ -569,7 +570,8 @@ describe("POST /docker/v1/connect and /docker/v1/use, relay mode", () => {
 // == Slice 2: the grant record, the allow file, the relay rules and the end of a grant
 
 const ID_B = "be".repeat(32);
-const RELAY_BEARER = `Bearer ${RELAY_ENV.SAND_DOCKER_RELAY_TOKEN}`;
+/** A relay rule holds a grant token (src/control/relay-token.ts), never the master secret SAND_DOCKER_RELAY_TOKEN. */
+const RELAY_GRANT_BEARER = /^Bearer sr1\.grt_[0-9a-f]{24}\.[0-9]+\.[A-Za-z0-9_-]+$/;
 
 describe("the relay grants (slice 2)", () => {
   let plane: Awaited<ReturnType<typeof controlPlane>>;
@@ -580,7 +582,7 @@ describe("the relay grants (slice 2)", () => {
 
   const entryOf = async (id: string) => (await plane.store.getSandbox("id-alice", id))!;
   const rulesOf = (ref: string) => plane.cloud.rules.get(ref) ?? [];
-  const relayRulesIn = (ref: string) => rulesOf(ref).filter((rule) => rule.headers.authorization === RELAY_BEARER);
+  const relayRulesIn = (ref: string) => rulesOf(ref).filter((rule) => RELAY_GRANT_BEARER.test(rule.headers.authorization ?? ""));
   /** The grant rows of the audit, the oldest first. */
   const grantAudit = async (grant: string) =>
     (await plane.store.listAudit(500)).reverse().filter((row) => row.action.startsWith("grant.") && row.detail.grant === grant).map((row) => ({ action: row.action, actor: row.actor, reason: row.detail.reason }));
@@ -624,14 +626,23 @@ describe("the relay grants (slice 2)", () => {
     expect(relayRulesIn(agent)).toEqual([]);
     await connect(id);
     const host = (await entryOf(id)).cloud!.dockerHost!.ref;
+    const grant = (await plane.store.openConnectionGrants("id-alice", id))[0]!.id;
     const expected = ["10.40.0.4", "10.40.0.5", "10.40.0.6"].flatMap((address) => [
-      { host: address, scheme: "http" as const, path: "/relay*", headers: { authorization: RELAY_BEARER } },
-      { host: address, scheme: "http" as const, path: "/ping*", headers: { authorization: RELAY_BEARER } },
+      { host: address, scheme: "http" as const, path: "/relay*", headers: { authorization: expect.stringMatching(RELAY_GRANT_BEARER) } },
+      { host: address, scheme: "http" as const, path: "/ping*", headers: { authorization: expect.stringMatching(RELAY_GRANT_BEARER) } },
     ]);
     expect(relayRulesIn(agent)).toEqual(expected);
     expect(rulesOf(agent).some((rule) => rule.path === "/docker/*")).toBe(true);
     // The Docker host gets its first rules: the relay rules only (it has no sandbox token).
     expect(rulesOf(host)).toEqual(expected);
+    // Each rule holds a grant token of this grant that the relay admits, and no rule holds the master secret.
+    const master = RELAY_ENV.SAND_DOCKER_RELAY_TOKEN;
+    for (const rule of [...relayRulesIn(agent), ...relayRulesIn(host)]) {
+      const token = rule.headers.authorization!.replace(/^Bearer /, "");
+      expect(token.split(".")[1]).toBe(grant);
+      expect(await checkRelayToken(master, token, Date.now(), false)).toBe("grant");
+    }
+    expect(JSON.stringify([...rulesOf(agent), ...rulesOf(host)])).not.toContain(master);
   });
 
   for (const mode of ["open", "deny", "allow-list"] as const) {
@@ -928,6 +939,65 @@ describe("the relay life cycle and the VNet connection (slice 3)", () => {
   });
 });
 
+describe("the relay grant tokens end with the egress tickets and are renewed with them", () => {
+  const START = Date.parse("2026-12-11T08:00:00.000Z");
+  const HOUR = 3_600_000;
+  let clock = START;
+  let plane: Awaited<ReturnType<typeof controlPlane>>;
+  beforeAll(async () => {
+    plane = await controlPlane(dockerHostSettings(RELAY_ENV), { now: () => new Date(clock) });
+  });
+  afterAll(() => plane.close());
+
+  const master = RELAY_ENV.SAND_DOCKER_RELAY_TOKEN;
+  const relayTokensIn = (ref: string) =>
+    (plane.cloud.rules.get(ref) ?? []).filter((rule) => rule.path === "/relay*" || rule.path === "/ping*").map((rule) => rule.headers.authorization!.replace(/^Bearer /, ""));
+
+  test("the agent sandbox and its Docker host get grant tokens of 8 hours; the sweep renews both at 6 hours", async () => {
+    clock = START;
+    const { id } = await plane.make("gr-renew");
+    const grant = (await plane.api(await plane.tokenOf(id), "POST", "/docker/v1/connect", { endpoint: ID_A })).body.grant as string;
+    const entry = (await plane.store.getSandbox("id-alice", id))!;
+    const agent = entry.cloud!.ref;
+    const host = entry.cloud!.dockerHost!.ref;
+    const endOf = (token: string) => Number(token.split(".")[2]) * 1000;
+    for (const ref of [agent, host]) {
+      const tokens = relayTokensIn(ref);
+      expect(tokens.length).toBe(6);
+      for (const token of tokens) {
+        expect(token.split(".")[1]).toBe(grant);
+        expect(endOf(token)).toBe(START + 8 * HOUR);
+        expect(await checkRelayToken(master, token, clock, false)).toBe("grant");
+      }
+    }
+    // The policy JSON of Azure of both sides (the test address has a port, which Azure cannot match: left out): no
+    // relay master secret, no sandbox token.
+    const policy = JSON.stringify([agent, host].flatMap((ref) => (plane.cloud.rules.get(ref) ?? []).map((rule, index) => toAzureRule({ ...rule, port: undefined }, index))));
+    expect(policy).toContain("sr1.");
+    expect(policy).not.toContain(master);
+    expect(policy).not.toContain("sbt_");
+
+    // 5 hours: nothing is due.
+    clock = START + 5 * HOUR;
+    expect(await plane.service.renewEgressTickets()).toEqual({ renewed: [], hosts: [] });
+    // 6 hours: the rules of both sides change, with tokens of the same grant that end 8 hours later.
+    clock = START + 6 * HOUR;
+    const old = relayTokensIn(agent)[0]!;
+    expect(await plane.service.renewEgressTickets()).toEqual({ renewed: [id], hosts: [host] });
+    for (const ref of [agent, host]) {
+      for (const token of relayTokensIn(ref)) {
+        expect(token.split(".")[1]).toBe(grant);
+        expect(endOf(token)).toBe(clock + 8 * HOUR);
+      }
+    }
+    // The relay keeps no state: the old token holds until its own end, and not after it.
+    expect(await checkRelayToken(master, old, START + 8 * HOUR - 1, false)).toBe("grant");
+    expect(await checkRelayToken(master, old, START + 8 * HOUR, false)).toBeNull();
+    expect(await checkRelayToken(master, relayTokensIn(agent)[0]!, START + 8 * HOUR, false)).toBe("grant");
+    expect(await plane.service.renewEgressTickets()).toEqual({ renewed: [], hosts: [] });
+  });
+});
+
 describe("the exec mode makes no grant and no relay rule", () => {
   let plane: Awaited<ReturnType<typeof controlPlane>>;
   beforeAll(async () => {
@@ -949,20 +1019,23 @@ describe("the exec mode makes no grant and no relay rule", () => {
   });
 });
 
-// == The real path: a local iroh-relay (pinned 1.6.0), sand-iroh, and the header of the egress proxy
+// == The real path: a local sand-relay (the relay of the image: iroh-relay 1.6.0 with the grant token check), sand-iroh,
+// and the header of the egress proxy
 
 const root = join(import.meta.dir, "..");
 const exe = process.platform === "win32" ? ".exe" : "";
 const irohBin = [process.env.SAND_IROH_BIN, join(root, `tools/sand-iroh/target/release/sand-iroh${exe}`), join(root, `tools/sand-iroh/target/debug/sand-iroh${exe}`)].find(
   (path): path is string => !!path && existsSync(path),
 );
-const relayBin = [process.env.SAND_IROH_RELAY_BIN, relayPath(root)].find((path): path is string => !!path && existsSync(path));
+const relayBin = [process.env.SAND_RELAY_BIN, join(root, `tools/sand-relay/target/release/sand-relay${exe}`), join(root, `tools/sand-relay/target/debug/sand-relay${exe}`)].find(
+  (path): path is string => !!path && existsSync(path),
+);
 const missing = [
   irohBin ? null : "sand-iroh (cargo build --release in tools/sand-iroh, or SAND_IROH_BIN)",
-  relayBin ? null : "iroh-relay 1.6.0 (bun tools/sand-iroh/fetch-relay.ts, or SAND_IROH_RELAY_BIN)",
+  relayBin ? null : "sand-relay (cargo build --release in tools/sand-relay, or SAND_RELAY_BIN)",
 ].filter(Boolean);
 // With SAND_RELAY_TESTS=required the binaries must be there: CI sets it when the relay code changes and on main, and
-// then builds sand-iroh and gets iroh-relay (.github/workflows/ci.yml). A missing binary fails there, so a broken
+// then builds sand-iroh and sand-relay (.github/workflows/ci.yml). A missing binary fails there, so a broken
 // sand-iroh cannot merge on a skip. Otherwise (locally, or CI with no relay change) the tests skip with a warning.
 if (missing.length > 0 && process.env.SAND_RELAY_TESTS === "required") {
   test("the tests with a local relay have their binaries (SAND_RELAY_TESTS=required)", () => {
@@ -1076,7 +1149,7 @@ function headerProxy(relayPort: number, token: string, hold: (line: string) => b
   } as Bun.TCPSocketListenOptions<State>);
 }
 
-describe.skipIf(missing.length > 0)("the relay path with a local iroh-relay 1.6.0 and sand-iroh", () => {
+describe.skipIf(missing.length > 0)("the relay path with a local sand-relay and sand-iroh", () => {
   const dir = mkdtempSync(join(tmpdir(), "sand-relay-"));
   const children: Bun.Subprocess[] = [];
   const stops: (() => void)[] = [];
@@ -1084,13 +1157,35 @@ describe.skipIf(missing.length > 0)("the relay path with a local iroh-relay 1.6.
   /** The relay with no proxy: no token. */
   let directUrl = "";
   let echo: Awaited<ReturnType<typeof echoServer>>;
+  /** The master secret of the relay (SAND_DOCKER_RELAY_TOKEN). The egress proxy adds a grant token made with it. */
   const token = crypto.randomUUID();
+  const GRANT = `grt_${"ab".repeat(12)}`;
+  let grantToken = "";
   let relayPort = 0;
 
-  const spawn = (argv: string[]) => {
-    const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const spawn = (argv: string[], env: Record<string, string> = {}) => {
+    const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
     children.push(child);
     return child;
+  };
+  /** A sand-relay on a free port of 127.0.0.1 with the master secret `token`. */
+  const startRelay = async (env: Record<string, string> = {}) => {
+    const port = await freePort();
+    spawn([relayBin!], { IROH_RELAY_ACCESS_TOKEN: token, SAND_RELAY_BIND: `127.0.0.1:${port}`, SAND_RELAY_METRICS: "", ...env });
+    await waitForPort(port, 15_000);
+    return port;
+  };
+  /** A listener through a relay address with a wait of 2 s that the relay refuses: exit 1, and the reason on stderr. */
+  const refusedThrough = async (relay: string, key: string) => {
+    const child = spawn([irohBin!, "listen", "--relay", relay, "--allow", idOf("agent.key"), "--to", `127.0.0.1:${echo.port}`, "--key", join(dir, key), "--online-timeout", "2"]);
+    expect(await child.exited).toBe(1);
+    expect(await new Response(child.stderr).text()).toContain("the relay denied the authentication (");
+  };
+  /** A proxy to a relay port that adds `token` (the egress rule); its address. */
+  const through = (port: number, value: string) => {
+    const proxy = headerProxy(port, value);
+    stops.push(() => proxy.stop(true));
+    return `http://127.0.0.1:${proxy.port}`;
   };
   const listenOn = async (key: string, allow: string[], to: number, relay = relayUrl) => {
     const child = spawn([irohBin!, "listen", "--relay", relay, ...allow.flatMap((id) => ["--allow", id]), "--to", `127.0.0.1:${to}`, "--key", join(dir, key)]);
@@ -1106,22 +1201,9 @@ describe.skipIf(missing.length > 0)("the relay path with a local iroh-relay 1.6.
 
   beforeAll(async () => {
     echo = await echoServer();
-    relayPort = await freePort();
-    writeFileSync(
-      join(dir, "relay.toml"),
-      [
-        `http_bind_addr = "127.0.0.1:${relayPort}"`,
-        "enable_relay = true",
-        "enable_quic_addr_discovery = false",
-        "enable_metrics = false",
-        "[access]",
-        `shared_token = ["${token}"]`,
-        "",
-      ].join("\n"),
-    );
-    spawn([relayBin!, "--config-path", join(dir, "relay.toml")]);
-    await waitForPort(relayPort, 15_000);
-    const proxy = headerProxy(relayPort, token);
+    relayPort = await startRelay();
+    grantToken = await relayGrantToken(token, GRANT, Date.now() + 3_600_000);
+    const proxy = headerProxy(relayPort, grantToken);
     stops.push(() => proxy.stop(true));
     relayUrl = `http://127.0.0.1:${proxy.port}`;
     directUrl = `http://127.0.0.1:${relayPort}`;
@@ -1163,7 +1245,7 @@ describe.skipIf(missing.length > 0)("the relay path with a local iroh-relay 1.6.
     // iroh takes its home relay from a net report; the probes of its first report (three GET /ping) hang. Its next
     // report would come from a timer of 20 to 26 s, after the 15 s of `listen`: the listener asks for a new report.
     const pings: string[] = [];
-    const proxy = headerProxy(relayPort, token, (line) => {
+    const proxy = headerProxy(relayPort, grantToken, (line) => {
       if (!line.startsWith("GET /ping")) return false;
       pings.push(line);
       return pings.length <= 3;
@@ -1243,6 +1325,26 @@ describe.skipIf(missing.length > 0)("the relay path with a local iroh-relay 1.6.
     const stderr = await new Response(child.stderr).text();
     expect(stderr).toContain(`no connection to the relay ${directUrl}/ in 2 s: the relay denied the authentication (`);
   }, 30_000);
+
+  test("the relay refuses a grant token that ended, that names another grant or end, or that another master made", async () => {
+    const ended = await relayGrantToken(token, GRANT, Date.now() - 1_000);
+    await refusedThrough(through(relayPort, ended), "ended.key");
+    const [, , end, mac] = grantToken.split(".");
+    await refusedThrough(through(relayPort, `sr1.grt_${"cd".repeat(12)}.${end}.${mac}`), "other-grant.key");
+    await refusedThrough(through(relayPort, `sr1.${GRANT}.${Number(end) + 60}.${mac}`), "other-end.key");
+    await refusedThrough(through(relayPort, await relayGrantToken(crypto.randomUUID(), GRANT, Date.now() + 3_600_000)), "other-master.key");
+  }, 60_000);
+
+  test("the master secret itself (the egress rules of 0.31) is admitted until SAND_RELAY_LEGACY_TOKEN=0", async () => {
+    const legacy = await listenOn("legacy.key", [idOf("agent.key")], echo.port, through(relayPort, token));
+    expect(legacy.id).toMatch(/^[0-9a-f]{64}$/);
+    legacy.child.kill();
+    const strictPort = await startRelay({ SAND_RELAY_LEGACY_TOKEN: "0" });
+    await refusedThrough(through(strictPort, token), "strict-master.key");
+    const granted = await listenOn("strict-grant.key", [idOf("agent.key")], echo.port, through(strictPort, grantToken));
+    expect(granted.id).toMatch(/^[0-9a-f]{64}$/);
+    granted.child.kill();
+  }, 60_000);
 
   test("end to end: the control plane answers relay, the client connects through sand-iroh to sand-docker-dial serve", async () => {
     // The Docker host side: the server behind the relay (its broker is the echo server) and the listener in front.

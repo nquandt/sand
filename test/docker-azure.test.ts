@@ -567,7 +567,7 @@ describe("the Docker host of a cloud sandbox, end to end with fakes", () => {
     expect(cloud.tunnelStarts).toBe(before + 1);
     const ref = (await record(id)).cloud!.ref;
     const rule = (cloud.rules.get(ref) ?? []).find((item) => item.path === "/docker/*");
-    expect(rule!.headers.authorization).toStartWith("Bearer sbt_");
+    expect(rule!.headers.authorization).toStartWith("Bearer sbe_");
     // No Docker host before the first Docker request.
     expect((await record(id)).cloud!.dockerHost).toBeUndefined();
     expect(DOCKER_TUNNEL_START).toContain("DOCKER_HOST=tcp://127.0.0.1:2375");

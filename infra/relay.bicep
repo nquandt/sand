@@ -18,7 +18,7 @@ param registryName string
 param image string
 
 @secure()
-@description('The access token of the relay (the Key Vault secret relay-token). The relay gets it as the secure environment variable IROH_RELAY_ACCESS_TOKEN.')
+@description('The master secret of the relay (the Key Vault secret relay-token). The relay gets it as the secure environment variable IROH_RELAY_ACCESS_TOKEN and checks the grant tokens of the egress rules with it.')
 param relayToken string
 
 @description('The principal ID of the identity of the control plane: it gets the role on the container group.')

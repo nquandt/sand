@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall } from "../scripts/deployment-config.ts";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -380,13 +380,17 @@ test("the identity of the sandbox group: none when the Azure CLI prints nothing 
   }))).toEqual(["system-assigned", "pull-id"]);
 });
 
-test("the relay image tag follows the content of images/relay; the plan of the container group", () => {
-  const files = Object.fromEntries(RELAY_IMAGE_FILES.map((name) => [name, readFileSync(`${import.meta.dir}/../images/relay/${name}`)]));
+test("the relay image tag follows the content of images/relay and tools/sand-relay; the plan of the container group", () => {
+  const files = Object.fromEntries(RELAY_IMAGE_FILES.map((name) => [name, readFileSync(`${import.meta.dir}/../${relayImageSource(name)}`)]));
   const tag = relayImageTag("1.6.0", files);
   expect(tag).toMatch(/^1\.6\.0-[0-9a-f]{12}$/);
   expect(relayImageTag("1.6.0", files)).toBe(tag);
   expect(relayImageTag("1.6.0", { ...files, "relay-supervise": "#!/bin/sh" })).not.toBe(tag);
-  expect(() => relayImageTag("1.6.0", { Dockerfile: "x" })).toThrow("relay.toml");
+  // A change of the access check of sand-relay is a new image.
+  expect(relayImageTag("1.6.0", { ...files, "sand-relay/src/token.rs": "// changed" })).not.toBe(tag);
+  expect(relayImageSource("sand-relay/src/token.rs")).toBe("tools/sand-relay/src/token.rs");
+  expect(relayImageSource("Dockerfile")).toBe("images/relay/Dockerfile");
+  expect(() => relayImageTag("1.6.0", { Dockerfile: "x" })).toThrow("images/relay/relay-supervise");
   const image = `r.azurecr.io/iroh-relay:${tag}`;
   expect(relayGroupPlan(null, image)).toBe("create");
   expect(relayGroupPlan({ image, restartPolicy: "OnFailure" }, image)).toBe("keep");

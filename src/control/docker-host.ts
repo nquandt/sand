@@ -45,8 +45,9 @@ export interface DockerHostSettings {
    */
   relayAddresses?: string[];
   /**
-   * The access token of the relay (SAND_DOCKER_RELAY_TOKEN, a secret). Only the egress rules hold it: the egress proxy
-   * adds it on the requests to the relay. Never in a log, an answer or a sandbox. Required with `tunnel: "relay"`.
+   * The master secret of the relay (SAND_DOCKER_RELAY_TOKEN). Since 0.32.0 no egress rule holds it: the rules hold a
+   * grant token derived from it (src/control/relay-token.ts), which the relay checks. Never in a log, an answer, a
+   * policy or a sandbox. Required with `tunnel: "relay"`.
    */
   relayToken?: string;
   /**
@@ -135,12 +136,11 @@ export function dockerHostSettings(env: Record<string, string | undefined>): Doc
 /**
  * The fixed relay rules of a sandbox with a live relay grant (docs/docker-design.md, "The fixed egress rules"): for
  * each address of the relay, `http://<address>/relay*` (the WebSocket of iroh) and `http://<address>/ping*` (its
- * latency probe) get `Authorization: Bearer <relay token>`. In the egress mode "deny" the rules also allow these
- * requests; in "open" they only add the header (the egress proxy reads port 80 of a host that has a rule).
+ * latency probe) get `Authorization: Bearer <token>`. `token`: the grant token (src/control/relay-token.ts), never the
+ * master secret; empty: the shape of the rules. In the egress mode "deny" the rules also allow these requests; in
+ * "open" they only add the header (the egress proxy reads port 80 of a host that has a rule).
  */
-export function relayRules(settings: Pick<DockerHostSettings, "relayAddresses" | "relayToken">): RequestRule[] {
-  const token = settings.relayToken;
-  if (!token) return [];
+export function relayRules(settings: Pick<DockerHostSettings, "relayAddresses">, token: string): RequestRule[] {
   return (settings.relayAddresses ?? []).flatMap((host) =>
     ["/relay*", "/ping*"].map((path): RequestRule => ({ host, scheme: "http", path, headers: { authorization: `Bearer ${token}` } })),
   );

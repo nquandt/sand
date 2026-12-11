@@ -51,6 +51,8 @@ import {
 } from "../contract/service.ts";
 import { LoginExpired, type LoginResult, type ProviderAdapter } from "./provider.ts";
 import type { Sealer } from "./seal.ts";
+import { EGRESS_RENEW_MS, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
+import { relayGrantToken } from "./relay-token.ts";
 import type { KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
 import { grantLive } from "./store.ts";
 import { type Backend, type DockerHosts, isSettled, LOCAL_FORWARD_HEADERS, type PlacementState, type RequestRule } from "../contract/backend.ts";
@@ -90,9 +92,9 @@ import { UnavailableError } from "@sand/handoff/handoff.ts";
 import { isEndpointId } from "../link/frames.ts";
 import { execInSandbox, lastLine } from "./sandbox-exec.ts";
 import type { Link } from "./link.ts";
-import { DOCKER_TUNNEL_START, DockerHostManager, ENDPOINT_ID, networkOf, type DockerConnectAnswer, type DockerHostSettings } from "./docker-host.ts";
+import { DOCKER_TUNNEL_START, DockerHostManager, ENDPOINT_ID, networkOf, relayRules, type DockerConnectAnswer, type DockerHostSettings } from "./docker-host.ts";
 import { PLATFORM_CA } from "../docker-host/dial.ts";
-import { RelayGrants } from "./relay-grants.ts";
+import { notRunning, RelayGrants } from "./relay-grants.ts";
 import { RelayLife, type RelayGroup, type RelayLifeOptions } from "./relay-life.ts";
 import { AZURE_AGENT_DEFAULT_LIMITS } from "../backends/azure.ts";
 import type { DockerTunnelOptions } from "./docker-tunnel.ts";
@@ -355,7 +357,11 @@ type ProxyMode = "cloud" | "local";
 
 type Caller =
   | { kind: "user"; user: User }
-  | { kind: "sandbox"; user: User; token: SandboxToken }
+  /**
+   * A sandbox. `egress`: it came with an egress ticket (src/control/egress-ticket.ts), valid only on the paths of the
+   * egress rules; the token is the record that the ticket stands for, whose secret is in no place.
+   */
+  | { kind: "sandbox"; user: User; token: SandboxToken; egress?: true }
   /**
    * A service that acts for `user` (docs/service-callers.md). A separate kind, thus every check that wants a person
    * (`userOnly`, `requireAdmin`) refuses it, and a new path is closed to services until it is in `serviceRequest`.
@@ -420,6 +426,13 @@ const LOGIN_TTL_MS = 15 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
 /** How long a model request waits while the database is in a handoff (a deploy) before it gets a 503. */
 const GATEWAY_UNAVAILABLE_WAIT_MS = 15_000;
+
+/** The most rule changes of one call of `renewEgressTickets` (each waits about 4 s for the rules to settle in Azure). */
+const RENEW_BATCH = 10;
+/** The most due sandboxes that one call of `renewEgressTickets` reads (some can wait for a retry). */
+const RENEW_SCAN = 200;
+/** A renewal that failed is tried again after this time (well inside EGRESS_RENEW_MS). */
+const RENEW_RETRY_MS = 2 * 60_000;
 
 /** The hours with no activity before the automatic retirement of a cloud sandbox (SAND_AUTO_RETIRE_HOURS). */
 export const DEFAULT_AUTO_RETIRE_HOURS = 48;
@@ -583,6 +596,15 @@ export class ControlPlane {
   private readonly hostRuleShapes = new Map<string, string>();
   /** One change of the rules of a Docker host at a time (by ref). */
   private readonly hostRuleChanges = new Map<string, Promise<unknown>>();
+  /**
+   * The end of the tokens in the rules that this process set on each Docker host (the feed ticket and the relay grant
+   * token), with what a renewal needs. `renewEgressTickets` sets them again before the end.
+   */
+  private readonly hostRuleEnds = new Map<string, { end: number; owner: { userId: string; sandboxId: string }; placement: Placement }>();
+  /** A renewal of the egress rules that failed waits until this time (ms), by `<user>/<sandbox>`. */
+  private readonly renewWait = new Map<string, number>();
+  /** True while `renewEgressTickets` runs. */
+  private renewing = false;
   private readonly forwardFetch: typeof fetch;
   private readonly relayTokens: RelayTokenSource | undefined;
   private readonly relayFetch: typeof fetch;
@@ -676,7 +698,7 @@ export class ControlPlane {
       ? new RelayGrants({
           store: this.store,
           hosts: this.dockerHosts,
-          setRules: (placement, rules, owner) => this.setDockerHostRules(owner, placement, { relay: rules }).then(() => undefined),
+          setRules: (placement, grant, owner) => this.setDockerHostRules(owner, placement, { grant }).then(() => undefined),
           refreshRules: (userId, sandboxId) => this.refreshRules(userId, sandboxId),
           now: () => this.now(),
           ...(this.relayLife ? { relay: this.relayLife } : {}),
@@ -1552,7 +1574,8 @@ export class ControlPlane {
    */
   private async identityRequest(request: Request, url: URL): Promise<Response> {
     if (request.method !== "GET" || url.pathname !== "/identity/token") throw new HttpError(404, "not_found", "no such path");
-    const caller = await this.sandboxCaller(request.headers.get("x-identity-header") ?? "");
+    const header = request.headers.get("x-identity-header") ?? "";
+    const caller = header.startsWith(EGRESS_TICKET_PREFIX) ? await this.egressCaller(header, request) : await this.sandboxCaller(header);
     const resource = url.searchParams.get("resource") ?? "";
     if (!resourceScope(resource)) throw new HttpError(400, "invalid", 'the address needs a "resource", for example "https://management.azure.com"');
     // An agent gets no token for sand's own API: with it the agent could call sand as a person or a service.
@@ -1862,7 +1885,7 @@ export class ControlPlane {
   private async dockerHostFeedCaller(request: Request): Promise<{ caller: Extract<Caller, { kind: "sandbox" }>; entry: SandboxEntry }> {
     const header = request.headers.get("authorization") ?? "";
     const ticket = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-    let facts: { u?: unknown; s?: unknown; r?: unknown };
+    let facts: { u?: unknown; s?: unknown; r?: unknown; x?: unknown };
     try {
       facts = JSON.parse(await this.sealer.open(ticket, DOCKER_HOST_TICKET)) as typeof facts;
     } catch {
@@ -1870,6 +1893,9 @@ export class ControlPlane {
     }
     const refused = () => new HttpError(403, "forbidden", "only the current Docker host of a sandbox with the credentials outside can use this path");
     if (typeof facts.u !== "string" || typeof facts.s !== "string" || typeof facts.r !== "string") throw refused();
+    // The end time (since 0.32.0). A ticket of 0.31 has none: it holds until the next change of the rules of its Docker
+    // host, which this version makes at the first use of the Docker host after the upgrade (`dockerHostReady`).
+    if (facts.x !== undefined && (typeof facts.x !== "number" || facts.x <= this.now().getTime())) throw refused();
     const entry = await this.store.getSandbox(facts.u, facts.s);
     if (!entry || entry.cloud?.dockerHost?.ref !== facts.r || this.proxyMode(entry) !== "cloud" || !entry.rules) throw refused();
     const token = await this.store.getSandboxToken(entry.rules.hash);
@@ -2469,6 +2495,7 @@ export class ControlPlane {
     if (token === OUTSIDE_TOKEN) throw outsideError();
 
     if (token.startsWith(TOKEN_PREFIX)) return this.sandboxCaller(token);
+    if (token.startsWith(EGRESS_TICKET_PREFIX)) return this.egressCaller(token, request);
     let verified: VerifiedToken;
     try {
       verified = this.verifier.verifyToken
@@ -2857,6 +2884,34 @@ export class ControlPlane {
     if (!record || !user) throw new HttpError(401, "unauthenticated", "the sandbox token is not valid");
     await this.requireAllowedUser(user.id);
     return { kind: "sandbox", user, token: record };
+  }
+
+  /**
+   * The caller of an egress ticket (src/control/egress-ticket.ts): the sandbox of the record that the ticket stands
+   * for, as a sandbox token would be, but only on the paths of the egress rules. Refused: another path, the end time,
+   * a different placement or generation, rules that changed since (a new record), a revoke.
+   */
+  private async egressCaller(ticket: string, request: Request): Promise<Extract<Caller, { kind: "sandbox" }>> {
+    if (!egressPath(request.method, new URL(request.url).pathname)) {
+      throw new HttpError(401, "unauthenticated", "an egress ticket is valid only on the paths of the egress rules");
+    }
+    const refused = () => new HttpError(401, "unauthenticated", "the egress ticket is not valid");
+    const facts = await openEgressTicket(this.sealer, ticket);
+    if (!facts) throw refused();
+    if (facts.x <= this.now().getTime()) {
+      throw new HttpError(401, "unauthenticated", "the egress ticket has ended; the control plane renews it in the rules of the sandbox");
+    }
+    const entry = await this.store.getSandbox(facts.u, facts.s);
+    const rules = entry?.rules;
+    if (!entry || !entry.cloud || !rules || this.proxyMode(entry) !== "cloud") throw refused();
+    if (entry.cloud.ref !== facts.r || entry.cloud.generation !== facts.g) throw refused();
+    if (rules.ref !== facts.r || rules.generation !== facts.g || rules.shape !== facts.h || rules.hash !== facts.t) throw refused();
+    const record = await this.store.getSandboxToken(facts.t);
+    const fits = record && !record.revokedAt && record.userId === facts.u && record.sandboxId === facts.s;
+    const user = fits ? await this.store.getUser(record.userId) : null;
+    if (!record || !user) throw refused();
+    await this.requireAllowedUser(user.id);
+    return { kind: "sandbox", user, token: record, egress: true };
   }
 
   private async isAllowedUser(userId: string): Promise<boolean> {
@@ -4443,6 +4498,15 @@ export class ControlPlane {
     }
   }
 
+  /** The rules of a sandbox that just started (see `applyState`). */
+  private async startRules(user: User, entry: SandboxEntry, origin: string | null): Promise<void> {
+    const address = origin ?? this.publicUrl ?? this.lastOrigin;
+    if (this.proxyMode(entry) !== "cloud" || !entry.rules || !address) return;
+    await this.policyToken({ kind: "user", user }, entry, address, NO_INPUT).catch((error: unknown) =>
+      console.error(`egress tickets: the rules of the sandbox ${entry.sandboxId} were not set at its start: ${error instanceof Error ? error.message : error}`),
+    );
+  }
+
   /** The work of `changeState`. */
   private async applyState(caller: Caller, user: User, sandboxId: string, action: "stop" | "start", origin: string | null): Promise<SandboxEntry> {
     const found = await this.cloudOf(user, sandboxId);
@@ -4467,6 +4531,10 @@ export class ControlPlane {
     await this.store.putSandbox(next);
     await this.audit(caller, `sandbox.${action}`, { sandboxId });
     await this.lifecycle(caller, user.id, sandboxId, action);
+    // A started sandbox gets rules with a ticket that holds (src/control/egress-ticket.ts) before it is used: a ticket
+    // ends while the sandbox is stopped, and the sweep does not renew a stopped sandbox. The rules stay when the
+    // ticket holds. Not fatal here: the token request of `prepare` or of the CLI tries again.
+    if (run) await this.startRules(user, next, origin);
     if (run && origin) return this.prepare(caller, user, next, origin, undefined, run);
     // A start with no "prepare" (the CLI): the tunnel client of a sandbox that was suspended or made again.
     if (run) await this.startDockerTunnel(backend, placement, run);
@@ -4691,6 +4759,68 @@ export class ControlPlane {
   }
 
   /**
+   * Renew the egress tickets (src/control/egress-ticket.ts) before they end: a timer of the writer calls this each
+   * minute (src/control/serve.ts). For each running sandbox whose ticket ends within EGRESS_RENEW_MS, or whose rules are
+   * of 0.31 or before (they hold the sandbox token), the rules are set again with the existing token request of its owner
+   * (a new record, a new ticket, the old record revoked). Then the same for the rules of the Docker hosts that this
+   * process set. A stopped sandbox is not in the list: its start sets its rules (`applyState`). A sandbox whose rules
+   * cannot change now (suspended by the platform, an error) is tried again after RENEW_RETRY_MS. At most
+   * RENEW_BATCH changes for each call: each change waits for the rules to settle.
+   */
+  async renewEgressTickets(): Promise<{ renewed: string[]; hosts: string[] }> {
+    const done = { renewed: [] as string[], hosts: [] as string[] };
+    const origin = this.publicUrl ?? this.lastOrigin;
+    if (!this.cloud?.requestRules || this.renewing) return done;
+    this.renewing = true;
+    try {
+      const now = this.now().getTime();
+      const before = new Date(now + EGRESS_RENEW_MS).toISOString();
+      let changes = 0;
+      const due = origin ? await this.store.dueSandboxRules(this.cloud.kind, before, RENEW_SCAN) : [];
+      for (const { userId, sandboxId } of due) {
+        if (changes >= RENEW_BATCH) break;
+        const key = `${userId}/${sandboxId}`;
+        if ((this.renewWait.get(key) ?? 0) > now) continue;
+        const entry = await this.store.getSandbox(userId, sandboxId);
+        if (!entry || this.proxyMode(entry) !== "cloud" || entry.cloud?.desired === "stopped") continue;
+        const user = await this.store.getUser(userId);
+        if (!user) continue;
+        changes += 1;
+        try {
+          await this.policyToken({ kind: "user", user }, entry, origin!, NO_INPUT);
+          done.renewed.push(sandboxId);
+        } catch (error) {
+          this.renewWait.set(key, now + RENEW_RETRY_MS);
+          if (this.renewWait.size > 10_000) this.renewWait.clear();
+          if (notRunning(error)) console.log(`egress tickets: the sandbox ${sandboxId} does not run; its renewal waits (its start sets its rules)`);
+          else console.error(`egress tickets: the rules of the sandbox ${sandboxId} were not renewed: ${error instanceof Error ? error.message : error}`);
+        }
+      }
+      for (const [ref, item] of [...this.hostRuleEnds]) {
+        if (changes >= RENEW_BATCH) break;
+        if (item.end - now > EGRESS_RENEW_MS || (this.renewWait.get(ref) ?? 0) > now) continue;
+        changes += 1;
+        try {
+          await this.setDockerHostRules(item.owner, item.placement);
+          done.hosts.push(ref);
+        } catch (error) {
+          if (notRunning(error) || (error instanceof SandError && error.code === "not_found")) {
+            // A stopped or removed Docker host: its next start sets its rules (`dockerHostReady` finds none known).
+            this.hostRuleEnds.delete(ref);
+            this.hostRuleShapes.delete(ref);
+          } else {
+            this.renewWait.set(ref, now + RENEW_RETRY_MS);
+            console.error(`egress tickets: the rules of the Docker host ${ref} were not renewed: ${error instanceof Error ? error.message : error}`);
+          }
+        }
+      }
+    } finally {
+      this.renewing = false;
+    }
+    return done;
+  }
+
+  /**
    * Set the token rules of a cloud sandbox again with a token request of its owner (the existing mechanism: a new
    * shape of the rules gives new rules and a new token; the same shape keeps them). The relay grants call this when a
    * sandbox gets its first grant or loses its last one.
@@ -4704,10 +4834,19 @@ export class ControlPlane {
     await this.policyToken({ kind: "user", user }, entry, origin, NO_INPUT);
   }
 
-  /** The relay rules of a sandbox: those of a sandbox with a live relay grant, else none. */
-  private async relayRulesOf(entry: Pick<SandboxEntry, "userId" | "sandboxId">): Promise<RequestRule[]> {
-    if (!this.relayGrants) return [];
-    return (await this.relayGrants.wants(entry.userId, entry.sandboxId)) ? this.relayGrants.rules : [];
+  /** The live relay grant of a sandbox (docs/docker-design.md, "Authentication"), else null: then it has no relay rules. */
+  private async relayGrantOf(entry: Pick<SandboxEntry, "userId" | "sandboxId">): Promise<string | null> {
+    return (await this.relayGrants?.grantOf(entry.userId, entry.sandboxId)) ?? null;
+  }
+
+  /**
+   * The relay rules for a grant: `end` null gives the shape (no token); else the rules with the grant token that ends
+   * at `end` (src/control/relay-token.ts). No grant: none.
+   */
+  private async relayRulesFor(grant: string | null, end: number | null): Promise<RequestRule[]> {
+    const settings = this.dockerHosts?.relaySettings;
+    if (!grant || !settings?.relayToken) return [];
+    return relayRules(settings, end === null ? "" : await relayGrantToken(settings.relayToken, grant, end));
   }
 
   async keepAlive(entry: SandboxEntry): Promise<void> {
@@ -4743,6 +4882,8 @@ export class ControlPlane {
    */
   private async issueToken(caller: Caller, sandboxId: string, origin: string, input: TokenInput = NO_INPUT): Promise<TokenAnswer> {
     if (!ID_PATTERN.test(sandboxId)) throw new HttpError(400, "invalid", "the sandbox ID is not valid");
+    // An egress ticket never makes a token (it does not reach "/v1"; this is the second wall).
+    if (caller.kind === "sandbox" && caller.egress) throw new HttpError(403, "forbidden", "an egress ticket cannot make a token");
     if (caller.kind === "sandbox" && caller.token.sandboxId === sandboxId) {
       throw new HttpError(400, "invalid", "a sandbox cannot make a second token for itself");
     }
@@ -4809,41 +4950,52 @@ export class ControlPlane {
     if (mode === "local") return this.localToken(caller, entry, origin, input);
     const placement = this.placementOf(entry);
     const identity = entry.identity !== null;
-    // The relay rules while the sandbox has a live relay grant (src/control/relay-grants.ts).
-    const relay = await this.relayRulesOf(entry);
+    // The relay grant while the sandbox has a live one (src/control/relay-grants.ts): the relay rules with its token.
+    const grant = await this.relayGrantOf(entry);
     // The feeds of the sandbox (docs/package-feeds.md): their routes, and their hosts in the egress of the modes "deny"
     // and "allow-list".
     const { feeds } = await this.feedsOf(entry);
     const allowHosts = feedEgressHosts(feeds);
     // The rules with no token. If the address of the service, the identity or the rule table changes, the value changes.
-    const shape = await hashToken(JSON.stringify(ruleShape(this.requestRules(origin, "", identity, relay, feeds), allowHosts)));
+    const shape = await hashToken(JSON.stringify(ruleShape(this.requestRules(origin, "", identity, await this.relayRulesFor(grant, null), feeds), allowHosts)));
     const old = entry.rules ?? null;
-    if (!fresh && old && old.ref === placement.ref && old.generation === placement.generation && old.shape === shape) {
+    const now = this.now().getTime();
+    const same = !fresh && old && old.ref === placement.ref && old.generation === placement.generation && old.shape === shape;
+    // The rules stay while their egress ticket has more than EGRESS_RENEW_MS left. Rules of 0.31 and before (the sandbox
+    // token itself, no end time) are set again: then the token in the old policy stops (src/control/egress-ticket.ts).
+    if (same && old.expiresAt && Date.parse(old.expiresAt) - now > EGRESS_RENEW_MS) {
       const record = await this.store.getSandboxToken(old.hash);
       if (record && !record.revokedAt) {
         await this.audit(caller, "sandbox.token", { sandboxId, outside: true, rules: "kept" });
         return { token: OUTSIDE_TOKEN, sandboxId, credentialsOutside: true, rules: "kept" };
       }
     }
+    // Why the rules change, for the audit: a renewal of the ticket, the move from a policy with the sandbox token, or a change.
+    const reason = same ? (old.expiresAt ? "renew" : "upgrade") : null;
 
     // A fresh token: the old token and all its child tokens stop now (see freshRevoke).
     const dropped = fresh ? await this.freshRevoke(caller, sandboxId) : 0;
-    const token = newToken();
-    const hash = await hashToken(token);
+    // The record of the sandbox caller. Its secret goes nowhere: the rules hold an egress ticket for the record.
+    const hash = await hashToken(newToken());
     await this.store.putSandboxToken({ hash, userId: caller.user.id, sandboxId, parentHash: null, createdAt: this.now().toISOString(), revokedAt: null });
+    const end = now + EGRESS_TICKET_MS;
+    const ticket = await sealEgressTicket(this.sealer, { u: caller.user.id, s: sandboxId, r: placement.ref, g: placement.generation, h: shape, t: hash, x: end });
     try {
       // The call returns after the backend waited for the rules to take effect.
-      await this.cloud!.requestRules!.setRules(placement, this.requestRules(origin, token, identity, relay, feeds), allowHosts);
+      await this.cloud!.requestRules!.setRules(placement, this.requestRules(origin, ticket, identity, await this.relayRulesFor(grant, end), feeds), allowHosts);
     } catch (error) {
-      // The token is in no rules: it must not stay valid.
+      // The ticket is in no rules: its record must not stay valid.
       await this.store.replaceSandboxToken(hash, null, this.now().toISOString()).catch(() => 0);
       throw error;
     }
-    await this.store.setSandboxRules(caller.user.id, sandboxId, { hash, ref: placement.ref, generation: placement.generation, shape });
-    // Now the new rules apply, thus the old token can stop. Its child tokens move to the new token:
-    // the delegated sandboxes keep their access, and a revoke of the sandbox still revokes them.
+    await this.store.setSandboxRules(caller.user.id, sandboxId, {
+      hash, ref: placement.ref, generation: placement.generation, shape, expiresAt: new Date(end).toISOString(),
+    });
+    this.renewWait.delete(`${caller.user.id}/${sandboxId}`);
+    // Now the new rules apply, thus the old record (and the ticket or the token of the old rules) can stop. Its child
+    // tokens move to the new record: the delegated sandboxes keep their access, and a revoke of the sandbox still revokes them.
     const revoked = dropped + (old && !fresh ? await this.store.replaceSandboxToken(old.hash, hash, this.now().toISOString()) : 0);
-    await this.audit(caller, "sandbox.token", { sandboxId, outside: true, rules: "set", ...(fresh ? { fresh } : {}), revoked });
+    await this.audit(caller, "sandbox.token", { sandboxId, outside: true, rules: "set", ...(fresh ? { fresh } : {}), ...(reason ? { reason } : {}), revoked });
     return { token: OUTSIDE_TOKEN, sandboxId, credentialsOutside: true, rules: "set" };
   }
 
@@ -5019,8 +5171,11 @@ export class ControlPlane {
    * The other paths of the service (for example "/v1") get no token from the proxy.
    * With an agent identity, a request to an Azure API host goes to the forward path, with the sandbox token.
    *
-   * `relay`: the fixed relay rules of a sandbox with a live relay grant (they hold the relay token, not the sandbox
-   * token; docs/docker-design.md, "The fixed egress rules").
+   * `token`: what the rules add: in the rules of the cloud backend the egress ticket (src/control/egress-ticket.ts),
+   * never the sandbox token; in the rules of a local proxy the sandbox token. Empty: the shape.
+   *
+   * `relay`: the fixed relay rules of a sandbox with a live relay grant (they hold the relay grant token, not the
+   * sandbox token; docs/docker-design.md, "The fixed egress rules").
    *
    * The address of the service must be "https:": the token must not cross the network in clear text.
    */
@@ -5086,33 +5241,36 @@ export class ControlPlane {
   }
 
   /**
-   * Set the rules of a Docker host (one change at a time for each Docker host). `relay`: the relay rules that the relay
-   * grants want now; not there: read from the live grants. `ifChanged`: only if the shape differs from the rules that
-   * this process set (a Docker host with no rule wanted and none known is left as it is). The answer: whether the rules
-   * were set, and the number of feed rules.
+   * Set the rules of a Docker host (one change at a time for each Docker host). `grant`: the relay grant whose token the
+   * relay rules hold (null: no relay rule); not there: read from the live grants. `ifChanged`: only if the shape differs
+   * from the rules that this process set, or their tokens end within EGRESS_RENEW_MS (a Docker host with no rule wanted
+   * and none known is left as it is). The answer: whether the rules were set, and the number of feed rules.
+   *
+   * The feed ticket and the relay grant token of the rules end after EGRESS_TICKET_MS; `renewEgressTickets` sets the
+   * rules again before.
    */
-  private setDockerHostRules(owner: { userId: string; sandboxId: string }, placement: Placement, options: { relay?: RequestRule[]; ifChanged?: boolean } = {}): Promise<{ set: boolean; feeds: number }> {
+  private setDockerHostRules(owner: { userId: string; sandboxId: string }, placement: Placement, options: { grant?: string | null; ifChanged?: boolean } = {}): Promise<{ set: boolean; feeds: number }> {
     const ref = placement.ref;
     const run = (this.hostRuleChanges.get(ref) ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
         const entry = await this.store.getSandbox(owner.userId, owner.sandboxId);
-        const relay = options.relay ?? (await this.relayGrants?.hostRelayRules(owner.userId, owner.sandboxId, ref)) ?? [];
-        const shapeOf = async () => {
-          const blank = await this.dockerHostRules(entry, ref, relay, "");
-          return { blank, shape: await hashToken(JSON.stringify(ruleShape(blank.rules, blank.allowHosts))) };
-        };
-        const { blank, shape } = await shapeOf();
+        const grant = options.grant !== undefined ? options.grant : ((await this.relayGrants?.hostGrant(owner.userId, owner.sandboxId, ref)) ?? null);
+        const blank = await this.dockerHostRules(entry, ref, await this.relayRulesFor(grant, null), "");
+        const shape = await hashToken(JSON.stringify(ruleShape(blank.rules, blank.allowHosts)));
+        const now = this.now().getTime();
         if (options.ifChanged) {
           const known = this.hostRuleShapes.get(ref);
-          if (known === shape) return { set: false, feeds: blank.feeds };
+          const ends = this.hostRuleEnds.get(ref)?.end;
+          if (known === shape && (ends === undefined || ends - now > EGRESS_RENEW_MS)) return { set: false, feeds: blank.feeds };
           if (known === undefined && blank.rules.length === 0 && blank.allowHosts.length === 0) {
             this.hostRuleShapes.set(ref, shape);
             return { set: false, feeds: 0 };
           }
         }
-        const ticket = blank.feeds > 0 ? await this.sealer.seal(JSON.stringify({ u: owner.userId, s: owner.sandboxId, r: ref }), DOCKER_HOST_TICKET) : "";
-        const { rules, allowHosts, feeds } = await this.dockerHostRules(entry, ref, relay, ticket);
+        const end = now + EGRESS_TICKET_MS;
+        const ticket = blank.feeds > 0 ? await this.sealer.seal(JSON.stringify({ u: owner.userId, s: owner.sandboxId, r: ref, x: end }), DOCKER_HOST_TICKET) : "";
+        const { rules, allowHosts, feeds } = await this.dockerHostRules(entry, ref, await this.relayRulesFor(grant, end), ticket);
         try {
           await this.cloud!.requestRules!.setRules(placement, rules, allowHosts);
         } catch (error) {
@@ -5120,6 +5278,9 @@ export class ControlPlane {
           throw error;
         }
         this.hostRuleShapes.set(ref, shape);
+        // Rules with a token end; rules with none (no grant, no feed) need no renewal.
+        if (feeds > 0 || grant) this.hostRuleEnds.set(ref, { end, owner, placement });
+        else this.hostRuleEnds.delete(ref);
         return { set: true, feeds };
       });
     this.hostRuleChanges.set(ref, run);
