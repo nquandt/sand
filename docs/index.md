@@ -27,7 +27,8 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | Upgrade a deployment | [Upgrade a deployment](upgrade.md) and the [upgrade notes](upgrades/unreleased.md) |
 | Give agent identities to sandboxes | [Agent identities](agent-identity.md) |
 | Let a different service call sand | [Service callers](service-callers.md) |
-| Let Agent Plane own sandboxes and sessions of an agent (design) | [Agent host](agent-host.md) |
+| Let Agent Plane own sandboxes and sessions of an agent | [Agent host](agent-host.md) |
+| Give sandboxes the package feeds of the organization | [Package feeds and registries](package-feeds.md) |
 | Know the settings and the fixed rules | [Configuration](configuration.md) and [The stable surface](stable-surface.md) |
 
 ## For the engineers of sand
@@ -38,6 +39,7 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | Know the control plane | [The control plane](control-plane.md) |
 | Know the sessions and the chat | [Session architecture](session-architecture.md) |
 | Know the web app | [The architecture of the sand UI](ui-architecture.md) |
+| Know Docker, Compose and BuildKit in a sandbox | [Docker in a sandbox](docker-design.md) |
 | Build, test, and release | [Project README](../README.md), [Monorepo layout](monorepo.md), [Releases and updates](release.md) |
 
 ## About this site

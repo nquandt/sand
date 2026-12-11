@@ -106,7 +106,7 @@ Closed to services: `/v1/admin/*`, `/v1/logins/*`, `/v1/services/*` (a service c
 
 ## Agent host
 
-Status: built (unreleased). Design: [agent-host.md](agent-host.md).
+Status: built (released in 0.18.0). Design: [agent-host.md](agent-host.md).
 
 An agent host (Agent Plane) is a service that owns sandboxes and chat sessions for agent identities. The owner of these records is `agent:<identity>`, not a person. The rules above for a person do not apply to the host. These rules apply:
 

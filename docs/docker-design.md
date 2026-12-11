@@ -1,4 +1,4 @@
-# Docker in a sandbox (design, for review)
+# Docker in a sandbox (design)
 
 Status: accepted as the direction by the owner on 2026-12-07 (AB#34). Slices 1 to 5 of section 7 are built and
 released: slice 1 (the broker), slice 2 (the Docker backend), slice 3 (the port forwarder), slice 3b (HTTPS names),
@@ -6,7 +6,9 @@ slice 3c (the scoped socket), slice 4 (Azure: the Docker host and the exec tunne
 size, 0.21.0); see "Slice 2: decisions" to "Slice 5: decisions" below. The tunnel through a relay in the VNet (slice 6):
 relay slices 1 to 3 are built and deployed on the POC (0.21.1; fixes in 0.22.0, recipe 21), with `--docker-relay`;
 relay slice 4 (`relay` as the default; `SAND_DOCKER_TUNNEL` is `exec` when not set) and relay slice 5 (remove the exec
-tunnel) are not built. "The audit of 2026-12-09" below lists what was tested where.
+tunnel) are not built. "The audit of 2026-12-09" below lists what was tested where. BuildKit in a sandbox (a
+rootless builder per sandbox, the local registry of the sandbox, the held dial of buildx) is built and released
+(0.26.0 to 0.30.0, image recipe 32): see "BuildKit in a sandbox (design, 2026-12-10)" below.
 The evidence is in [research/spike-containers-in-sandboxes.md](research/spike-containers-in-sandboxes.md).
 
 ## Goals
@@ -202,7 +204,7 @@ a classic build), `test/docker-backend-broker.test.ts` (the plan of the backend 
 
 ## Slice 3: decisions
 
-What is built (base image recipe 17, not released: `src/docker-broker/forwarder.ts`, `src/docker-broker/broker.ts`,
+What is built (base image recipe 17, released in 0.20.0: `src/docker-broker/forwarder.ts`, `src/docker-broker/broker.ts`,
 `src/backends/docker.ts`):
 
 - **The host ports.** The broker keeps the published ports of a new container in the label `sand.publish`, with no
@@ -1502,7 +1504,8 @@ reads. Until each broker on a shared engine runs recipe 25, an older broker stil
 
 ### BuildKit, the build cache, network create, volumes
 
-- BuildKit is refused in each sandbox, and `allow` and `cgroupparent` of a classic build too. The engine of the Docker
+- The BuildKit of the engine is refused in each sandbox, and `allow` and `cgroupparent` of a classic build too (since
+  recipe 27 a build uses the builder `sand` of the sandbox instead: "BuildKit in a sandbox"). The engine of the Docker
   host has `images/base/docker-daemon.json` as `/etc/docker/daemon.json`:
   `{"builder": {"entitlements": {"network-host": false, "security-insecure": false}}}`. Checked with
   `docker:29.10.1-dind`: with the file, `--allow network.host` fails with "granting entitlement network.host is not
@@ -1693,10 +1696,12 @@ The image of the builder comes from Docker Hub by default (`moby/buildkit@sha256
   settings hash of the builder counts the digest, not the registry, so a fallback does not make the builder again.
   Another image (another digest) has no fallback.
 
-Not verified: the Docker host pulls with no registry credential, and a Docker host with the egress `deny` reaches only
-the hosts of its rules. So today the pull of the mirror can fail on Azure (an ACR with no anonymous pull, or no rule
-for `<registry>.azurecr.io`) and the builder comes from Docker Hub, as without the mirror. The mirror helps when the
-engine can read the registry (anonymous pull, or a Docker host with a pull identity: not built).
+Since recipe 29 the Azure Docker host pulls neither: it loads the builder image from the archive in the base image
+("The preloaded builder image"), also with the egress `deny`. The mirror counts only where there is no archive (the
+Docker backend, a Docker host with an older disk image, or another image). Not verified: the Docker host pulls with no
+registry credential, and a Docker host with the egress `deny` reaches only the hosts of its rules, so a pull of the
+mirror can fail on Azure (an ACR with no anonymous pull, or no rule for `<registry>.azurecr.io`); the builder then
+comes from Docker Hub, as without the mirror.
 
 ### Network namespaces in the builder
 
@@ -2003,13 +2008,17 @@ sandbox with the held dial, and a Docker host that answers after 50 s): the firs
 - `# syntax=` frontends are pulled from Docker Hub: with the egress `deny` they need a public Docker Hub feed with
   `default: true` ("The preloaded builder image"). `FROM` images too, as for `docker pull`.
 - The preloaded image is linux/amd64 only (the Azure Docker host). The Docker backend pulls the builder image.
-- In 0.26.0 (recipe 28), `RUN --network=none` and `# syntax=` frontends failed with `exit code: 1`, the builder image
-  could not be pulled in mode `deny`, and a builder error showed as `context deadline exceeded`. Recipe 29 fixes the
-  three; a Docker host with an older disk image keeps them until it is rebuilt.
+- The first build on a cold Docker host waits for the start of the Docker host and of its builder up to 5 minutes
+  (the held dial, "A slow start of the builder"); a longer start fails with the `sand:` message.
 - A `RUN` step or a container to a host that the proxy reads needs the secret line or the copy above (the authority).
-  Before the version after 0.26.0 the Docker host on Azure had no feed rules, and a feed answered 401 to a step and
-  to `docker run` (the POC with 0.26.0); now it has the rules of its sandbox. Not verified yet on Azure: that the
-  authority of the Docker host is the authority of the agent sandbox (the log line of the check says it).
+  Not verified yet on Azure: that the authority of the Docker host is the authority of the agent sandbox (the log line
+  of the check says it; the check adds it when it is not).
+- A Docker host with an older disk image keeps the limits of its recipe until the control plane makes it again. The
+  limits that are fixed: `RUN --network=none` and `# syntax=` frontends (`exit code: 1` before recipe 29), the pull of
+  the builder image in mode `deny` (recipe 29), a builder error shown as `context deadline exceeded` (recipe 29), a
+  feed that answered 401 to a step or a container on Azure (0.27.0: the Docker host gets the feed rules of its
+  sandbox), `FROM` an image built or tagged in the sandbox (recipe 30), and the first build on a cold Docker host
+  (recipes 31 and 32).
 
 ## Open items
 

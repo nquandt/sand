@@ -1,9 +1,11 @@
 # Package feeds and registries
 
-Status: slices 1, 2, 3 and 5 are built (0.24.0, section 11; the change of 2026-12-10 is in "Unreleased" there): the
-catalog, the effective set, `sand feeds`, the egress hosts of public feeds, the feed route `/feeds/forward` with the person's Azure DevOps login, the
-`managedIdentity` and `secret` sources (agent work and shared access, cloud deployment), and the NuGet and npm
-client settings with the hint in the agent files. OCI (slices 4 and 6) and publish (slice 7) are not built. The rest of this file is the design
+Status: slices 1, 2, 3 and 5 are built (0.24.0, section 11): the catalog, the effective set, `sand feeds`, the egress
+hosts of public feeds, the feed route `/feeds/forward` with the person's Azure DevOps login, the `managedIdentity` and
+`secret` sources (agent work and shared access, cloud deployment), and the NuGet and npm client settings with the hint
+in the agent files. Since 0.25.0 a sandbox needs no selection: it gets each feed that it may use, and Sand answers the
+refusals (`405`, `403`, an audit row). Since 0.27.0 the Docker host of an Azure sandbox has the feed rules of its
+sandbox (4.5). OCI (slices 4 and 6) and publish (slice 7) are not built. The rest of this file is the design
 of 2026-12-09. The decision that binds more than Sand is platform ADR 0014
 (proposed): "Package feeds and registries are credentialed routes; the credential stays in the control plane".
 Validation steps 1 to 4 ran in our own organization on 2026-12-09 (section 9). They changed the OCI design for
@@ -240,6 +242,11 @@ to the egress of modes `deny` and `allow-list` of each sandbox (and its client s
 mode `open` it needs nothing. This is configuration
 only, and it works today with `allowHosts` on the Docker backend.
 
+A public Docker Hub feed, `"dockerhub": { "kind": "oci", "url": "https://registry-1.docker.io/", "public": true,
+"default": true }`, opens `registry-1.docker.io` and its content hosts (`auth.docker.io`, the CloudFront and S3 hosts
+of the blobs). With the egress `deny` it is what lets a sandbox pull from Docker Hub, and a build use a `# syntax=`
+frontend and `FROM` a Docker Hub image (docs/docker-design.md, "The preloaded builder image").
+
 ### 4.4 Client settings
 
 Most repositories already name their feeds, and they work as they are: a project configures its own feeds, with the
@@ -328,7 +335,8 @@ have already:
     "url": "https://<registry>.azurecr.io/",
     "credential": { "person": "entra", "agent": { "managedIdentity": "<client ID>" } }
   },
-  "npmjs": { "kind": "npm", "url": "https://registry.npmjs.org/", "public": true, "default": true }
+  "npmjs": { "kind": "npm", "url": "https://registry.npmjs.org/", "public": true, "default": true },
+  "dockerhub": { "kind": "oci", "url": "https://registry-1.docker.io/", "public": true, "default": true }
 }
 ```
 
@@ -365,11 +373,11 @@ no sandbox has to select a feed (changed 2026-12-10: the selection level is gone
    public feeds too; `[]` gives none. Not set: no limit. An agent host computes it as for `git`. Agent Plane (as of
    2026-12-10) sends no `feeds` in its policy, so no limit: an Agent Plane sandbox gets the feeds of its identity.
 
-Deprecated, for one release (0.24.0 had a selection level): the profile key `feeds`, `sand new --feed <name>`,
+Deprecated since 0.25.0 (0.24.0 had a selection level): the profile key `feeds`, `sand new --feed <name>`,
 `--no-default-feeds`, and `sandbox.new.feeds`/`defaultFeeds` of the session API. They are still accepted and stored
 (the CLI prints a warning, and leaves out a name that the catalog does not have), but they change only the public
 feeds: a named public feed is added, `--no-default-feeds` removes the public defaults. They never add or remove a feed
-with a credential. They go in the next release.
+with a credential. Do not use them: a later release removes them.
 
 The effective set is fixed for the placement and goes into the rule table. `sand feeds <sandbox>` and
 `GET /v1/sandboxes/<id>/feeds` show it, with each rule, the credential kind (never the value) and the content hosts
@@ -519,7 +527,7 @@ Each slice is small and has tests with fakes before the real test.
 
 ## 11. What is built
 
-### Unreleased: the feeds in the Docker host (2026-12-10)
+### 0.27.0: the feeds in the Docker host (2026-12-10)
 
 - The Docker host of an Azure sandbox gets the feed rules of its sandbox (4.5): the same routes, refusal routes and
   allow hosts, with a sealed ticket to `/feeds/forward/docker-host`, so a `RUN dotnet restore` or `npm ci` in a build
@@ -530,7 +538,7 @@ Each slice is small and has tests with fakes before the real test.
   feed, a change of the set, the relay rules kept, the forward path with the credential, `405`, `403` and the audit,
   the ticket checks, the authority check).
 
-### Unreleased: authentication only, no selection (2026-12-10)
+### 0.25.0: authentication only, no selection (2026-12-10)
 
 - The effective set (5.2) has no selection level for the feeds with a credential: a person's sandbox gets each feed
   with a `person` or `shared` credential, an agent sandbox the feeds of its identity (an Agent Plane sandbox, made with

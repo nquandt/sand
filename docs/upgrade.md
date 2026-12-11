@@ -77,7 +77,9 @@ CAUTION: Do not change the prefix in the profile. A prefix change makes a new Ke
    - the rollback plan.
 
 7. Deploy the control plane from the checkout of the target tag. For the POC, the push of the tag deploys it
-   (`docs/deploy-github-actions.md`): do steps 5 and 6 before you push the tag.
+   (`docs/deploy-github-actions.md`): do steps 5 and 6 before you push the tag. To deploy a tag again by hand, run the
+   workflow on the tag: `gh workflow run deploy-poc.yml --repo <owner>/sand --ref v<version>` (the environment `poc`
+   accepts only tags).
 
    ```
    bun scripts/deploy-control.ts --config <profile>

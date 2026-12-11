@@ -122,6 +122,28 @@ The base image has no toolchains of a project (for example the .NET SDK). It has
 - The tools go into `~/.local/share/mise` on `/state`. They stay when the sandbox stops.
 - The downloads go to the hosts of each tool. A sandbox with egress rules can block a host. [not verified in a cloud sandbox]
 
+### Docker in the sandbox
+
+The agent uses `docker`, `docker compose` and `docker build` as on a computer. On Azure the containers run in a Docker
+host of the sandbox, which starts at the first Docker command (that command can take about a minute).
+
+- A build uses BuildKit (the builder `sand` of the sandbox). `FROM` an image that you built or tagged in the sandbox
+  works.
+- A refusal of Sand starts with `sand:`, for example `sand: privileged containers are not allowed`. It is a rule, not
+  a fault: do not try a way around it.
+- With the egress `deny`, a pull from Docker Hub (also a `# syntax=` line) needs a public Docker Hub feed in the
+  catalog of the control plane. Ask your team.
+- A `RUN` step that restores packages from a feed with a credential needs one line in the Dockerfile and one flag:
+  see "The certificate authority of the sandbox" in `docs/docker-design.md`.
+
+### Package feeds
+
+When your team puts the feeds of your organization in the catalog of the control plane, `dotnet restore`, `npm ci`
+and the other clients work in the sandbox with the real feed URLs of the project (`NuGet.config`, `.npmrc`) and no
+token in the sandbox. You select nothing: the sandbox gets each feed that you may use. `sand feeds <name>` shows them.
+A request that Sand refuses (a write, or a feed that the sandbox does not get) gets `403` or `405` with a `sand:`
+message. The options `--feed` and `--no-default-feeds` are deprecated.
+
 ## 6. Daily commands
 
 | Command | Function |
