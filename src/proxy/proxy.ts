@@ -214,13 +214,20 @@ export function outgoing(
   return { url: `${scheme}://${host}${target}`, headers: out };
 }
 
-/** The answer headers for the sandbox. `fetch` decodes the body, thus the encoding and the length do not apply. */
-export function answerHeaders(headers: Headers): Headers {
+/**
+ * The answer headers for the sandbox. `fetch` decodes the body, thus the encoding and the length do not apply. An
+ * answer with no body (`bodiless`: a HEAD, a 304) keeps a Content-Length with no encoding: it is the length of the
+ * body of a GET, and a client reads it (containerd, thus BuildKit, refuses a manifest HEAD with a length of 0).
+ */
+export function answerHeaders(headers: Headers, bodiless = false): Headers {
   const named = (headers.get("connection") ?? "").split(",").map((name) => name.trim().toLowerCase()).filter(Boolean);
+  const encoding = (headers.get("content-encoding") ?? "identity").trim().toLowerCase();
+  const keepLength = bodiless && encoding === "identity";
   const out = new Headers();
   for (const [name, value] of headers) {
     const lower = name.toLowerCase();
-    if (HOP_BY_HOP.includes(lower) || named.includes(lower) || lower === "content-encoding" || lower === "content-length") continue;
+    if (HOP_BY_HOP.includes(lower) || named.includes(lower) || lower === "content-encoding") continue;
+    if (lower === "content-length" && !keepLength) continue;
     out.append(name, value);
   }
   return out;
@@ -435,6 +442,8 @@ export class Proxy {
       : { url: `${scheme}://${authority}${target}`, headers: answerHeaders(request.headers) };
     const method = request.method.toUpperCase();
     const body = method === "GET" || method === "HEAD" ? undefined : await request.arrayBuffer();
+    // A HEAD asks for no encoding: its Content-Length is then the length of the decoded body of a GET.
+    if (method === "HEAD") out.headers.set("accept-encoding", "identity");
     let answer: Response;
     try {
       // No reuse of connections: a connection that the far end closed makes a request fail.
@@ -444,10 +453,11 @@ export class Proxy {
       return Response.json({ error: { code: "upstream", message: `the proxy cannot reach ${authority}` } }, { status: 502 });
     }
     console.log(`sand-proxy: ${method} ${scheme}://${authority}${url.pathname} ${rule?.forward ? "forward " : ""}${answer.status}`);
-    return new Response(method === "HEAD" ? null : answer.body, {
+    const bodiless = method === "HEAD" || answer.status === 304;
+    return new Response(bodiless ? null : answer.body, {
       status: answer.status,
       statusText: answer.statusText,
-      headers: answerHeaders(answer.headers),
+      headers: answerHeaders(answer.headers, bodiless),
     });
   }
 
