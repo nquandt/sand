@@ -38,6 +38,8 @@ Do these steps in this sequence. Stop at the first step that fails, and read the
 - Do not try to get a token, a login, or a key. The control plane keeps the logins. A sandbox never holds one.
 - Do not run `gh auth login` in a sandbox. Git requests go through the Git proxy of the control plane (`sand docs git`).
 - Push a feature branch. A push to `main`, `master`, or the default branch fails on purpose.
+- Restore packages with the feed settings of the project and the real feed URLs. Never look for a feed token: Sand adds the credential outside the sandbox (`sand docs guide`, "Package feeds").
+- `docker`, `docker compose` and `docker build` work as on a computer. A message that starts with `sand:` is a rule of Sand, not a fault: do not try a way around it.
 - Use `--json` where a command has it, and read the exit code. `sand wait` and `sand result` give their exit codes in `sand help wait` and `sand help result`.
 - `sand delete` removes the sandbox and its data. Run `sand pull` first.
 

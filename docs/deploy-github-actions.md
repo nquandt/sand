@@ -87,7 +87,14 @@ for the tag. Do the steps of `## Before the deploy` of the upgrade notes (for ex
 tags `v*`.
 
 By hand (for example to deploy an earlier version again): Actions > deploy-poc > Run workflow, and select a tag in
-"Use workflow from". A run on a branch fails: the POC runs only tagged versions. The input `release` (on by default) uploads the `sand` programs
+"Use workflow from". From a terminal, give the tag as the ref:
+
+```bash
+gh workflow run deploy-poc.yml --repo <owner>/sand --ref v<version>
+```
+
+A run on a branch fails (the step "Tag only"), and the environment `poc` accepts only the tags `v*`: the POC runs
+only tagged versions. The input `release` (on by default) uploads the `sand` programs
 of the version of the checkout: from its GitHub Release, or a build on the runner if there is no release. Turn it off for a
 service-only deploy (`--no-release`).
 
@@ -106,6 +113,13 @@ the Basic SKU: it keeps the newest 10 version tags of `sand-control`, the tag be
 app, and deletes the other tags (commit tags of branch deploys too) and the untagged manifests with
 `az acr repository delete`. It never fails the deploy. A rollback to a version older than the newest 10 needs its
 image again: run the workflow for that tag (the job `image` builds it), or deploy with `--build local`.
+
+The deploy signs in to Azure again during the run. The federated assertion of the OIDC login lives about 5 minutes,
+and some steps take longer (the upload of the programs, a new disk image). So `scripts/deploy-control.ts` makes a fresh
+login (when the last one is 4 minutes old or older) before each Azure step that can come after a long step: before
+and after the release upload, before the read of the feed IDs and the disk image list, in the wait for the data role,
+before and after a disk image build, and before the relay and the service (`freshLogin` in
+`scripts/deployment-config.ts`). A deploy from a computer (the `az login` of a person) does not do this.
 
 The workflow deploys with `--base-image-if-needed`: when the newest disk image of the sandbox group has an older recipe
 than the tag (or there is none), the deploy makes a new one (about 25 minutes more); else it shows "not made again". The

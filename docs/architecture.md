@@ -14,6 +14,8 @@ sand provides isolated computers for agent work. It runs sandboxes on an enginee
 - **Service callers and relay** — `src/control/identity.ts` checks service callers. `src/control/relay.ts` forwards approved sandbox calls to a configured service.
 - **Sessions and bridge** — `src/control/sessions/api.ts` serves session requests. `src/control/sessions/store.ts` keeps session state. `src/control/sessions/hub.ts` sends live updates. `src/bridge/main.ts` runs in the sandbox and connects a chat harness to the control plane.
 - **Egress proxy** — `src/proxy/proxy.ts` runs in a separate container for Docker sandboxes with credentials outside. It adds credentials only to requests that match rules. It also applies Docker egress modes.
+- **Docker in a sandbox** — `src/docker-broker/broker.ts` is the Docker API of a sandbox: it checks each request, keeps the objects of the sandbox in its own namespace, runs the BuildKit builder of the sandbox, and serves the local registry of the sandbox (`src/docker-broker/registry.ts`). On Azure the engine and the broker run in a Docker host sandbox of each sandbox (`src/control/docker-host.ts`), and `src/docker-host/tunnel.ts` in the sandbox carries the Docker API to it. See [Docker in a sandbox](docker-design.md).
+- **Package feeds** — `src/control/feeds.ts` reads the feed catalog and computes the feeds of a sandbox. The egress proxy sends a feed request to the control plane (`/feeds/forward`), which adds the credential. See [Package feeds](package-feeds.md).
 - **Base image** — `images/base/Dockerfile` builds the sandbox image. It includes `sand-session` (`images/base/sand-session.c`) to keep terminal programs running after disconnects, `sand-link` (`link/src/main.rs`) for terminal and file connections, and `sand-bridge` (`src/bridge/main.ts`) for chat sessions. `images/base/sand-harness-omp` starts the harness. `images/base/sand-bridge-start` starts the bridge.
 - **Web app** — `apps/sand-web/src/api.ts` selects the API client. `apps/sand-web/src/ui.tsx` connects the shared session views to the app routes. The control plane serves the app.
 - **Shared packages** — `packages/contract/index.ts` exports API and data types. `packages/client-core/src/http.ts` provides the web and CLI API client. `packages/ui-session/src/index.ts` exports shared session views. `packages/entra/src/index.ts` shares Entra token checks. `packages/handoff/src/index.ts` provides database handoff tools. `packages/repo-key/src/index.ts` normalizes repository keys. See [Monorepo layout](monorepo.md).
@@ -83,6 +85,8 @@ Engineer computer
 | Control plane API and storage | [Control plane](control-plane.md) |
 | Agent identities and credentials outside | [Agent identities](agent-identity.md) |
 | Git access and protected branches | [Git access](git.md) |
+| Docker, Compose and BuildKit in a sandbox | [Docker in a sandbox](docker-design.md) |
+| Package feeds and registries | [Package feeds](package-feeds.md) |
 | Web app and terminal connections | [Connection program and web app](web.md) |
 | Session API and web views | [UI architecture](ui-architecture.md) |
 | Public commands and interfaces | [Stable surface](stable-surface.md) |

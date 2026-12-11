@@ -378,9 +378,8 @@ Not verified:
 
 ## Not done
 
-- The sign-in of the page with Entra is not tested on the deployed service.
 - A cloud sandbox from the page has no default model for the agent.
-- The web app cannot move a sandbox. It clones repositories only into a new cloud sandbox, from GitHub or a configured Azure DevOps organization.
+- The web app clones repositories only into a new cloud sandbox, from GitHub or a configured Azure DevOps organization. (It can move a sandbox to another backend: the menu of a session.)
 - A request to run a command is limited by the timeout of the ingress (about 4 minutes).
 - The archive of a workspace goes through one request when the image has no stream protocol (recipe 4 or older). With recipe 5, `new --from` and `pull` use the stream protocol.
 - A view of structured content for a phone (not a terminal).

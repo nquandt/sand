@@ -155,7 +155,12 @@ A CLI that runs from a Git checkout is different: its `sand update` does `git pu
 
 - A change in `images/base`, in `src/bridge/main.ts` or `src/proxy/proxy.ts` (or a file that they import), or in `link/` needs a new recipe: the deploy rebuilds the `sand-base` disk only when `IMAGE_VERSION` changes. `test/base-recipe.test.ts` fails until you increase `IMAGE_VERSION` and add the line it gives to `images/base/recipe.lock`.
 - A sandbox keeps the image that it started with. `sand list` shows `(old)` for an older recipe.
-- A later command can move a sandbox to the new image (stop, archive, start on the new image). That is the same procedure as `sand move`.
+- A cloud sandbox moves to the disk image of the deploy at a safe point (a roll: final checkpoint, new compute,
+  restore), unless it was made with its own image or has a hold. `sand roll <name>` does it now, `sand roll <name>
+  --hold` stops it (`docs/sandbox-updates-and-names.md`, part 2). A Docker sandbox does not roll: its image is on the
+  computer of the person.
+- To test a new recipe on Azure before everyone gets it, see "Test a new disk image before everyone gets it" in
+  `docs/deploy-new-tenant.md`.
 
 ## Not built
 

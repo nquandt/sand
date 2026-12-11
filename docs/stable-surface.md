@@ -114,6 +114,8 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 | Cloud sandboxes | `sandboxGroup`, `sandboxResourceGroup`, `sandboxRegion`, `sandboxImage` | No cloud sandboxes. `sand-base`. |
 | Agent identities and Git | `identities` (`SAND_IDENTITIES`), `githubAppId`, `githubAppKey`, `githubClientId` | No identities. No GitHub App. |
 | The store | `store` (`sqlite` only; `postgres` fails since the PostgreSQL store was removed), `syncInterval`, `minReplicas` | SQLite with Litestream, scale to zero. |
+| Package feeds | `feeds` (`SAND_FEEDS`), `feedsIdentity` | No feeds. |
+| Docker on Azure | `dockerRelay`, `relayAddressSpace`, `buildkitMirror`, `SAND_DOCKER_HOSTS` | The exec tunnel, no mirror, Docker hosts on. |
 | The base image and the disk image | `baseImage`, `baseImageIfNeeded`, `diskIdentity` (obsolete, no effect) | Off: the deploy makes no image. With `baseImage`, the platform builds the disk image from the source; the sandbox group needs no identity. With `baseImageIfNeeded`, the same only when the newest disk image has an older recipe or there is none. |
 
 ### Settings of the engineer
@@ -158,6 +160,12 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 - `sand chat` and the service-caller/grant API (`GET /v1/services`, `PUT`/`DELETE /v1/services/<appId>/grant`) are preview surfaces.
 - The activity timeline of a sandbox: `GET /v1/sandboxes/<id>/activity`, its row types, and the table `sandbox_activity` (see "Activity of a sandbox" in `docs/web.md`).
 - `GET /v1/repositories/check` is an internal integration route for services; it is not a public API.
+- Docker in a sandbox: the broker and its refusals (`sand:` messages), the builder `sand` and its container
+  `sand-builder`, the local registry of the sandbox, the build secret `sand-ca`, and the Docker host of a cloud
+  sandbox (see `docs/docker-design.md`).
+- Package feeds: `SAND_FEEDS` and its entries, `sand feeds`, `GET /v1/sandboxes/<id>/feeds`, the route
+  `/feeds/forward`, and the deprecated selection (`--feed`, `--no-default-feeds`, the profile key `feeds`) (see
+  `docs/package-feeds.md`).
 - The `fake` backend (for tests only).
 
 ## Internal

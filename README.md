@@ -11,6 +11,7 @@ The requirements are in [docs/requirements.md](docs/requirements.md).
 | Area | Status |
 | --- | --- |
 | Sand primitives | Local Docker and Azure sandboxes, sessions, control-plane identity and inference, Git access, CLI and web clients. |
+| In a sandbox | `docker`, `docker compose` and BuildKit builds ([Docker design](docs/docker-design.md)); package feeds with no credential in the sandbox ([package feeds](docs/package-feeds.md)). |
 | Sand web | Shared session UI, sandbox management, Settings → Services, app update bar and PWA manifest. |
 | Services | Other systems plug in through the public HTTP API and the `SAND_SERVICES` config (see [service callers](docs/service-callers.md)). |
 
@@ -19,7 +20,7 @@ The Sand web app uses the responsive skeleton in `@sand/ui-session`.
 ## Compatibility
 
 `GET /v1/version` (no sign-in) gives the deployed version, the API version of Sand and what this version needs from
-the other products: `{ "version": "0.18.1", "api": 1, "minClient": "...", "image": 15, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
+the other products: `{ "version": "0.30.0", "api": 1, "minClient": "...", "image": 32, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
 
 What Sand needs from the other products:
 
@@ -68,9 +69,11 @@ The local CLI uses `src/engine`; the control-plane service is implemented under 
 
 Rule: a backend is correct only if `test/conformance.ts` passes on it.
 
-The `docker` and `fake` backends exist now. The `fake` backend has no real compute.
+The `docker`, `azure`, `control` (cloud sandboxes through the control plane) and `fake` backends exist. The `fake`
+backend has no real compute.
 
-Limits of the Docker backend at this time: no egress limits, no disk limit,
+Limits of the Docker backend at this time: the egress modes `deny` and `allow-list`
+need a control plane at an `https://` address (the default is `open`), no disk limit,
 x86-64 image only. The interactive commands are not in the automatic tests.
 
 ## Install
@@ -285,8 +288,9 @@ registry, no pull, so the sandbox group needs no managed identity.
 when the newest disk image has an older recipe; the deploy-poc workflow uses it.
 
 Limits at this time: `/workspace` and `/state` are on the root disk, and
-a delete removes them; there is no `suspend`; egress is open. Azure stops a
-sandbox after 15 minutes with no activity. `sand start` resumes it.
+a delete removes them; there is no `suspend`; the egress is `open` or `deny`
+(no `allow-list`). Azure stops a sandbox after 15 minutes with no activity.
+`sand start` resumes it.
 
 ### Move a sandbox
 

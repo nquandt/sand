@@ -259,8 +259,9 @@ Azure resources stay; delete them by hand if you want).
 
 ## 4. The base image and the cloud disk image
 
-The base image has OMP, the Azure CLI, Git, the session keeper and the connection program.
-The current recipe number is 22 (`IMAGE_VERSION` in `src/version.ts`; read it there, it grows with the releases). A sandbox with an older recipe does not work with all functions.
+The base image has OMP, the Azure CLI, Git, the session keeper, the connection program, and the Docker client, the
+Docker broker and the preloaded BuildKit image (an Azure Docker host runs the same disk image).
+The recipe number is `IMAGE_VERSION` in `src/version.ts` (32 in 0.30.0; read it there, it grows with the releases). A sandbox with an older recipe does not work with all functions.
 
 The sandbox group must exist first. Then the deploy script can make the disk image:
 
@@ -302,6 +303,22 @@ To do the steps by hand (Git Bash, or a shell with `tar` and `sed`):
 3. Delete the build context (`rm -rf "$D"`).
 
 After a change of the base image recipe (a new `sand` version), build the image again and make a new disk image.
+
+### Test a new disk image before everyone gets it
+
+New sandboxes, the rolls of running cloud sandboxes (`docs/sandbox-updates-and-names.md`, part 2) and the Docker hosts
+use the newest disk image of the default name: `--sandbox-image` of the deploy (default `sand-base`), which the
+deploy gives the service as `SAND_AZURE_IMAGE`. So a new disk image under the default name reaches everyone. To try a
+new recipe first:
+
+1. From a checkout of the new version, make the disk image under another name, for example `sand-base-next`: the steps
+   by hand above, with `--name sand-base-next`. Do not use a deploy with `--sandbox-image sand-base-next` for this:
+   the deploy also makes that name the default of the service, so each new sandbox gets it.
+2. Test it: `sand new <name> --backend azure --image sand-base-next`. A sandbox made with its own image does not roll
+   to the default image. Its Docker host still uses the default disk image (`SAND_DOCKER_HOST_IMAGE`, else
+   `SAND_AZURE_IMAGE`), so a change of the broker in the Docker host is tested only after the deploy.
+3. When it works, deploy the new version with the default name (`--base-image-if-needed`, or the deploy-poc
+   workflow). The deploy makes the disk image of `sand-base` for the new recipe, and new sandboxes get it.
 
 ## 5. Sign in with Entra (`sand signin`)
 
@@ -743,7 +760,7 @@ From the documents of this repository. No new claims.
 - A cloud-only identity (`"local": false`) is not a hard wall. An engineer can read an access token in a cloud sandbox. The token stops after about 60 minutes. Use Azure roles with a small scope.
 - A sandbox with the credentials outside can use the access through the proxy while it runs. It cannot get a child token.
 - A reader of the Azure sandbox resource can read the policy and thus the sandbox token. Give the role on the sandbox group only to the control plane and to the operators.
-- A Docker sandbox has no egress firewall. It can reach all hosts directly.
+- A Docker sandbox with the egress `open` (the default) has no egress firewall. It can reach all hosts directly. The modes `deny` and `allow-list` (`sand new --egress`) need the credentials outside.
 - A sandbox with an older base image recipe does not trust the proxy certificate. Build the image again.
 - The tests of an identity ran in a tenant with no Microsoft Agent 365 license. These functions need the license and were not tested: Conditional Access for agents, Identity Protection for agents, and the governance functions.
 - Not built: a resource group for each session, groups in the policy, an end time for an identity on a sandbox, and budgets.

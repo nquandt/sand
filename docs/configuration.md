@@ -22,7 +22,7 @@ This page lists configuration from `src/cli/main.ts`, `src/control/serve.ts` and
 | `azure.region` | The Azure region. | Unset. |
 | `azure.image` | The default Azure disk image. | `sand-base` |
 | `profile` | The default profile of `sand new`. | Unset; no profile. |
-| `profiles.<name>` | A profile: `backend`, `image`, `harness`, `env`, `mcpServers`, `feeds` (deprecated, removed in the next release: feed names of the control plane's catalog; they change only the public feeds, a sandbox gets the feeds with a credential without them; see [package feeds](package-feeds.md#52-who-gets-which-feed)). Sand ignores the old key `credentials` (removed in 0.12.0). See [MCP servers](mcp.md#profiles). | Empty. |
+| `profiles.<name>` | A profile: `backend`, `image`, `harness`, `env`, `mcpServers`, `feeds` (deprecated since 0.25.0, to be removed: feed names of the control plane's catalog; they change only the public feeds, a sandbox gets the feeds with a credential without them; see [package feeds](package-feeds.md#52-who-gets-which-feed)). Sand ignores the old key `credentials` (removed in 0.12.0). See [MCP servers](mcp.md#profiles). | Empty. |
 
 `SAND_AZURE_SUBSCRIPTION`, `SAND_AZURE_RESOURCE_GROUP`, `SAND_AZURE_GROUP` and `SAND_AZURE_REGION` override the matching `azure` values.
 
@@ -83,8 +83,8 @@ The `SAND_CONTROL_TOKEN` and `SAND_AZURE_TOKEN` values are credentials. Do not c
 | `--profile <name>` | Uses the defaults of a profile of `config.json`. A flag wins. | The `profile` of `config.json`. |
 | `--no-profile` | Uses no profile. | — |
 | `--mcp <server>=<JSON entry>` | Adds an MCP server to the sandbox. Repeat for more. See [MCP servers](mcp.md). | No extra servers. |
-| `--feed <name>` | Deprecated (a warning; removed in the next release). Adds a public feed of the control plane's catalog; a feed with a credential needs no selection. See [package feeds](package-feeds.md#52-who-gets-which-feed). | The `feeds` of the profile and the catalog's defaults. |
-| `--no-default-feeds` | Deprecated (a warning; removed in the next release). Leaves out the public feeds with `default: true` of the catalog. | The defaults apply. |
+| `--feed <name>` | Deprecated since 0.25.0 (a warning; to be removed). Adds a public feed of the control plane's catalog; a feed with a credential needs no selection. See [package feeds](package-feeds.md#52-who-gets-which-feed). | The `feeds` of the profile and the catalog's defaults. |
+| `--no-default-feeds` | Deprecated since 0.25.0 (a warning; to be removed). Leaves out the public feeds with `default: true` of the catalog. | The defaults apply. |
 
 The credentials mode of a Docker sandbox has no option: it follows the control plane address. With a control plane at an `https://` address, the credentials are outside the sandbox; with no control plane or an `http://` one (the development of sand), they are inside. Azure control-plane sandboxes use credentials outside the sandbox always. The option `--credentials` was removed in 0.12.0 and gives an error. See [agent identities](agent-identity.md).
 
@@ -166,6 +166,7 @@ The credentials mode of a Docker sandbox has no option: it follows the control p
 | `SAND_DOCKER_HOST_DISK_GB` | The disk of one Docker host sandbox, in GB. | Optional | `40` | [Docker design](docker-design.md) |
 | `SAND_DOCKER_HOST_IDLE_MINUTES` | The minutes with no tunnel and no running container before the service stops a Docker host. | Optional | `30` | [Docker design](docker-design.md) |
 | `SAND_DOCKER_HOST_IMAGE` | The disk image of a Docker host (recipe 17 or later). | Optional | `SAND_AZURE_IMAGE` | [Docker design](docker-design.md) |
+| `SAND_DOCKER_BUILDKIT_IMAGE` | The BuildKit image of the Docker hosts, by digest (the mirror of the deployment). | Optional | Unset; the pinned image (preloaded on Azure, else Docker Hub). | [Docker design](docker-design.md) |
 | `SAND_DOCKER_TUNNEL` | `exec` or `relay`: `relay` sends the Docker tunnel clients through the relay in the VNet. `exec` is the rollback of the relay. | Optional | `exec` | [Docker design](docker-design.md) |
 | `SAND_DOCKER_RELAY_URL` | The `http://` address of the relay; its host is one of `SAND_DOCKER_RELAY_ADDRESSES`. | Required with `SAND_DOCKER_TUNNEL=relay`. | Unset. | [Docker design](docker-design.md) |
 | `SAND_DOCKER_RELAY_ADDRESSES` | The private addresses that the relay can have, with commas. The egress rules name them. | Required with `SAND_DOCKER_TUNNEL=relay`. | Unset. | [Docker design](docker-design.md) |
@@ -231,6 +232,7 @@ A profile holds no credentials. `githubAppKey` is a Key Vault key identifier, no
 | `baseImageIfNeeded` | `--base-image-if-needed` | `false` | — (the disk image only when the newest one has an older recipe or there is none) |
 | `dockerRelay` | `--docker-relay` | `false` | `SAND_DOCKER_TUNNEL=relay`, `SAND_DOCKER_RELAY_URL`, `SAND_DOCKER_RELAY_ADDRESSES`, `SAND_DOCKER_RELAY_TOKEN`, `SAND_DOCKER_RELAY_ID`, `SAND_AZURE_VNET_CONNECTION` (the relay for Docker; needs `sandboxGroup`) |
 | `relayAddressSpace` | `--relay-address-space` | `10.61.0.0/16` | — (the VNet of the relay; a /16 to a /23) |
+| `buildkitMirror` | `--buildkit-mirror` | `false`. With `true`, a copy of the pinned BuildKit image in the registry of the deployment, which the Docker hosts pull first (an Azure Docker host of recipe 29 or later loads the preloaded image and pulls neither). See "The mirror of the builder image" in [Docker design](docker-design.md). | `SAND_DOCKER_BUILDKIT_IMAGE` |
 | `diskIdentity` | `--disk-identity` | — | — (obsolete since 0.12.3, no effect: the platform builds the disk image from the source, with no pull) |
 
 For `services`, a profile entry uses one `mode`; the deploy script writes the runtime `modes` array. See [service callers](service-callers.md).
