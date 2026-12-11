@@ -1026,7 +1026,8 @@ export class SqliteStore implements Store {
 
   async openConnectionGrants(userId?: string, sandboxId?: string): Promise<ConnectionGrant[]> {
     const db = this.source.read();
-    const order = " ORDER BY created_at, id";
+    // Oldest first; a tie of `created_at` (one millisecond) goes to the insert order, never the random ID.
+    const order = " ORDER BY created_at, rowid";
     if (userId === undefined) {
       return db.query<ConnectionGrantRow, []>(`SELECT * FROM connection_grants WHERE revoked_at IS NULL${order}`).all().map(toConnectionGrant);
     }

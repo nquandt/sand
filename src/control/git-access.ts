@@ -284,12 +284,12 @@ export class GitAccessStore {
     return grant;
   }
 
-  /** The live grants of a person; `sandboxId`: of that sandbox only. */
+  /** The live grants of a person, oldest first (a tie of `created_at` goes to the insert order); `sandboxId`: of that sandbox only. */
   async grants(userId: string, sandboxId?: string): Promise<GitGrant[]> {
     await this.expire();
     const rows = sandboxId
-      ? await this.db.all<GrantRow>("SELECT * FROM sandbox_git_grants WHERE user_id = ? AND sandbox_id = ? AND revoked_at IS NULL ORDER BY created_at, id", userId, sandboxId)
-      : await this.db.all<GrantRow>("SELECT * FROM sandbox_git_grants WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at, id", userId);
+      ? await this.db.all<GrantRow>("SELECT * FROM sandbox_git_grants WHERE user_id = ? AND sandbox_id = ? AND revoked_at IS NULL ORDER BY created_at, rowid", userId, sandboxId)
+      : await this.db.all<GrantRow>("SELECT * FROM sandbox_git_grants WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at, rowid", userId);
     return rows.map((row) => this.grant(row));
   }
 
