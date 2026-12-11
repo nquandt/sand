@@ -57,6 +57,8 @@ moby/buildkit, docker/dockerfile, all by digest) from `mirror.gcr.io`, the Docke
 digests as Docker Hub, and the Alpine packages. No image comes from Docker Hub: a slow Docker Hub timed out a pull of
 the engine and failed the job. The brokers get the builder image as the mirror of a deployment
 (`SAND_BROKER_BUILDKIT_IMAGE`), the egress allow list of sandbox A is the mirror and the Alpine packages, and the proxy
-of sandbox A reads the HTTPS of the mirror (the pulls of buildkitd trust the authority of the sandbox). The one request
+of sandbox A reads the HTTPS of the mirror (the pulls of buildkitd trust the authority of the sandbox). The mirror has
+its tokens, manifests and blobs on one host, so the manifest HEADs of buildkitd go through the proxy too: they need the
+upstream `Content-Length` on a HEAD answer (`answerHeaders` in `src/proxy/proxy.ts`). The one request
 to Docker Hub left is in sandbox B: `FROM` a tag of sandbox A falls through the local registry to Docker Hub, which
 answers "pull access denied" (no image is pulled). It runs in about 4 minutes.
