@@ -29,6 +29,18 @@ export type ToolDetail =
   | { type: "fetch"; url: string }
   | { type: "other"; title?: string; input?: unknown; output?: unknown };
 
+export interface FormField {
+  name: string;
+  label: string;
+  kind: "choice" | "text";
+  multi: boolean;
+  required: boolean;
+  options?: { value: string; label: string }[];
+  other: boolean;
+  multiline: boolean;
+  defaults: string[];
+}
+
 export interface AgentRequest {
   id: string;
   toolCallItemId?: string;
@@ -39,12 +51,25 @@ export interface AgentRequest {
   options?: string[];
   allowOther?: boolean;
   questions?: { id: string; header?: string; text: string; options: string[]; multiSelect: boolean; defaults?: string[]; optional?: boolean }[];
+  form?: { html?: string; fields: FormField[] };
+}
+
+export interface OpenRequest {
+  id: string;
+  sessionId: string;
+  promptId: string | null;
+  request: AgentRequest;
+  status: "open" | "resolved" | "canceled";
+  resolvedBy: string | null;
+  resolution: RequestDecision | null;
+  createdAt: string;
+  resolvedAt: string | null;
 }
 
 export type ApprovalMode = "auto" | "ask";
 export type RequestDecision =
   | { type: "allow_once" } | { type: "allow_session" } | { type: "deny"; message?: string }
-  | { type: "answer"; values: string[][] };
+  | { type: "answer"; values: string[][]; fields?: Record<string, string | string[]> };
 
 export interface SessionConfigState {
   model?: string; mode?: string; thinking?: string;

@@ -5,7 +5,7 @@ import type {
   ModelChoices,
   ApprovalMode,
   RepositoryCheck,
-  Account, AdminUser, Backend, BridgeStart, StartedLogin, NewSessionInput, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, SearchHit, SessionSnapshot, SessionSummary,
+  Account, AdminUser, Backend, BridgeStart, StartedLogin, NewSessionInput, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, OpenRequest, SearchHit, SessionSnapshot, SessionSummary,
   StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers,
 } from "./types.ts";
 import { ApiError, type PromptReceipt, type PromptWaitAnswer, type RepositoryList, type SandApi, type SessionFilter, type ServiceGrant, type ServiceList } from "./api.ts";
@@ -218,6 +218,12 @@ export class HttpApi implements SandApi {
     const snap = converter.snapshot((await response.json()) as WireSnapshot);
     this.converters.set(id, converter);
     return snap;
+  }
+
+  async listRequests(id: string, status?: "open"): Promise<OpenRequest[]> {
+    const query = status ? `?status=${status}` : "";
+    const { requests } = await this.json<{ requests: OpenRequest[] }>("GET", `/v1/sessions/${encodeURIComponent(id)}/requests${query}`);
+    return requests;
   }
 
   subscribe(id: string, after: number, onEvent: (e: StreamEvent) => void): () => void {
@@ -553,10 +559,11 @@ export class HttpApi implements SandApi {
     return prompt;
   }
 
-  async waitPrompt(id: string, promptId: string, timeoutSeconds: number): Promise<PromptWaitAnswer> {
+  async waitPrompt(id: string, promptId: string, timeoutSeconds: number, untilInput = false): Promise<PromptWaitAnswer> {
     // The control plane caps a wait at 25 s (SESSION_PROMPT_WAIT_MAX_SECONDS in src/contract/session.ts).
     const timeout = Math.min(Math.max(Math.trunc(timeoutSeconds), 0), 25);
-    return this.json<PromptWaitAnswer>("GET", `/v1/sessions/${encodeURIComponent(id)}/prompts/${encodeURIComponent(promptId)}/wait?timeout=${timeout}`);
+    const until = untilInput ? "&until=input" : "";
+    return this.json<PromptWaitAnswer>("GET", `/v1/sessions/${encodeURIComponent(id)}/prompts/${encodeURIComponent(promptId)}/wait?timeout=${timeout}${until}`);
   }
 
   async listModels(harness: string): Promise<ModelChoices> {

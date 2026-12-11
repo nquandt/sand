@@ -6,6 +6,7 @@ import type {
   StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers,
 } from "./types.ts";
 import type { ActivityPage } from "./activity.ts";
+import type { OpenRequest } from "./types.ts";
 
 /**
  * The repositories of the person. `login`: "missing" when the person has no login for the Git host;
@@ -56,6 +57,9 @@ export interface PromptWaitAnswer {
   prompt: PromptReceipt;
   bridge: boolean;
   sessionStatus: "starting" | "idle" | "running" | "paused" | "moving" | "failed" | "archived";
+  needsInput?: boolean;
+  parked?: boolean;
+  requests?: OpenRequest[];
   result?: { text: string | null; model: string | null; usage: { input: number; output: number; cost: number | null } | null; error: string | null };
 }
 

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ApiError, type PromptWaitAnswer } from "@sand/client-core/api.ts";
 import type { SessionPromptRef } from "../src/client/session-prompt.ts";
+import type { OpenRequest } from "@sand/client-core/types.ts";
 import { waitSessionPrompt, type SessionWaitClient } from "../src/client/session-wait.ts";
 
 const STARTED = "2026-01-01T00:00:00.000Z";
@@ -231,4 +232,60 @@ test("the --timeout ends the wait after a max-time interrupt, even while the pro
   expect(interrupts).toBe(1);
   expect(outcome.timedOut).toBe(true);
   expect(outcome.maxTimeExceeded).toBe(false);
+});
+
+const openQuestion: OpenRequest = {
+  id: "req_one", sessionId: ref.sessionId, promptId: ref.promptId,
+  request: { id: "req_one", kind: "question", title: "Choose", questions: [{ id: "q1", text: "Choose", options: ["A", "B"], multiSelect: false }] },
+  status: "open", resolvedBy: null, resolution: null, createdAt: STARTED, resolvedAt: null,
+};
+
+test("an open request returns immediately, while an old server response still waits", async () => {
+  let inputPolls = 0;
+  const withInput: SessionWaitClient = {
+    async waitPrompt(_sessionId, _promptId, _timeoutSeconds, untilInput) {
+      expect(untilInput).toBe(true);
+      inputPolls++;
+      return { ...answer("running", "processing"), needsInput: true, parked: false, requests: [openQuestion] };
+    },
+    async getSession() { throw new Error("must not read the snapshot while waiting for input"); },
+    async interrupt() { throw new Error("must not interrupt while waiting for input"); },
+  };
+  const inputOutcome = await waitSessionPrompt(withInput, unlimited, { timeoutSeconds: null });
+  expect(inputOutcome.answer.needsInput).toBe(true);
+  expect(inputOutcome.timedOut).toBe(false);
+  expect(inputPolls).toBe(1);
+
+  let calls = 0;
+  const oldServer: SessionWaitClient = {
+    async waitPrompt(_sessionId, _promptId, timeoutSeconds, untilInput) {
+      expect(untilInput).toBe(true);
+      calls++;
+      return calls === 1 ? answer("running", "processing") : answer("done", "completed");
+    },
+    async getSession() { return undefined; },
+    async interrupt() { throw new Error("must not interrupt"); },
+  };
+  const oldOutcome = await waitSessionPrompt(oldServer, unlimited, { timeoutSeconds: null });
+  expect(oldOutcome.answer.status).toBe("done");
+  expect(calls).toBe(2);
+});
+
+test("through-input reports each request ID once and keeps waiting", async () => {
+  let calls = 0;
+  const displayed: string[][] = [];
+  const client: SessionWaitClient = {
+    async waitPrompt(_sessionId, _promptId, _timeoutSeconds, untilInput) {
+      expect(untilInput).toBe(true);
+      calls++;
+      if (calls < 3) return { ...answer("running", "processing"), needsInput: true, requests: [openQuestion] };
+      return answer("done", "completed");
+    },
+    async getSession() { return undefined; },
+    async interrupt() { throw new Error("must not interrupt"); },
+  };
+  const outcome = await waitSessionPrompt(client, unlimited, { timeoutSeconds: null, throughInput: true, onInput: (requests) => displayed.push(requests.map((request) => request.id)) });
+  expect(outcome.answer.status).toBe("done");
+  expect(displayed).toEqual([["req_one"]]);
+  expect(calls).toBe(3);
 });

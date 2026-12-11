@@ -99,7 +99,7 @@ const COMMON = [
   `CREATE INDEX IF NOT EXISTS items_order ON items (session_id, first_seq)`,
   `CREATE TABLE IF NOT EXISTS requests (
     session_id TEXT NOT NULL, id TEXT NOT NULL, prompt_id TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL,
-    status TEXT NOT NULL, resolved_by TEXT, resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT,
+    status TEXT NOT NULL, resolved_by TEXT, resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT, delivered_at TEXT,
     PRIMARY KEY (session_id, id))`,
   `CREATE TABLE IF NOT EXISTS command_receipts (
     session_id TEXT NOT NULL, client_request_id TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -182,5 +182,8 @@ export async function migrate(db: SqliteDb): Promise<void> {
     if (!(await db.all<{ name: string }>("PRAGMA table_info(sandbox_policies)")).some((entry) => entry.name === column)) {
       await db.exec(`ALTER TABLE sandbox_policies ADD COLUMN ${column} TEXT`);
     }
+  }
+  if (!(await db.all<{ name: string }>("PRAGMA table_info(requests)")).some((entry) => entry.name === "delivered_at")) {
+    await db.exec("ALTER TABLE requests ADD COLUMN delivered_at TEXT");
   }
 }
