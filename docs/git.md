@@ -108,7 +108,8 @@ app-only service has a window of one minor release (platform ADR 0015: the old f
 release): in 0.32.0 its session without them is made, with the audit record `session.policy_missing` (`caller`,
 `owner`, `sessionId`, `sandboxId`; `src/control/sessions/api.ts:1078`) and the answer header
 `x-sand-deprecation: policy-required-next-minor`; its sandbox then has no repository list (approvals as before).
-0.33.0 removes the window (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:102`): then `400
+The window goes on in 0.33.0, as Orchestra does not send the policy yet; the release that ends it sets
+`APP_RUN_POLICY_REQUIRED` (`src/control/sessions/api.ts:114`) to true: then `400
 policy_required`. A person's own session (CLI, web), a delegated token of a service and an agent owner: optional, as
 before.
 

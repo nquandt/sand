@@ -105,11 +105,11 @@ const sourceOf = (user: SessionUser): string | undefined => (user.host && user.v
  */
 const needsRunPolicy = (user: SessionUser): boolean => !isAgentOwner(user.id) && (user.app === true || user.host !== undefined);
 /**
- * S7, the window of platform ADR 0015 ("each product takes the old name and the new one for one minor release"): in
+ * S7, the window of platform ADR 0015 ("each product takes the old name and the new one for one minor release"): since
  * 0.32.0 an app-only service (mode `app`) that leaves the policy out still gets its session, with the audit record
- * `session.policy_missing` and the header `x-sand-deprecation: policy-required-next-minor`. 0.33.0 removes the
- * window: set this to true (then 400 `policy_required`), and remove the header and the record. An agent host that
- * acts for a person has no window.
+ * `session.policy_missing` and the header `x-sand-deprecation: policy-required-next-minor`. The window goes on in
+ * 0.33.0 (Orchestra does not send the policy yet); the release that ends it sets this to true (then 400
+ * `policy_required`) and removes the header and the record. An agent host that acts for a person has no window.
  */
 export const APP_RUN_POLICY_REQUIRED = false;
 /** S7: the value of `x-sand-deprecation` in the window. */
