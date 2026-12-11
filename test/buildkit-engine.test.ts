@@ -246,7 +246,9 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const hostA = await startBroker(sandboxA, networkA, settingsA.env, true, proxyCa, mirror);
     const hostB = await startBroker(sandboxB, networkB, {}, false, undefined, mirror);
     const hostC = await startBroker(sandboxC, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_IMAGE: MISSING_IMAGE });
-    const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
+    // The mirror setting too: all brokers of one engine have the same builder image (as on a Docker host), so the image
+    // that the other sandboxes pulled from the mirror is the builder's for D as well, and D's list leaves it out.
+    const hostD = await startBroker(sandboxD, networkB, {}, false, undefined, { ...mirror, SAND_BROKER_BUILDKIT_ARCHIVE: ARCHIVE });
     // Sandbox E: the broker reaches the engine through the slow engine (TCP: the broker does not read the AppArmor
     // restriction of the host then, so it gets the profile that the broker of a Unix socket picks).
     const restricted = existsSync(USERNS_RESTRICTION) && readFileSync(USERNS_RESTRICTION, "utf8").trim() === "1";
