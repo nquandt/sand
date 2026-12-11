@@ -92,6 +92,18 @@ const sourceOf = (user: SessionUser): string | undefined => (user.host && user.v
  * agent host that acts for a person. A person, a delegated token of a service and an agent owner: optional.
  */
 const needsRunPolicy = (user: SessionUser): boolean => !isAgentOwner(user.id) && (user.app === true || user.host !== undefined);
+/**
+ * S7, the window of platform ADR 0015 ("each product takes the old name and the new one for one minor release"): in
+ * 0.32.0 an app-only service (mode `app`) that leaves the policy out still gets its session, with the audit record
+ * `session.policy_missing` and the header `x-sand-deprecation: policy-required-next-minor`. 0.33.0 removes the
+ * window: set this to true (then 400 `policy_required`), and remove the header and the record. An agent host that
+ * acts for a person has no window.
+ */
+export const APP_RUN_POLICY_REQUIRED = false;
+/** S7: the value of `x-sand-deprecation` in the window. */
+export const RUN_POLICY_DEPRECATION = "policy-required-next-minor";
+/** S7: true when this caller is in the window: a missing policy is a warning, not a 400. */
+const inRunPolicyWindow = (user: SessionUser): boolean => user.app === true && user.host === undefined && !APP_RUN_POLICY_REQUIRED;
 const RUN_POLICY_REQUIRED =
   'a session that a service or an agent host makes for a person needs "policy" with "git" and "repositories" (the repositories that the run may use); docs/service-callers.md';
 
@@ -643,7 +655,7 @@ export class SessionApi {
           const problem = sessionPolicyProblem(patch.policy);
           if (problem) throw new SessionApiError(400, "invalid", problem);
           if (!session.currentSandboxId) throw new SessionApiError(409, "conflict", '"policy" needs a session with a sandbox');
-          if (needsRunPolicy(user) && (patch.policy.git === undefined || patch.policy.repositories === undefined)) {
+          if (needsRunPolicy(user) && !inRunPolicyWindow(user) && (patch.policy.git === undefined || patch.policy.repositories === undefined)) {
             throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
           }
         }
@@ -914,11 +926,14 @@ export class SessionApi {
       if (sandbox.backend !== body.backend) throw new SessionApiError(400, "invalid", `the sandbox is on the backend "${sandbox.backend}", not "${body.backend}"`);
     }
     // S7 (platform ADR 0015, decision 4): a session with a sandbox that an app-only service or an agent host makes for a
-    // person carries "git" and "repositories": the new policy, or the policy that the existing sandbox has.
+    // person carries "git" and "repositories": the new policy, or the policy that the existing sandbox has. An
+    // app-only service without them is in the window of one minor release (`APP_RUN_POLICY_REQUIRED`).
+    let policyMissing = false;
     if (needsRunPolicy(user) && (body.sandbox || body.sandboxId)) {
       const policy = body.policy ?? (body.sandboxId ? await this.store.sandboxPolicy(user.id, body.sandboxId) : null);
       if (policy?.git === undefined || policy.repositories === undefined) {
-        throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
+        if (!inRunPolicyWindow(user)) throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
+        policyMissing = true;
       }
     }
     if (body.sandboxId && body.mode === "chat") {
@@ -1053,11 +1068,25 @@ export class SessionApi {
         ...(body.instructions ? { instructions: body.instructions } : {}),
       });
     }
+    // S7 window (`APP_RUN_POLICY_REQUIRED`): the session of an app-only service without the policy. One audit record
+    // for each new session (a retry with the same clientRequestId makes none); the header on each answer.
+    if (policyMissing && created.status === 201) {
+      if (madeNow && this.audit) {
+        const { session } = (await created.clone().json()) as { session: Session };
+        await this.audit({
+          actor: `user:${user.id}`,
+          action: "session.policy_missing",
+          detail: { caller: `service:${user.via}`, owner: `user:${user.id}`, sessionId: session.id, sandboxId: session.currentSandboxId },
+          via: user.via ?? null,
+        }).catch((error) => console.error(`the audit record of the missing policy of session ${session.id} failed: ${message(error)}`));
+      }
+      created.headers.set("x-sand-deprecation", RUN_POLICY_DEPRECATION);
+    }
     if (!body.startBridge || created.status !== 201) return created;
     // Outside the receipt: a retry of the same request starts the bridge again if the first start failed.
     // sand-bridge-start does nothing when the bridge runs.
     const answer = (await created.json()) as { session: Session };
-    return Response.json({ ...answer, bridge: await this.startBridge(user, answer.session) }, { status: 201 });
+    return Response.json({ ...answer, bridge: await this.startBridge(user, answer.session) }, { status: 201, headers: created.headers });
   }
 
   /** Make the sandbox of a new session. A failure shows in the transcript, and the session becomes failed. */

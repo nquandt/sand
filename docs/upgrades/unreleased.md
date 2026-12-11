@@ -12,16 +12,23 @@ cli: any
 
 ## Before the deploy
 
-S7 (a repository list on the session policy, docs/git.md, "The policy of a session"): an app-only service
-(`SAND_SERVICES` mode `app`, with `x-sand-on-behalf-of`) that makes a session with a sandbox (`sandbox: { new: {} }`
-or `sandboxId`) must now send `policy` with `git` and `repositories`, else `400 policy_required`. The caller that
-breaks is Orchestra (`SAND_SERVICES` mode `app`; platform `docs/contracts.md`, "Orchestra → Sand") when it makes a
-session with a sandbox: before this deploy it must send, on each such create,
+Nothing. S7 (a repository list on the session policy, docs/git.md, "The policy of a session") breaks no caller in
+this release. An app-only service (`SAND_SERVICES` mode `app`, with `x-sand-on-behalf-of`) that makes a session with
+a sandbox (`sandbox: { new: {} }` or `sandboxId`) and no `policy.git` and `policy.repositories` still gets its
+session, with the header `x-sand-deprecation: policy-required-next-minor` and the audit record
+`session.policy_missing` (window of platform ADR 0015: the old form and the new one for one minor release). Today
+that caller is Orchestra (platform `docs/contracts.md`, "Orchestra → Sand"; it sends `sandbox: { new: {...} }` and
+`repos`, no policy).
+
+**The release after this one (0.33.0) removes the window: such a create gets `400 policy_required`
+(`APP_RUN_POLICY_REQUIRED` in `src/control/sessions/api.ts`).** Before that deploy, Orchestra (and each other entry of
+`SAND_SERVICES` with mode `app`) must send, on each such create,
 `"policy": { "git": "read" | "push-branch", ("branchPrefix": "<prefix>/",) "repositories": ["<owner>/<name>", ...] }`
-with the repositories that the run uses (at most 20), and each `repos` entry in that list. An existing service
-sandbox with no policy cannot take a new session of an app-only service: make a new sandbox. Not changed: a person's
-own sessions (CLI, web), a service with a delegated token (mode `delegated`), and Agent Plane (`agent-host`, its
-sessions are owned by `agent:<identity>`). Check `SAND_SERVICES` for other entries with mode `app`.
+with the repositories that the run uses (at most 20), and each `repos` entry in that list; an existing service
+sandbox with no policy then cannot take a new session: make a new sandbox. Send the field only to this version or
+later: 0.31.0 answers it with `400 invalid` (`policy: Unrecognized key: "repositories"`). Find the callers that must
+change: the audit rows `session.policy_missing` (field `caller`). Not changed: a person's own sessions (CLI, web), a
+service with a delegated token (mode `delegated`), Agent Plane (`agent-host`, sessions owned by `agent:<identity>`).
 
 ## The deploy
 
@@ -50,7 +57,8 @@ has new rules, and a stopped one gets them at its start.
 - `GET /v1/version` gives the new version.
 - `aca sandbox list --query "[].{name:name}" -o table` only (never `-o json`). After 10 minutes the audit log has
   `sandbox.token` rows with `rules: set` and `reason: upgrade`, and a cloud sandbox still reaches the gateway, Git and Docker.
-- S7: `POST /v1/sessions` of an app-only service with `sandbox: { new: {} }` and no `policy` gets `400 policy_required`.
+- S7: `POST /v1/sessions` of an app-only service with `sandbox: { new: {} }` and no `policy` gets `201`, the header
+  `x-sand-deprecation: policy-required-next-minor` and an audit row `session.policy_missing`.
 
 ## Rollback
 

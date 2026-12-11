@@ -12,6 +12,7 @@ import { checkServices, EntraVerifier, parsePersonClients, parseServices } from 
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, type ServiceOptions } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
+import { RUN_POLICY_DEPRECATION, SessionApi, SessionApiError, type SandboxHost } from "../src/control/sessions/api.ts";
 import { migrate } from "../src/control/sessions/schema.ts";
 import { SqliteDb } from "../src/control/sessions/db.ts";
 import { openDatabase, SqliteStore } from "../src/control/store.ts";
@@ -1125,22 +1126,69 @@ describe("S7: the run policy of a session that a service makes for a person (doc
     expect((await env.call("PUT", `/v1/services/${SERVICE}/grant`, person)).status).toBe(200);
     const app = await appToken(SERVICE);
     const asAlice = { [ON_BEHALF_OF_HEADER]: ALICE };
-    const create = (input: Record<string, unknown>, token = app, headers: Record<string, string> = asAlice) =>
-      env.call("POST", "/v1/sessions", token, { harness: "omp", backend: "azure", sandbox: { new: {} }, ...input }, headers);
+    /** A create, with the headers of the answer. */
+    const create = async (input: Record<string, unknown>, token = app, headers: Record<string, string> = asAlice) => {
+      const answer = await env.service.fetch(new Request("https://control.test/v1/sessions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers },
+        body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: {} }, ...input }),
+      }));
+      return { status: answer.status, headers: answer.headers, body: (await answer.json()) as any };
+    };
     const patch = (id: string, policy: unknown, token = app, headers: Record<string, string> = asAlice) =>
       env.call("PATCH", `/v1/sessions/${id}`, token, { policy }, headers);
     return { ...env, person, app, create, patch };
   }
 
-  test("an app-only service gets 400 policy_required without git and repositories; with both, the sandbox has the policy", async () => {
-    const { create } = await granted();
-    for (const policy of [undefined, { git: "read" }, { repositories: ["nquandt/sand"] }, { pullRequest: "none" }]) {
-      const refused = await create(policy ? { policy } : {});
-      expect([JSON.stringify(policy), refused.status, refused.body.error.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
+  test("in the window, an app-only service without git and repositories gets 201, the deprecation header and one audit record", async () => {
+    const { create, store } = await granted();
+    const missing = async () => (await store.listAudit(100)).filter((entry) => entry.action === "session.policy_missing");
+    // The shape of a caller of 0.31.0 (Orchestra): a new sandbox, no policy.
+    for (const input of [{}, { policy: { git: "read" } }, { policy: { repositories: ["nquandt/sand"] } }, { policy: { pullRequest: "none" } }]) {
+      const made = await create(input);
+      expect([JSON.stringify(input), made.status, made.headers.get("x-sand-deprecation")]).toEqual([JSON.stringify(input), 201, RUN_POLICY_DEPRECATION]);
     }
+    const rows = await missing();
+    expect(rows).toHaveLength(4);
+    expect(rows.at(-1)).toMatchObject({
+      via: SERVICE, detail: { caller: `service:${SERVICE}`, owner: `user:${ALICE}`, sessionId: expect.any(String), sandboxId: expect.any(String) },
+    });
+    // A retry with the same clientRequestId: the header again, no second record.
+    const clientRequestId = crypto.randomUUID();
+    for (let i = 0; i < 2; i++) {
+      const again = await create({ clientRequestId });
+      expect([again.status, again.headers.get("x-sand-deprecation")]).toEqual([201, RUN_POLICY_DEPRECATION]);
+    }
+    expect(await missing()).toHaveLength(5);
+    // With the policy: no header, no record, and the policy is kept.
     const made = await create({ policy: RUN_POLICY });
     expect(made.status).toBe(201);
+    expect(made.headers.get("x-sand-deprecation")).toBeNull();
     expect(made.body.session.policy).toEqual(RUN_POLICY);
+    expect(await missing()).toHaveLength(5);
+  });
+
+  test("an agent host that acts for a person gets 400 policy_required: no window", async () => {
+    const api = new SessionApi(await sqliteSessionStore(), {
+      recoveryIntervalMs: 60 * 60 * 1000,
+      startBridge: async () => { throw new Error("no bridge may start"); },
+    });
+    const host: SandboxHost = {
+      cloudBackend: "azure",
+      newSandbox: async () => { throw new Error("no sandbox may be made"); },
+      cloneProblem: () => null,
+      startSandbox: async () => {},
+    };
+    // The SessionUser of a host call for a person (R-7): the person is the owner, the host is `via`.
+    const user = { id: ALICE, tenant: TENANT, via: SERVICE, host: { actor: `user:${ALICE}`, actorName: null } };
+    for (const policy of [undefined, { git: "read" }, { repositories: ["nquandt/sand"] }]) {
+      const url = "https://control.test/v1/sessions";
+      const request = new Request(url, { method: "POST", body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: {} }, ...(policy ? { policy } : {}) }) });
+      const error = await api.client(request, new URL(url), ["v1", "sessions"], user, host).then(() => null, (caught: unknown) => caught);
+      if (!(error instanceof SessionApiError)) throw error ?? new Error("the create was not refused");
+      expect([JSON.stringify(policy), error.status, error.code]).toEqual([JSON.stringify(policy), 400, "policy_required"]);
+    }
+    api.stopRecovery();
   });
 
   test("a person's own session and a delegated token of a service need no policy, as before", async () => {
@@ -1165,8 +1213,8 @@ describe("S7: the run policy of a session that a service makes for a person (doc
       const refused = await patch(id, wider);
       expect([refused.status, refused.body.error.code]).toEqual([403, "policy_widening"]);
     }
-    // Without the repositories, the service would leave the required fields out.
-    expect((await patch(id, { git: "read" })).body.error.code).toBe("policy_required");
+    // In the window a service may leave a field out, but leaving out the repositories widens the policy.
+    expect((await patch(id, { git: "read" })).body.error.code).toBe("policy_widening");
     expect(await sessions.sandboxPolicy(ALICE, sandboxId)).toEqual({ git: "read", repositories: ["nquandt/sand", "nquandt/other"] });
     const narrowed = await patch(id, { git: "read", repositories: ["nquandt/sand"] });
     expect(narrowed.status).toBe(200);

@@ -372,9 +372,12 @@ session policy `policy.repositories` ([git.md](git.md#the-policy-of-a-session)).
 - The Git proxy: after the list of the deployment and before the approvals (`proxyDecision`,
   `src/control/git-access.ts:400-407`). A key outside it is refused for read and write with no request; audit
   `git.refused`, `reason: "not_in_run_policy"`, with `sessionId` (`src/control/service.ts:2251-2263`).
-- A clone at create (`repos`) must be in the list, else 400 (`src/control/sessions/api.ts:973-976`).
-- Required (with `git`) on a session with a sandbox that an app-only service or an agent host makes for a person
-  (`src/control/sessions/api.ts:918`); optional for a person's own session and for an agent owner.
+- A clone at create (`repos`) must be in the list, else 400 (`src/control/sessions/api.ts:988-991`).
+- Required (with `git`) on a session with a sandbox that an agent host makes for a person, 400 `policy_required`
+  (`src/control/sessions/api.ts:935`). An app-only service has a window of one minor release: in 0.32.0 a missing
+  policy gives 201, `x-sand-deprecation: policy-required-next-minor` and the audit record `session.policy_missing`;
+  0.33.0 makes it 400 (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:102`). Optional for a person's own
+  session and for an agent owner.
 - A later policy (`PATCH /v1/sessions/<id>`) can only narrow it (`policyWidening`, `src/contract/session.ts:257`).
 - Not covered: a sandbox made with `sand new` or `POST /v1/sandboxes` has no session policy; the MCP tools of a
   gateway (`github__*`) are not checked against the list by Sand (the relay sends the policy as `x-sand-policy`, so
