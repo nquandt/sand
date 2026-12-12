@@ -602,8 +602,9 @@ Deviations from section 3.5, decided while building E8a (park on demand; no `par
 - **The refusals** (`409`): `parked` (already), `park_unsupported` (no session files, not a cloud sandbox of the
   control plane, or a bridge without the feature `park`), `no_bridge`, `not_waiting` (no running prompt with open
   requests, or an open approval or choice), `busy` (a running item that no open question links to: another tool
-  call, a subagent, a background job), `park_failed` (the bridge did not send `turn.parked`; the turn goes on). The
-  terminal keep-alive is not checked: the owner decides; E8b must check it.
+  call, a subagent, a background job), `park_failed` (the bridge did not send `turn.parked`; the turn goes on, and
+  an answer stored while the park ran is sent to the running harness then). The terminal keep-alive is not checked:
+  the owner decides; E8b must check it.
 - **The feature.** `hello.features: ["park"]` comes from a bridge whose adapter can park and that has a checkpointer
   (`bridge.ts:447`). The constant is in `src/contract/types.ts`, not `session.ts`: the bridge of the image is built
   with no `zod` (`test/base-recipe.test.ts`, `importClosure`).

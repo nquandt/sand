@@ -286,6 +286,24 @@ test("park → answer → wake → continuation: the prompt stays processing whi
   expect(await r.store.parkOf(r.id)).toBeNull();
 });
 
+test("a failed park: the turn goes on, and an answer that came during the try reaches the running harness", async () => {
+  const r = await rig();
+  const { bridge } = await r.waiting();
+  const gate = Promise.withResolvers<void>();
+  bridge.parkGate = gate.promise;
+  bridge.parkRefusal = "the checkpoint failed";
+  const parking = r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
+  await until(() => bridge.commands.some((command) => command.type === "park"), "the park reaches the bridge");
+  const answer = await r.call("POST", `/v1/sessions/${r.id}/requests/q1`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["sqlite"]] } });
+  expect(answer.body).toMatchObject({ resolved: "q1", delivered: false, parked: true });
+  gate.resolve();
+  expect(await parking).toMatchObject({ status: 409, body: { error: { code: "park_failed", message: expect.stringContaining("the checkpoint failed") } } });
+  await until(() => bridge.commands.some((command) => command.type === "request.resolve"), "the answer reaches the harness");
+  expect(bridge.commands.filter((command) => command.type === "request.resolve")).toMatchObject([{ requestId: "q1", resolution: { type: "answer", values: [["sqlite"]] } }]);
+  expect(r.stops).toEqual([]);
+  expect(await r.store.parkOf(r.id)).toBeNull();
+});
+
 test("an old bridge (no park feature) is never parked", async () => {
   const r = await rig();
   const { bridge, promptId } = await r.waiting(false);
