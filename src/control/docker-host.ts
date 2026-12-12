@@ -680,7 +680,7 @@ if [ "$(cat "$d/listen.url" 2>/dev/null)" != "$url" ] || ! pgrep -u "$(id -u)" -
     until [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "\${url%/}/ping" 2>/dev/null)" = 200 ]; do
       n=$((n + 1))
       if [ "$n" -ge 10 ]; then break; fi
-      sleep 0.5
+      sleep "\${SAND_DOCKER_RELAY_PING_POLL_SECONDS:-0.5}"
     done
   fi
   setsid nohup "$i" listen --relay "$url" --allow-file "$d/allow" --to 127.0.0.1:${RELAY_DIAL_PORT} --key "$d/key" >"$d/listen.log" 2>&1 </dev/null &

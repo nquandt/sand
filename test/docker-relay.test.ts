@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, type FSWatcher, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dockerHostSettings, GRANT_ID, RELAY_ALLOW_SET, RELAY_DIAL_PORT as CONTROL_RELAY_DIAL_PORT, RELAY_LISTEN_START, type DockerHostSettings } from "../src/control/docker-host.ts";
@@ -159,6 +159,7 @@ describe("the settings and the protocol of the relay mode", () => {
     expect(RELAY_LISTEN_START).toContain(`--to 127.0.0.1:${RELAY_DIAL_PORT}`);
     expect(RELAY_LISTEN_START).toContain('--allow-file "$d/allow"');
     expect(RELAY_LISTEN_START).toContain('echo "endpoint $("$i" id --key "$d/key")"');
+    expect(RELAY_LISTEN_START).toContain('sleep "${SAND_DOCKER_RELAY_PING_POLL_SECONDS:-0.5}"');
     // Never the key or the relay token on a command line or in the output.
     expect(RELAY_LISTEN_START).not.toContain("cat \"$d/key\"");
     expect(RELAY_LISTEN_START).not.toContain("Authorization");
@@ -206,20 +207,49 @@ printf '%s' "\${code:-200}"
     .replace("i=/usr/local/bin/sand-iroh", `i=${iroh}`)
     .replace('  setsid nohup "$i" listen', `  echo listen >>"${dir}/order"\n  setsid nohup "$i" listen`)
     .replaceAll("  setsid nohup ", `  echo start >>"${dir}/starts"; setsid nohup `);
-  const run = (url: string) =>
-    Bun.spawnSync(["bash", "-c", script, "sand-relay-listen", url, "sbx_1", "deny"], {
-      env: { ...process.env, HOME: dir, SAND_RELAY_ALLOW: ID_A, PATH: `${bin}:${process.env.PATH}` },
+  const run = async (url: string) => {
+    const child = Bun.spawn(["bash", "-c", script, "sand-relay-listen", url, "sbx_1", "deny"], {
+      env: {
+        ...process.env,
+        HOME: dir,
+        SAND_RELAY_ALLOW: ID_A,
+        SAND_DOCKER_RELAY_PING_POLL_SECONDS: "0",
+        PATH: `${bin}:${process.env.PATH}`,
+      },
       stdout: "pipe",
       stderr: "pipe",
     });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    return stdout.trim();
+  };
   const lines = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").split(/\n/).filter(Boolean) : []);
-  /** Wait for a condition (the test timeout bounds it): the dial server starts in the background of the script. */
+  const watchers = new Set<FSWatcher>();
+  /** Wait for a file-backed process marker without polling. */
   const until = async (condition: () => boolean) => {
-    while (!condition()) await Bun.sleep(10);
+    if (condition()) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const watcher = watch(dir, () => {
+      if (!condition()) return;
+      watcher.close();
+      watchers.delete(watcher);
+      resolve();
+    });
+    watchers.add(watcher);
+    if (condition()) {
+      watcher.close();
+      watchers.delete(watcher);
+      resolve();
+    }
+    await promise;
   };
   try {
-    const first = run("http://10.40.0.4");
-    expect(first.stdout.toString().trim()).toBe(`endpoint ${id}`);
+    expect(await run("http://10.40.0.4")).toBe(`endpoint ${id}`);
     expect(lines("starts").length).toBe(2);
     expect(lines("listen-runs")).toEqual([`listen --relay http://10.40.0.4 --allow-file ${dir}/.sand/iroh/allow --to 127.0.0.1:${RELAY_DIAL_PORT} --key ${dir}/.sand/iroh/key`]);
     // The path to the relay hung (000), then the rules were not there yet (403): the listener waits for a 200.
@@ -229,11 +259,12 @@ printf '%s' "\${code:-200}"
     expect(readFileSync(join(dir, ".sand/iroh/allow"), "utf8")).toBe(`${ID_A}
 `);
     // A second run finds both and starts nothing.
-    expect(run("http://10.40.0.4").stdout.toString().trim()).toBe(`endpoint ${id}`);
+    expect(await run("http://10.40.0.4")).toBe(`endpoint ${id}`);
     expect(lines("starts").length).toBe(2);
     expect(lines("order").length).toBe(4);
     // A new relay URL starts the listener again, and not the dial server.
-    expect(run("http://10.40.0.5/").stdout.toString().trim()).toBe(`endpoint ${id}`);
+    expect(await run("http://10.40.0.5/")).toBe(`endpoint ${id}`);
+    await until(() => lines("listen-runs").length >= 2);
     expect(lines("starts").length).toBe(3);
     expect(lines("order").slice(4)).toEqual(["ping http://10.40.0.5/ping 200", "listen"]);
     expect(lines("listen-runs").length).toBe(2);
@@ -245,6 +276,7 @@ printf '%s' "\${code:-200}"
         process.kill(Number(pid));
       } catch {}
     }
+    for (const watcher of watchers) watcher.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -839,12 +871,21 @@ const VNET = "sand-relay-vnet";
 
 describe("the relay life cycle and the VNet connection (slice 3)", () => {
   let plane: Awaited<ReturnType<typeof controlPlane>>;
+  let relayTime = 0;
   const group = new FakeRelayGroup();
   beforeAll(async () => {
     plane = await controlPlane(dockerHostSettings(RELAY_ENV), {
       relayGroup: group,
       vnetConnection: VNET,
-      relayLife: { pollMs: 1, startTimeoutMs: 200, log: () => undefined },
+      relayLife: {
+        pollMs: 1,
+        startTimeoutMs: 200,
+        now: () => relayTime,
+        sleep: async (ms) => {
+          relayTime += ms;
+        },
+        log: () => undefined,
+      },
     });
     plane.cloud.network = VNET;
   });
