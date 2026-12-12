@@ -5,6 +5,8 @@
  * - "tool": a bash tool call with an approval. "Approve" runs it; a different answer denies it.
  * - "slow": a bash tool call that runs until `abort`, or 5 seconds.
  * - "crash": the process stops with the exit code 3 in the turn.
+ * - "question": an `ask` call with one `select` request, in the order of omp 18.22.2: the request, then
+ *   `tool_execution_start`; the answer ends the call.
  * - "[sand] This sandbox was suspended" (the continuation of a park, E8a): one answer "continued: <the answer line>".
  * - else: one answer "done: <text>". With a model that is not the first model: "done: <text> [<provider>/<model>]".
  *
@@ -12,6 +14,11 @@
  * does not know. A prompt with a model ID that contains "unavailable" fails as GitHub Copilot fails for a model that
  * the client integration cannot use (HTTP 400 model_not_available_for_integrator). The error text has a fake token:
  * the control plane must remove it.
+ *
+ * The end of the standard input (the client disconnected) acts as omp 18.22.2 (recorded with a fake model, E8a fix):
+ * each open `ask` call fails with "RPC client disconnected before extension UI response completed", then omp sends
+ * `cancel` for its request and an aborted model turn, and exits with 0 (no `agent_end`, no `prompt_result`). SIGTERM
+ * stops it with nothing more on the standard output (the default signal action, as omp).
  *
  * SAND_FAKE_OMP_LOG: a file. The fake appends its arguments and each command to it.
  */
@@ -29,10 +36,36 @@ let messages = 0;
 let calls = 0;
 let running: { promptId: string; aborted: boolean; wake: (() => void) | null } | null = null;
 const answers = new Map<string, (value: any) => void>();
+/** The open `ask` dialogs: the request ID and the tool call ID. */
+const asks = new Map<string, string>();
 function waitForAnswer(id: string): Promise<any> {
   const { promise, resolve } = Promise.withResolvers<any>();
   answers.set(id, resolve);
   return promise;
+}
+
+/** The end of the standard input with open `ask` dialogs: the order of omp 18.22.2 (`RpcPendingExtensionRequests.rejectAll`, then the abort of the agent). */
+async function disconnected() {
+  for (const [requestId, toolCallId] of asks) {
+    const error = "RPC client disconnected before extension UI response completed";
+    const result = { content: [{ type: "text", text: error }], details: {} };
+    send({ type: "extension_ui_request", id: `widget_${requestId}`, method: "setWidget", widgetKey: "autoresearch" });
+    send({ type: "tool_execution_end", toolCallId, toolName: "ask", result, isError: true });
+    const resultId = `msg-${++messages}`;
+    send({ type: "message_start", messageId: resultId, message: { role: "toolResult", toolCallId, toolName: "ask", ...result, isError: true } });
+    send({ type: "message_end", messageId: resultId, message: { role: "toolResult", toolCallId, toolName: "ask", ...result, isError: true } });
+    send({ type: "extension_ui_request", id: `cancel_${requestId}`, method: "cancel", targetId: requestId });
+    send({ type: "turn_end" });
+    send({ type: "turn_start" });
+    const aborted = { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request was aborted" };
+    const abortedId = `msg-${++messages}`;
+    send({ type: "message_start", messageId: abortedId, message: aborted });
+    send({ type: "message_end", messageId: abortedId, message: aborted });
+    send({ type: "turn_end", message: aborted });
+  }
+  asks.clear();
+  await sleep(20);
+  process.exit(0);
 }
 
 async function say(text: string) {
@@ -98,8 +131,10 @@ async function prompt(id: string, text: string) {
     send({ type: "message_end", messageId, message: { role: "assistant", content: [{ type: "toolCall", id, name: "ask", arguments: { question: "Which color?" } }], stopReason: "toolUse" } });
     const requestId = `question_${calls}`;
     send({ type: "extension_ui_request", id: requestId, method: "select", title: "Which color?", options: ["Red", "Blue", "Other (type your own)"] });
-    const answer = await waitForAnswer(requestId);
     send({ type: "tool_execution_start", toolCallId: id, toolName: "ask", args: { question: "Which color?" } });
+    asks.set(requestId, id);
+    const answer = await waitForAnswer(requestId);
+    asks.delete(requestId);
     send({ type: "tool_execution_end", toolCallId: id, toolName: "ask", isError: false, result: { content: [{ type: "text", text: answer.value }] } });
     await say(`I chose ${answer.value}.`);
   } else if (text.includes("tool")) {
@@ -195,3 +230,4 @@ for await (const chunk of Bun.stdin.stream()) {
     if (line) await handle(JSON.parse(line));
   }
 }
+if (asks.size) await disconnected();

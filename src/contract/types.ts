@@ -222,5 +222,9 @@ export function validateSpec(spec: SandboxSpec): void {
   }
 }
 
-/** E8a: the bridge feature of a park (`hello.features`). Here, not in session.ts: the bridge of the image has no zod. */
-export const BRIDGE_FEATURE_PARK = "park";
+/**
+ * E8a: the bridge feature of a park (`hello.features`). Here, not in session.ts: the bridge of the image has no zod.
+ * `park.2`: the stop of omp for the park keeps the requests open. A bridge with `park` (0.33.0, recipe 39) let omp
+ * cancel them as it stopped, and the control plane then resumed the prompt with no answer: it is never parked.
+ */
+export const BRIDGE_FEATURE_PARK = "park.2";
