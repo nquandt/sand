@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+
+## 0.33.1
 - Fix (elicitation E8a, docs/elicitation.md section 4.1): a park with the real omp resumed at once with no answer (`200 {"parked":false,"resumed":true}`), and the agent went on with the default of its form. The bridge stopped omp with the end of its standard input; omp 18.22.2 then fails the waiting `ask` call ("RPC client disconnected before extension UI response completed"), sends `cancel` for its request and ends the model turn as aborted, before it exits. The converter closed the request as canceled, and the control plane counted a canceled request as answered. Now the bridge stops omp for a park with SIGTERM (omp writes nothing more; `--resume` shows the call "outcome unknown"), and the converter drops each message of that omp process after the stop starts (`stopForPark`). The park resumes only when each request is answered; a parked request that was canceled ends the prompt (`canceled`, reason `parked`, with a notice; the park answers `{parked: false, canceled: true}`), with no continuation. The bridge feature is now `park.2`: a bridge of 0.33.0 (`park`) gets `409 park_unsupported`. The fake omp of the tests stops as omp 18.22.2 does. Tests: `test/park.test.ts`.
 - Image recipe 40 (the park fix of the bridge).
 
