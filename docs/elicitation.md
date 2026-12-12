@@ -553,7 +553,7 @@ Each slice ships alone, in this order. Each runs the tests of its files, then th
 | E5 | The HTML form as one request | `AgentRequest.form`, `fields` on the answer; the converter parse (`HTMLRewriter`), the plan for all fields, the mismatch and invalid-text guards | A new rpc-ui recording of omp 18.22.2 (radio, checkbox with "Other", text, textarea, cancel) in `docs/research`; converter tests on it; a mismatch opens a field request | planned — the form contract is present; converter parsing and replay are not |
 | E6 | Routing | `questions` setting and defaults; who may answer; escalate route, event, audit; the durable escalate timer; `off` (bridge harness route, overlay, appended prompt, the `ask` approval conflict); `--questions`, `sand escalate` | API: the answer matrix of 3.7; the timer survives a restart; bridge argv with `off`; a recording shows no `ask` tool with the overlay | built — `src/contract/session.ts:95,104,813`; `src/control/sessions/api.ts:192,214,537,576,589,1608,2038`; `src/control/sessions/store.ts:150,589,1542,1559,1568`; `src/control/sessions/schema.ts:158,194`; `src/bridge/omp.ts:26,158,310`; `src/bridge/bridge.ts:295`; `src/cli/main.ts:979,1282`; `test/session-limits.test.ts:401,437,472`; `test/service-callers.test.ts:1254`; `test/bridge.test.ts:262`; `docs/research/recording-omp-questions-off.md` |
 | E7 | Teams notifications | Config routes, CLI and web setting; sealed URL; outbox and sweep; Teams renderer; triggers; audit | Renderer: at most 28 KB, no webhook URL, a permission notice has no arguments; fake HTTP server: 429 retry honoring `Retry-After`, no retry on 400, dedupe and restart resume; manual: one real Workflows webhook in the dev tenant | built; dev-tenant manual check pending |
-| E8a | Park on demand | Bridge feature `park`, the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; an old bridge is never parked; manual on Azure: ask → park → answer → result | built — `src/contract/session.ts:160,493,584,616`; `src/contract/types.ts:218`; `src/adapters/omp/convert.ts:447,474`; `src/bridge/omp.ts:219`; `src/bridge/bridge.ts:447,504,554`; `src/control/sessions/schema.ts:164`; `src/control/sessions/store.ts:195,1231,1254,2045,2083`; `src/control/sessions/reducer.ts:23`; `src/control/sessions/api.ts:969,1671,1711,1742,1756,1777,2576,2768`; `src/control/service.ts:4415`; `test/park.test.ts`. Manual Azure run: not done |
+| E8a | Park on demand | Bridge feature `park.2` (`park` in 0.33.0), the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests, also against what omp sends as it stops; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; a canceled request ends the prompt; an old bridge is never parked; manual on Azure: ask → park → answer → result | built — `src/contract/session.ts:160,493,584,616`; `src/contract/types.ts:230`; `src/adapters/omp/convert.ts:449,473,486`; `src/bridge/omp.ts:224`; `src/bridge/bridge.ts:447,504,554`; `src/control/sessions/schema.ts:164`; `src/control/sessions/store.ts:195,1231,1254,2045,2083`; `src/control/sessions/reducer.ts:23`; `src/control/sessions/api.ts:969,1671,1716,1745,1756,1777,1799,2600,2792`; `src/control/service.ts:4415`; `test/park.test.ts`. Manual Azure run of 0.33.0 (recipe 39): the park resumed at once with no answer (see 4.1, "The stop of omp"); fixed, not run again on Azure |
 | E8b | Automatic park | The `parkAfterSeconds` timer with the conditions of 3.5 | API with a fake clock: a running subagent, a background job, an open approval or a terminal blocks the park | planned |
 
 E3 can ship before E2's redelivery part if the incident needs it first: it reads the snapshot `requests` field, which
@@ -598,20 +598,44 @@ Deviations from section 3.5, decided while building E8a (park on demand; no `par
 - **Who parks.** Only the owner, with `POST /v1/sessions/<id>/park` and `{clientRequestId}` (`403` for a service, as
   the route is a test aid). The audit row `session.park` has the owner as actor and `automatic: false`; E8b writes
   `system:sand`. The answer: `{parked: true, promptId, requestIds, checkpointId}`; when every request got its answer
-  during the park, `{parked: false, resumed: true, …}` and the sandbox does not stop.
+  during the park, `{parked: false, resumed: true, …}` and the sandbox does not stop; when a request of the park was
+  canceled, `{parked: false, canceled: true, …}` (see "A canceled request").
 - **The refusals** (`409`): `parked` (already), `park_unsupported` (no session files, not a cloud sandbox of the
-  control plane, or a bridge without the feature `park`), `no_bridge`, `not_waiting` (no running prompt with open
+  control plane, or a bridge without the feature `park.2`), `no_bridge`, `not_waiting` (no running prompt with open
   requests, or an open approval or choice), `busy` (a running item that no open question links to: another tool
   call, a subagent, a background job), `park_failed` (the bridge did not send `turn.parked`; the turn goes on, and
   an answer stored while the park ran is sent to the running harness then). The terminal keep-alive is not checked:
   the owner decides; E8b must check it.
-- **The feature.** `hello.features: ["park"]` comes from a bridge whose adapter can park and that has a checkpointer
+- **The feature.** `hello.features: ["park.2"]` comes from a bridge whose adapter can park and that has a checkpointer
   (`bridge.ts:447`). The constant is in `src/contract/types.ts`, not `session.ts`: the bridge of the image is built
-  with no `zod` (`test/base-recipe.test.ts`, `importClosure`).
+  with no `zod` (`test/base-recipe.test.ts`, `importClosure`). The bridge of 0.33.0 reported `park`; it lets omp close
+  the requests as it stops (see "The stop of omp"), thus the control plane does not park it (`park_unsupported`).
 - **The checkpoint and the stop.** The bridge does not change its checkpoint timer: `park` calls the checkpointer
   directly (it syncs the mirror first, `checkpoint.ts:164`). The omp adapter checks the turn twice (before and after
   the checkpoint) and stops omp; a failed checkpoint leaves omp running and the turn goes on. The converter, not the
-  bridge, refuses a running tool call that no parked request links to.
+  bridge, refuses a running tool call that no parked request links to. A `cancel` of omp during the checkpoint (its
+  own reason) still closes the request, and the second check then refuses the park.
+- **The stop of omp** (a fix after 0.33.0; the Azure run of 0.33.0 resumed the park at once, with no answer). 0.33.0
+  stopped omp with the end of its standard input, as for any stop. omp 18.22.2 (rpc mode, recorded with a fake
+  model: `omp --mode rpc-ui`, a prompt, an `ask` call with one radio field) then sends, in this order: a `setWidget`
+  request; `tool_execution_end` of the `ask` call with `isError: true` and "RPC client disconnected before extension
+  UI response completed" (`RpcPendingExtensionRequests.rejectAll` at the end of the input); the `toolResult` message;
+  `extension_ui_request` `cancel` with the `targetId` of the dialog (the abort signal of the dialog); `turn_end`,
+  `turn_start`, an assistant message with `stopReason: "aborted"` ("Request was aborted"), `turn_end`; then it exits
+  with 0, with no `agent_end` and no `prompt_result`. The failure and the aborted message are also in its session
+  file, after the checkpoint. The converter closed the request as `canceled` before `turn.parked`, and the park took
+  a request that was not open as answered. Now the adapter stops omp for a park with SIGTERM: omp 18.22.2 then exits
+  with 143 and writes nothing more to the standard output or to the session file, and `--resume` gives the call the
+  result "Previous OMP process exited before this tool returned; its outcome is unknown." (the text of 3.5). The
+  converter also drops each message of the omp process from the start of the stop until the next process
+  (`stopForPark`), whatever omp sends. A SIGTERM that does not stop omp in 5 s is followed by SIGKILL.
+- **A canceled request.** The park resumes only when each request of the park has its answer (`resolved`); a
+  `canceled` request is not an answer. A request of the park that is `canceled` (no path of this bridge cancels it
+  after the stop: an interrupt and the end of the prompt end the park first) never gets an answer, and the harness
+  that asked is gone: the control plane ends the prompt (`canceled`, reason `parked`, an error notice, the park
+  ends) and does not send a continuation, since a continuation with no answer lets the agent guess. The park then
+  answers `{parked: false, canceled: true, promptId, requestIds, checkpointId}` and the sandbox does not stop; a
+  queued prompt runs next.
 - **The result has no checkpoint ID** (the `command.result` message has no data). The store takes the newest
   checkpoint of the session when it applies `turn.parked` (the bridge commits it before), and the harness process
   from the last `bridge.connected`. It writes the row `session_parks` and the event `session.parked` in the same
@@ -627,7 +651,7 @@ Deviations from section 3.5, decided while building E8a (park on demand; no `par
 - **The answer while parked** is stored, never delivered (`delivered: false`, `parked: true` in the answer). When the
   last request of the park has its answer, the control plane sends `prompt.resume` to a connected bridge, else
   wakes the sandbox (`wakeSandbox`, the `wake`/`revive` of the prompt path); the `hello` of the new bridge then sends
-  `prompt.resume` (`api.ts:2576`). With no cloud start possible, a notice says `sand start`. A new prompt for a parked
+  `prompt.resume` (`api.ts:2600`). With no cloud start possible, a notice says `sand start`. A new prompt for a parked
   session waits in the queue and does not wake the sandbox.
 - **Interrupt** of a parked prompt cancels the prompt (reason `parked`) and its requests, and ends the park; it does
   not wake the sandbox. A move (`releaseSandbox`) keeps a parked session parked: its checkpoint is the park's.

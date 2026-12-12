@@ -75,6 +75,8 @@ export class FakeBridge {
   /** E8a: the park waits for this promise, then refuses with this error when it is set (no `turn.parked`). */
   parkGate: Promise<void> | undefined;
   parkRefusal: string | undefined;
+  /** E8a: the events that the stop of the harness sends before `turn.parked` (a request that closed meanwhile). */
+  parkStopEvents: AdapterEvent[] = [];
   /** True: `shutdown` stops the bridge after the result, as sand-bridge does. */
   stopOnShutdown = false;
   private abort: AbortController | undefined;
@@ -233,7 +235,7 @@ export class FakeBridge {
           await this.post([{ type: "command.result", commandId: message.commandId, ok: false, error: this.parkRefusal }]);
           return;
         }
-        await this.emit([{ type: "turn.parked", turnId: `turn_${this.activePrompt}`, requestIds: message.requestIds }], this.activePrompt);
+        await this.emit([...this.parkStopEvents, { type: "turn.parked", turnId: `turn_${this.activePrompt}`, requestIds: message.requestIds }], this.activePrompt);
         await this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
         return;
       case "configure":

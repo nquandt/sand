@@ -12,6 +12,7 @@ import { OmpChatAdapter } from "../src/bridge/omp.ts";
 import { Spool } from "../src/bridge/spool.ts";
 import { OmpRpcUiConverter } from "../src/adapters/omp/convert.ts";
 import type { AdapterEvent, Item } from "../src/contract/session.ts";
+import { BRIDGE_FEATURE_PARK } from "../src/contract/types.ts";
 import { DirSessionFiles } from "../src/control/session-files.ts";
 import { continuationText, SessionApi, SessionApiError, type SandboxHost } from "../src/control/sessions/api.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
@@ -108,15 +109,15 @@ async function rig(options: { via?: string } = {}) {
     // The JSON of the session API in a test: the asserts check its shape.
     return { status: response.status, body: (await response.json()) as Reply };
   };
-  const connect = async (bridge: FakeBridge, park: boolean) => {
-    if (park) bridge.helloExtra = { features: ["park"] };
+  const connect = async (bridge: FakeBridge, park: boolean | string[]) => {
+    if (park) bridge.helloExtra = { features: park === true ? [BRIDGE_FEATURE_PARK] : park };
     bridge.stopOnShutdown = true;
     bridges.push(bridge);
     await bridge.connect();
     return bridge;
   };
   /** A connected bridge, and a prompt whose `ask` call waits for the question `q1`. */
-  const waiting = async (park = true, events: AdapterEvent[] = [{ type: "item.upsert", item: ASK }, { type: "request.opened", request: QUESTION }]) => {
+  const waiting = async (park: boolean | string[] = true, events: AdapterEvent[] = [{ type: "item.upsert", item: ASK }, { type: "request.opened", request: QUESTION }]) => {
     const bridge = new FakeBridge(fetch, session.id, "token");
     bridge.manual = true;
     await connect(bridge, park);
@@ -190,6 +191,9 @@ test("sand-bridge with omp: park checkpoints while the ask call runs, stops omp;
   expect(types).not.toContain("turn.failed");
   expect(types).not.toContain("runtime.exited");
   expect((await r.store.prompt(r.id, promptId))?.status).toBe("processing");
+  // The stop of omp did not end the question: the request stays open and its `ask` call `running`.
+  expect(await r.store.listRequests(r.id)).toMatchObject([{ id: request.id, status: "open" }]);
+  expect((await r.store.item(r.id, request.toolCallItemId!))?.item).toMatchObject({ status: "running" });
 
   r.setOnStart(start);
   await r.call("POST", `/v1/sessions/${r.id}/requests/${request.id}`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["Blue"]] } });
@@ -224,6 +228,57 @@ test("converter: a park keeps the requests open, sends turn.parked and no failur
   converter.noteCommand({ type: "prompt", commandId: "c2", promptId: "p1", text: "continue" });
   converter.push({ type: "agent_start" });
   expect(converter.processExited(1).map((event) => event.type)).toEqual(["turn.failed", "runtime.exited"]);
+});
+
+/** What omp 18.22.2 sends at the end of its standard input while an `ask` dialog waits (recorded with a fake model). */
+const OMP_DISCONNECT = (requestId: string, toolCallId: string) => {
+  const result = { content: [{ type: "text", text: "RPC client disconnected before extension UI response completed" }], details: {} };
+  const aborted = { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request was aborted" };
+  return [
+    { type: "extension_ui_request", id: "w2", method: "setWidget", widgetKey: "autoresearch" },
+    { type: "tool_execution_end", toolCallId, toolName: "ask", result, isError: true },
+    { type: "message_start", messageId: "msg-3", message: { role: "toolResult", toolCallId, toolName: "ask", ...result, isError: true } },
+    { type: "message_end", messageId: "msg-3", message: { role: "toolResult", toolCallId, toolName: "ask", ...result, isError: true } },
+    { type: "extension_ui_request", id: "c3", method: "cancel", targetId: requestId },
+    { type: "turn_end" },
+    { type: "turn_start" },
+    { type: "message_start", messageId: "msg-4", message: aborted },
+    { type: "message_end", messageId: "msg-4", message: aborted },
+    { type: "turn_end", message: aborted },
+  ];
+};
+
+test("converter: what omp sends while it stops for the park (the failed ask call, cancel, an aborted turn) does not close the question", () => {
+  const converter = new OmpRpcUiConverter();
+  converter.noteCommand({ type: "prompt", commandId: "c1", promptId: "p1", text: "pick" });
+  converter.push({ type: "agent_start" });
+  const call = { type: "toolCall", id: "toolu_ask1", name: "ask", arguments: { html: "<form></form>" } };
+  converter.push({ type: "message_update", messageId: "msg-2", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: call } });
+  converter.push({ type: "message_end", messageId: "msg-2", message: { role: "assistant", content: [call], stopReason: "toolUse" } });
+  // omp 18.22.2: the dialog request comes before `tool_execution_start`.
+  converter.push({ type: "extension_ui_request", id: "ui_1", method: "select", title: "Database", options: ["Postgres", "SQLite", "Other (type your own)"], initialIndex: 0, selectionMarker: "radio" });
+  converter.push({ type: "tool_execution_start", toolCallId: "toolu_ask1", toolName: "ask", args: call.arguments });
+  expect(converter.uiRequest("ui_1")).toBeDefined();
+  converter.park(["ui_1"]);
+  converter.stopForPark();
+  expect(OMP_DISCONNECT("ui_1", "toolu_ask1").flatMap((message) => converter.push(message))).toEqual([]);
+  expect(converter.processExited(0)).toEqual([{ type: "turn.parked", turnId: "proc1/c1", requestIds: ["ui_1"] }]);
+  // A line of the old process that is read after its exit is dropped too; the next process is converted again.
+  expect(converter.push({ type: "extension_ui_request", id: "c4", method: "cancel", targetId: "ui_1" })).toEqual([]);
+  converter.newProcess();
+  converter.noteCommand({ type: "prompt", commandId: "c2", promptId: "p1", text: "continue" });
+  expect(converter.push({ type: "agent_start" }).map((event) => event.type)).toEqual(["turn.started"]);
+});
+
+test("converter: a cancel of omp before the stop for the park still closes the request, and the park is refused", () => {
+  const converter = new OmpRpcUiConverter();
+  converter.noteCommand({ type: "prompt", commandId: "c1", promptId: "p1", text: "pick" });
+  converter.push({ type: "agent_start" });
+  converter.push({ type: "extension_ui_request", id: "ui_1", method: "select", title: "Which?", options: ["A", "B"] });
+  converter.park(["ui_1"]);
+  // The checkpoint runs; the dialog of omp ends meanwhile (for example its timeout).
+  expect(converter.push({ type: "extension_ui_request", id: "c2", method: "cancel", targetId: "ui_1" })).toEqual([{ type: "request.closed", requestId: "ui_1", outcome: "canceled" }]);
+  expect(() => converter.park(["ui_1"])).toThrow("not open");
 });
 
 test("continuation: the answers by question text, the ask call, and who answered", () => {
@@ -304,15 +359,34 @@ test("a failed park: the turn goes on, and an answer that came during the try re
   expect(await r.store.parkOf(r.id)).toBeNull();
 });
 
-test("an old bridge (no park feature) is never parked", async () => {
+test("an old bridge (no park feature, or the `park` of 0.33.0 that let omp cancel the requests) is never parked", async () => {
+  for (const features of [false, ["park"]]) {
+    const r = await rig();
+    const { bridge, promptId } = await r.waiting(features);
+    const refused = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-old-bridge" });
+    expect(refused).toMatchObject({ status: 409, body: { error: { code: "park_unsupported" } } });
+    expect(bridge.commands.some((command) => command.type === "park")).toBe(false);
+    expect(r.stops).toEqual([]);
+    expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.session).toMatchObject({ status: "running", parked: null });
+    expect((await r.store.prompt(r.id, promptId))?.status).toBe("processing");
+  }
+});
+
+test("a parked request that was canceled, not answered, ends the prompt: no continuation without an answer", async () => {
   const r = await rig();
-  const { bridge, promptId } = await r.waiting(false);
-  const refused = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-old-bridge" });
-  expect(refused).toMatchObject({ status: 409, body: { error: { code: "park_unsupported" } } });
-  expect(bridge.commands.some((command) => command.type === "park")).toBe(false);
+  const { bridge, promptId } = await r.waiting();
+  // The harness closed the question as it stopped (as omp did with the bridge of 0.33.0).
+  bridge.parkStopEvents = [{ type: "request.closed", requestId: "q1", outcome: "canceled" }];
+  const parked = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
+  expect(parked).toMatchObject({ status: 200, body: { parked: false, canceled: true, promptId, requestIds: ["q1"] } });
+  expect(parked.body.resumed).toBeUndefined();
+  expect(bridge.commands.filter((command) => command.type === "prompt.resume" || command.type === "shutdown")).toEqual([]);
+  expect((await r.store.prompt(r.id, promptId))?.status).toBe("canceled");
+  expect(await r.store.parkOf(r.id)).toBeNull();
   expect(r.stops).toEqual([]);
-  expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.session).toMatchObject({ status: "running", parked: null });
-  expect((await r.store.prompt(r.id, promptId))?.status).toBe("processing");
+  const notices = (await r.store.items(r.id)).map((entry) => entry.item).filter((item) => item.kind === "notice");
+  expect(notices).toContainEqual(expect.objectContaining({ text: expect.stringContaining("was canceled, not answered") }));
+  expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.session).toMatchObject({ parked: null });
 });
 
 test("a park needs only questions and no other running work", async () => {

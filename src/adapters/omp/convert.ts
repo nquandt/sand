@@ -301,6 +301,8 @@ export class OmpRpcUiConverter {
   private autoReplies: Json[] = [];
   /** E8a: the next exit of the process is a park: the requests that stay open (see `park`). */
   private parking: string[] | null = null;
+  /** E8a: omp stops for the park (`stopForPark`): its messages until the exit are the stop, not the turn. */
+  private parkStopping = false;
 
   /** The prompt ID of the active turn, or null. */
   get activePromptId(): string | null {
@@ -408,7 +410,7 @@ export class OmpRpcUiConverter {
   }
 
   pushTagged(msg: unknown): TaggedEvent[] {
-    if (msg && typeof msg === "object") this.handle(msg as Json);
+    if (msg && typeof msg === "object" && !this.parkStopping) this.handle(msg as Json);
     return this.flush();
   }
 
@@ -458,6 +460,19 @@ export class OmpRpcUiConverter {
   /** E8a: the park did not happen (its checkpoint failed): the next exit of omp is a failure again. */
   cancelPark(): void {
     this.parking = null;
+    this.parkStopping = false;
+  }
+
+  /**
+   * E8a: the stop of omp for the park starts (after `park`). The converter drops each message of this omp process
+   * from now on (also lines read after its exit), until `newProcess`. omp 18.22.2 ends an open dialog when its client
+   * disconnects: the `ask` call fails ("RPC client disconnected before extension UI response completed"), `cancel`
+   * closes its request, and the model turn ends as aborted. That is the stop, not the answer: the requests stay open
+   * and the tool calls `running` until the continuation.
+   */
+  stopForPark(): void {
+    if (!this.parking) throw new Error("no park was prepared");
+    this.parkStopping = true;
   }
 
   /**
@@ -507,6 +522,7 @@ export class OmpRpcUiConverter {
   newProcess(): void {
     this.proc += 1;
     this.turn = null;
+    this.parkStopping = false;
     this.pendingPrompts = [];
     this.pendingSteers = [];
     this.openCompaction = null;

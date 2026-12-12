@@ -1694,7 +1694,12 @@ export class SessionApi {
         actor: auditActorOf(user), action: "session.park", via: null,
         detail: { owner: principalOf(session.ownerUserId), sessionId: id, promptId: park.promptId, requests: park.requestIds.length, checkpointId: park.checkpointId, automatic: false, outcome: "ok" },
       }).catch((error) => console.error(`the audit record session.park of session ${id} failed: ${message(error)}`));
-      if (await this.parkAnswered(id, park)) {
+      const state = await this.parkState(id, park);
+      if (state === "canceled") {
+        await this.endCanceledPark(id, park);
+        return { parked: false, canceled: true, promptId: park.promptId, requestIds: park.requestIds, checkpointId: park.checkpointId };
+      }
+      if (state === "answered") {
         await this.resumeParked(id, park, host);
         return { parked: false, resumed: true, promptId: park.promptId, checkpointId: park.checkpointId };
       }
@@ -1719,7 +1724,7 @@ export class SessionApi {
     }
     if (!this.hub.hasBridge(id)) return { code: "no_bridge", message: "the session has no connected bridge" };
     if (!this.bridgeInfo.get(id)?.features.includes(BRIDGE_FEATURE_PARK)) {
-      return { code: "park_unsupported", message: "the bridge of this sandbox cannot park (an image before recipe 39); `sand roll` gives it the current image" };
+      return { code: "park_unsupported", message: "the bridge of this sandbox cannot park (an image before recipe 40); `sand roll` gives it the current image" };
     }
     const prompt = await this.store.processingPrompt(id);
     const open = prompt && session.status === "running" ? await this.store.listRequests(id, { status: "open" }) : [];
@@ -1733,9 +1738,25 @@ export class SessionApi {
     return { requestIds: open.map((entry) => entry.id), sandboxId: sandbox.sandboxId };
   }
 
-  /** E8a: each request of the park is answered (or no longer open). */
-  private async parkAnswered(id: string, park: SessionPark): Promise<boolean> {
-    return (await this.store.parkRequests(id, park.requestIds)).every((request) => request.status !== "open");
+  /**
+   * E8a: the requests of the park: `answered` when each has its answer, `canceled` when one was canceled (it never
+   * gets an answer: the answer route needs an open request), else `waiting`.
+   */
+  private async parkState(id: string, park: SessionPark): Promise<"waiting" | "answered" | "canceled"> {
+    const requests = await this.store.parkRequests(id, park.requestIds);
+    if (requests.some((request) => request.status === "canceled")) return "canceled";
+    return requests.every((request) => request.status === "resolved") ? "answered" : "waiting";
+  }
+
+  /**
+   * E8a: a request of the park was canceled, not answered. The harness that asked is gone, and a continuation with no
+   * answer lets the agent guess (as the 0.33.0 park did with the default of the form): the prompt ends instead
+   * (canceled, reason `parked`, with a notice), as an interrupt of a parked prompt. A queued prompt then runs.
+   */
+  private async endCanceledPark(id: string, park: SessionPark): Promise<void> {
+    const events = await this.store.interruptProcessingPrompt(id, park.promptId, PARKED_INTERRUPT, "A question of the parked prompt was canceled, not answered. The prompt ended without its answer: send it again to continue.");
+    if (events.length) await this.changed(id, events);
+    await this.dispatch(id);
   }
 
   /** Send the stored answers that the harness of the prompt did not get yet (E2: after `hello`; E8a: after a failed park). */
@@ -1758,7 +1779,7 @@ export class SessionApi {
     if (!stopped.ok) console.error(`the bridge of the parked session ${id} did not stop (${stopped.error ?? "no reason"}); the sandbox stops`);
     let park = await this.store.parkOf(id);
     if (!park) return;
-    if (await this.parkAnswered(id, park)) return this.resumeParked(id, park, host);
+    if ((await this.parkState(id, park)) !== "waiting") return this.resumeParked(id, park, host);
     try {
       await host.stopSandbox!(sandboxId);
     } catch (error) {
@@ -1766,16 +1787,19 @@ export class SessionApi {
       await this.notice(id, `The parked sandbox did not stop: ${message(error)}. It suspends by itself later.`, "error");
     }
     park = await this.store.parkOf(id);
-    if (park && (await this.parkAnswered(id, park))) await this.resumeParked(id, park, host);
+    if (park && (await this.parkState(id, park)) !== "waiting") await this.resumeParked(id, park, host);
   }
 
   /**
    * E8a: when every request of the park has its answer, continue the parked prompt: `prompt.resume` to a connected
    * bridge, else start the sandbox (a `wake`, or a `revive` with no compute); the `hello` of its bridge sends it. With
-   * no way to start it here, a notice says how. The park ends when the continuation starts (`turn.started`).
+   * no way to start it here, a notice says how. The park ends when the continuation starts (`turn.started`). A
+   * canceled request ends the prompt (`endCanceledPark`).
    */
   private async resumeParked(id: string, park: SessionPark, host?: SandboxHost): Promise<void> {
-    if (!(await this.parkAnswered(id, park))) return;
+    const state = await this.parkState(id, park);
+    if (state === "canceled") return this.endCanceledPark(id, park);
+    if (state !== "answered") return;
     if (this.hub.hasBridge(id)) {
       const content = continuationText(await this.store.parkRequests(id, park.requestIds));
       if (this.hub.sendBridge(id, { type: "prompt.resume", commandId: park.resumeCommandId, promptId: park.promptId, content })) {

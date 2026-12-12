@@ -210,6 +210,11 @@ export class OmpChatAdapter implements ChatAdapter {
     const proc = this.proc;
     if (!proc) return;
     proc.stdin.end();
+    await this.reap(proc);
+  }
+
+  /** Wait for the exit of omp; after 5 seconds, kill it. */
+  private async reap(proc: Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
     const stopped = await Promise.race([proc.exited.then(() => true), Bun.sleep(5000).then(() => false)]);
     if (!stopped) proc.kill("SIGKILL");
     await proc.exited;
@@ -217,7 +222,8 @@ export class OmpChatAdapter implements ChatAdapter {
 
   /** E8a: see `ChatAdapter.park`. The converter makes `turn.parked` when omp exits (`processExitedTagged`). */
   async park(requestIds: string[], save: () => Promise<void>): Promise<void> {
-    if (!this.proc) throw new Error("omp does not run");
+    const proc = this.proc;
+    if (!proc) throw new Error("omp does not run");
     this.converter.park(requestIds);
     try {
       await save();
@@ -229,7 +235,13 @@ export class OmpChatAdapter implements ChatAdapter {
       throw error;
     }
     for (const id of requestIds) this.openApprovals.delete(id);
-    await this.stop();
+    // SIGTERM, not the end of the standard input: at that end, omp 18.22.2 fails the waiting `ask` call and writes the
+    // failure and an aborted model turn to its session file, after the checkpoint. On SIGTERM it writes nothing more,
+    // and `--resume` then shows the call as "outcome unknown" (docs/elicitation.md, section 4.1). The converter drops
+    // whatever omp still sends (`stopForPark`).
+    this.converter.stopForPark();
+    proc.kill("SIGTERM");
+    await this.reap(proc);
   }
 
   // ------------------------------------------------------------ inside
