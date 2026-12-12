@@ -252,6 +252,17 @@ export async function main(argv: string[]): Promise<number> {
     console.log(USAGE);
     return command || values.help ? 0 : 2;
   }
+  // An option error of "sand send" is known before any state is read: the catalog and the backends open below.
+  let delivery: SendDelivery = "queue";
+  if (command === "send") {
+    try {
+      delivery = sendDelivery(values);
+    } catch (error) {
+      if (!(error instanceof SandError)) throw error;
+      console.error(`sand: ${error.code}: ${error.message}`);
+      return 2;
+    }
+  }
 
   if (command === "docs") {
     const topics = docTopics(USAGE);
@@ -1313,7 +1324,6 @@ export async function main(argv: string[]): Promise<number> {
         return 0;
       }
       case "send": {
-        const delivery = sendDelivery(values);
         const record = engine.get(need());
         let prompt = values.prompt ?? [...positionals.slice(2), ...rest].join(" ");
         if (prompt === "" || prompt === "-") prompt = await Bun.stdin.text();

@@ -645,7 +645,9 @@ export const RELAY_DIAL_PORT = 2390;
  *    egress changed). It checks each target as the exec bridge does.
  * 2. The allow file of the listener, replaced at once (the listener reads it at each connection).
  * 3. `sand-iroh listen` (the user of the Docker host, the key in $HOME/.sand/iroh): started again if the relay URL
- *    changed or it does not run; the script waits for its line "ready" (it is online at the relay). Before it starts
+ *    changed or it does not run; the script waits for its line "ready" (it is online at the relay). The log of the
+ *    listener before it is removed first: the background start empties the log only later, and its old line "ready"
+ *    would end the wait before the new listener is online. Before it starts
  *    the listener, the script waits (about 25 s at most) until `<relay>/ping` answers 200 through the egress proxy:
  *    on a new Docker host on Azure the first requests to the relay can hang for about 5 s (and the rules of a host
  *    in deny mode can still be on their way: 403), and the listener of image recipe 19 gives up when the probes of
@@ -683,6 +685,7 @@ if [ "$(cat "$d/listen.url" 2>/dev/null)" != "$url" ] || ! pgrep -u "$(id -u)" -
       sleep 0.5
     done
   fi
+  rm -f "$d/listen.log"
   setsid nohup "$i" listen --relay "$url" --allow-file "$d/allow" --to 127.0.0.1:${RELAY_DIAL_PORT} --key "$d/key" >"$d/listen.log" 2>&1 </dev/null &
   n=0
   until case "$(head -n 1 "$d/listen.log" 2>/dev/null)" in ready*) true ;; *) false ;; esac; do

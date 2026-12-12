@@ -49,8 +49,13 @@ export class Catalog {
 
   constructor(path: string) {
     this.db = new Database(path, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL");
+    // The wait comes first: the change to WAL needs a lock too, and another `sand` process (a slow disk sync, an exit
+    // that waits for the disk) can hold it. Without the wait, the open fails at once with "database is locked".
     this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.exec("PRAGMA journal_mode = WAL");
+    // Safe in WAL mode (as the store of the control plane): a commit does not wait for a disk sync, only a checkpoint
+    // does. With FULL, each statement of the open was one sync, and a slow disk held each `sand` command for seconds.
+    this.db.exec("PRAGMA synchronous = NORMAL");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sandboxes (
         id TEXT PRIMARY KEY,
