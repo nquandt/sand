@@ -153,6 +153,11 @@ export const AdapterEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("turn.completed"), turnId: z.string(), stopReason: z.enum(["end", "max_tokens", "refusal", "other"]) }),
   z.object({ type: z.literal("turn.failed"), turnId: z.string(), message: z.string(), code: z.string().optional() }),
   z.object({ type: z.literal("turn.canceled"), turnId: z.string() }),
+  /**
+   * E8a (docs/elicitation.md, section 3.5): the bridge stopped the harness for a park. The turn waits for the answers of
+   * `requestIds`: the prompt and the requests stay open, and the answers come back in a continuation prompt.
+   */
+  z.object({ type: z.literal("turn.parked"), turnId: z.string(), requestIds: z.array(z.string()) }),
   z.object({ type: z.literal("item.text.delta"), itemId: z.string(), kind: z.enum(["assistant", "reasoning"]), text: z.string() }),
   z.object({ type: z.literal("item.upsert"), item: Item }),
   z.object({ type: z.literal("request.opened"), request: AgentRequest }),
@@ -481,6 +486,11 @@ export const Session = z.object({
    * a session from before E6 has `parent` when it has `via` (a service or an agent host made it), else `human`.
    */
   questions: SessionQuestions.nullable().default(null),
+  /**
+   * E8a: the session is parked (docs/elicitation.md, section 3.5): a checkpoint, no harness, and a stopped sandbox while
+   * the agent waits for the answers of the prompt `promptId`. The status is `paused`; an answer resumes it. Null: not parked.
+   */
+  parked: z.object({ at: z.string(), promptId: z.string() }).nullable().default(null),
 });
 export type Session = z.infer<typeof Session>;
 
@@ -533,6 +543,8 @@ export const ControlEventType = z.enum([
   "session.ended",
   // E6: the parent or the escalate timer gave an open request to the owner (data: requestId, kind, by, note?, via?).
   "request.escalated",
+  // E8a: the session is parked (data: promptId, requestIds, checkpointId, process).
+  "session.parked",
 ]);
 export type ControlEventType = z.infer<typeof ControlEventType>;
 
@@ -568,6 +580,8 @@ export const BridgeUp = z.discriminatedUnion("type", [
     bridgeVersion: z.string().max(40).optional(),
     /** Optional: the image recipe of the sandbox. */
     image: z.string().max(40).optional(),
+    /** E8a, optional: what this bridge can do beyond the commands of its contract, for example `park`. An older bridge has none. */
+    features: z.array(z.string().max(40)).max(20).optional(),
   }),
   /**
    * The repositories in the workspace folders again, at the end of a turn when the list changed (display only, as in
@@ -594,7 +608,17 @@ export type BridgeDown =
   | { type: "request.resolve"; commandId: string; requestId: string; resolution: RequestDecision }
   | { type: "configure"; commandId: string; model?: string; mode?: string; thinking?: string; approvalMode?: ApprovalMode }
   | { type: "checkpoint"; commandId: string }
-  | { type: "shutdown"; commandId: string; reason: string };
+  | { type: "shutdown"; commandId: string; reason: string }
+  /**
+   * E8a (docs/elicitation.md, section 3.5): take a checkpoint although the tool calls of these requests run, then stop
+   * the harness with `turn.parked`. Only to a bridge with the feature `park`.
+   */
+  | { type: "park"; commandId: string; requestIds: string[] }
+  /**
+   * E8a: the continuation of a parked prompt: run `content` as a prompt with this prompt ID (the bridge knows the ID),
+   * one time for each command ID.
+   */
+  | { type: "prompt.resume"; commandId: string; promptId: string; content: string };
 
 // ---------------------------------------------------------------- checkpoints (docs/session-state.md, section 3)
 

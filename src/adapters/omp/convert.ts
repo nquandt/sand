@@ -299,6 +299,8 @@ export class OmpRpcUiConverter {
   private nativeJson = "";
   private plan: AnswerPlan | null = null;
   private autoReplies: Json[] = [];
+  /** E8a: the next exit of the process is a park: the requests that stay open (see `park`). */
+  private parking: string[] | null = null;
 
   /** The prompt ID of the active turn, or null. */
   get activePromptId(): string | null {
@@ -438,14 +440,49 @@ export class OmpRpcUiConverter {
   }
 
   /**
+   * E8a (docs/elicitation.md, section 3.5): the next exit of the omp process is a park, not a failure. The converter
+   * then sends `turn.parked` in place of the end event, keeps the requests and the tool calls open (in the log), and
+   * sends no `runtime.exited`. Throws when no turn runs or a request is not open: the caller does not stop omp then.
+   */
+  park(requestIds: string[]): void {
+    if (!this.turn) throw new Error("no turn runs");
+    const missing = requestIds.filter((id) => !this.requests.has(id));
+    if (!requestIds.length || missing.length) throw new Error(`the requests ${missing.join(", ") || "(none)"} are not open`);
+    // The one exception to "no running tool": the tool calls of these requests. Any other running call refuses the park.
+    const linked = new Set(requestIds.map((id) => this.requests.get(id)?.request.toolCallItemId));
+    const busy = [...this.tools.entries()].filter(([id, tool]) => tool.open && !linked.has(id)).map(([id]) => id);
+    if (busy.length) throw new Error(`the tool calls ${busy.join(", ")} still run`);
+    this.parking = [...requestIds];
+  }
+
+  /** E8a: the park did not happen (its checkpoint failed): the next exit of omp is a failure again. */
+  cancelPark(): void {
+    this.parking = null;
+  }
+
+  /**
    * The omp process stopped. Close the open turn with exactly one end event, fail the prompts that did not start,
-   * and stop the subagents and background jobs of the process. Then send `runtime.exited`.
+   * and stop the subagents and background jobs of the process. Then send `runtime.exited`. After `park`: `turn.parked`.
    */
   processExited(code: number | null, message?: string): AdapterEvent[] {
     return this.processExitedTagged(code, message).map((t) => t.event);
   }
 
   processExitedTagged(code: number | null, message?: string): TaggedEvent[] {
+    const parking = this.parking;
+    this.parking = null;
+    if (parking && this.turn) {
+      for (const [id, text] of this.texts) {
+        if (!text.closed) this.closeText(id, text.text);
+      }
+      // The tool calls of the requests stay `running` in the log: the answer resumes the work. The new process forgets them.
+      for (const tool of this.tools.values()) tool.open = false;
+      this.requests.clear();
+      this.emit({ type: "turn.parked", turnId: this.turn.turnId, requestIds: parking });
+      this.turn = null;
+      this.pendingSteers = [];
+      return this.flush();
+    }
     const reason = message ?? `omp stopped with the exit code ${code}`;
     if (this.turn) {
       if (this.turn.interrupted) this.endTurn({ type: "turn.canceled", turnId: this.turn.turnId }, "canceled");

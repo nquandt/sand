@@ -70,6 +70,11 @@ export class FakeBridge {
   superseded = false;
   /** More fields of `hello` (for example bridgeVersion and image). */
   helloExtra: Record<string, unknown> = {};
+  /** E8a: the prompt of the last `prompt.start` or `prompt.resume` (a park stops its turn). */
+  activePrompt: string | undefined;
+  /** E8a: the park waits for this promise, then refuses with this error when it is set (no `turn.parked`). */
+  parkGate: Promise<void> | undefined;
+  parkRefusal: string | undefined;
   /** True: `shutdown` stops the bridge after the result, as sand-bridge does. */
   stopOnShutdown = false;
   private abort: AbortController | undefined;
@@ -197,17 +202,21 @@ export class FakeBridge {
 
   private async handle(message: BridgeDown): Promise<void> {
     switch (message.type) {
-      case "prompt.start": {
-        if (this.known.has(message.promptId)) {
+      case "prompt.start":
+      case "prompt.resume": {
+        // E8a: a continuation runs one time for each command ID, with the ID of a known prompt.
+        const key = message.type === "prompt.resume" ? `resume:${message.commandId}` : message.promptId;
+        if (this.known.has(key)) {
           await this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
           return;
         }
-        this.known.add(message.promptId);
+        this.known.add(key);
+        this.activePrompt = message.promptId;
         if (this.manual) {
           await this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
           return;
         }
-        const turnId = `turn_${message.promptId}`;
+        const turnId = message.type === "prompt.resume" ? `turn_${message.commandId}` : `turn_${message.promptId}`;
         await this.emit([{ type: "turn.started", turnId, origin: "prompt", promptId: message.promptId }], message.promptId);
         const events = (await this.script({ promptId: message.promptId, content: message.content }, this)) ?? [];
         if (events.length) await this.emit(events, message.promptId);
@@ -217,6 +226,16 @@ export class FakeBridge {
         await this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
         return;
       }
+      case "park":
+        // E8a: as sand-bridge: the checkpoint (not here), then the stop of the harness with `turn.parked`.
+        if (this.parkGate) await this.parkGate;
+        if (this.parkRefusal) {
+          await this.post([{ type: "command.result", commandId: message.commandId, ok: false, error: this.parkRefusal }]);
+          return;
+        }
+        await this.emit([{ type: "turn.parked", turnId: `turn_${this.activePrompt}`, requestIds: message.requestIds }], this.activePrompt);
+        await this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
+        return;
       case "configure":
         // As the OMP adapter, the result is the harness answer. The tests can refuse an approval-mode change.
         this.configured.push(message);

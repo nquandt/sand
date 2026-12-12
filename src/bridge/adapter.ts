@@ -48,4 +48,10 @@ export interface ChatAdapter {
   stop(): Promise<void>;
   /** The files and folders of the native session now, as absolute paths. The native mirror copies them. */
   nativeFiles?(): string[];
+  /**
+   * E8a (docs/elicitation.md, section 3.5): park the turn that waits for these requests. Check that the turn waits for
+   * them, run `save` (the checkpoint), then stop the harness: the adapter sends `turn.parked`, and the requests stay
+   * open. A failure before the stop leaves the harness as it was. An adapter without it cannot park.
+   */
+  park?(requestIds: string[], save: () => Promise<void>): Promise<void>;
 }

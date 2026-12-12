@@ -4471,6 +4471,13 @@ export class ControlPlane {
         }
         return this.recreateSandbox(caller, user, sandboxId, origin, harness, progress);
       },
+      // E8a: the stop after a park (the disk stays). The same rule as `startSandbox` for a service.
+      stopSandbox: async (sandboxId) => {
+        if (caller.kind === "service" && (await this.store.getSandbox(user.id, sandboxId))?.via !== caller.service.appId) {
+          throw new HttpError(404, "not_found", "no such sandbox");
+        }
+        await this.changeState(caller, user, sandboxId, "stop", null);
+      },
     };
   }
 

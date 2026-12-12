@@ -31,6 +31,11 @@ For `sand answer`, use `allow`, `allow-session`, or `deny [--message <text>]` fo
 
 The wait JSON for a request has `status: "needs_input"`, `promptStatus`, `parked`, and `requests`. Each request includes its ID, kind, title, questions or form, and an `answer` command.
 
+`parked: true` means the owner parked the session while it waited for questions (`POST /v1/sessions/<id>/park`,
+[elicitation.md](elicitation.md), section 3.5): the harness stopped and the cloud sandbox stopped, but the prompt stays
+`running` (`processing`) and the requests stay open. Answer as usual: the answer starts the sandbox, and a new omp
+process continues the prompt with the answer. The resume takes the start time of the sandbox (minutes).
+
 The questions of the agent follow the question route of the chat session ([elicitation.md](elicitation.md), section
 3.4). `sand new --prompt` and a `sand send` that makes the session set `parent`: you (the caller) get them first with
 exit code 4 of `sand wait`, and the owner may also answer. A request that is still open after 30 minutes escalates to

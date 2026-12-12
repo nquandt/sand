@@ -45,16 +45,19 @@ it a page is as before.
 
 ## The deploy
 
-The usual command. The changed bridge inputs (the E2 request contract and the E6 harness settings with the route
-`off`) produce base image recipe 37. A sandbox on an older image keeps the `ask` tool of omp with the route `off`
-(its bridge does not ask for the harness settings) until it gets the new image.
+The usual command. The changed bridge inputs (the E2 request contract, the E6 harness settings with the route `off`,
+and the E8a `park` and `prompt.resume` commands) produce base image recipe 38 (recipes 36 and 37 were not released).
+A sandbox on an older image keeps the `ask` tool of omp with the route `off` (its bridge does not ask for the harness
+settings) and cannot be parked (its bridge has no feature `park`: `409 park_unsupported`) until it gets the new image
+(`sand roll`). A new bridge with an older control plane works as before: the older `hello` schema drops `features`.
 
 ## After the deploy
 
 The control plane adds, at startup, the nullable columns `requests.delivered_at`, `requests.escalate_at`,
-`requests.escalated_at`, `service_events.request_id` and `service_events.request_kind`, and the table
-`session_questions`. No operator action is needed. The escalate timer starts with the control plane (the due times
-are in the database).
+`requests.escalated_at`, `service_events.request_id` and `service_events.request_kind`, and the tables
+`session_questions` and `session_parks` (E8a). No operator action is needed. The escalate timer starts with the
+control plane (the due times are in the database). Nothing parks by itself: E8a parks only on
+`POST /v1/sessions/<id>/park` of the owner.
 
 The main control-plane store adds the `notifications` outbox table (including its unique dedupe key and retry state); it
 is additive. Personal webhook URLs use the existing sealed `credentials` table with provider `notify:teams`; no URL is
@@ -68,6 +71,9 @@ Sand injects it as the `SAND_NOTIFY_TEAMS_URL` secret reference. Its host must p
 - `GET /v1/version` gives the new version.
 - E6: `PATCH /v1/sessions/<id>` with `{"questions": {"route": "off"}}` on a test session gives `questions.route: "off"`
   in the answer; a new omp start in its sandbox has no `ask` tool.
+- E8a (a cloud sandbox on recipe 38): `sand new --prompt "ask me which database to use, with the ask tool"`, then
+  `POST /v1/sessions/<id>/park` gives `parked: true`; the sandbox stops; `sand answer` starts it, and `sand wait`
+  returns the result of the prompt.
 - R-7 (when the host has the mode `app`): `POST /v1/sessions` of the host with `x-sand-on-behalf-of`, `x-via:
   service:<origin>` and a `policy` with `git` and `repositories` gets `201` with `viaChain` when the person granted the
   origin and has a model login; `403 grant_required` without the grant.
@@ -87,6 +93,10 @@ start of omp (an older bridge asks for no settings; a newer bridge gets 404 and 
 E7: the additive `notifications` table and the sealed `credentials` row remain; 0.32.0 does not read or send them.
 The deployment environment variable has no effect after rollback. Remove the personal webhook through a newer Sand
 control plane before rollback if the secret should also be deleted.
+
+E8a: the table `session_parks` stays; 0.32.0 does not read it. A session that is parked at the rollback has a
+processing prompt and no bridge: 0.32.0 interrupts it after 5 minutes (`bridge_lost`), and its sandbox stays stopped.
+Answer or interrupt parked sessions before a rollback.
 
 R-7: the column `sessions.via_chain` (added at the start) stays; 0.32.0 does not read it and refuses
 `x-sand-on-behalf-of` from a host: the person-owned sessions of a host stop (their bridges are refused). Stop such

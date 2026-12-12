@@ -5,10 +5,13 @@
  * - The bridge sends its messages in batches: POST `/bridge/v1/sessions/{id}/events`. One POST at a time, in sequence.
  * - Each durable event goes into the spool first. After a new connection, the bridge sends `hello` and then the spool.
  * - A `prompt.start` with a known prompt ID gets `ok` and does nothing (the control plane sends the prompt in progress again).
+ * - E8a: `park` checkpoints and stops the harness of a turn that waits for answers; `prompt.resume` runs its continuation
+ *   once for each command ID (docs/elicitation.md, section 3.5).
  * - 401, 403, 404, 410: the bridge stops. A 409 is transient; a superseded stream gets an explicit `superseded` frame and stops cleanly.
  * - The durable event spool holds at most 64 MiB of unacknowledged events; a full spool stops the bridge and harness.
  */
 import type { BridgeDown, BridgeUp, NativeHandle, RestorePlan } from "../contract/session.ts";
+import { BRIDGE_FEATURE_PARK } from "../contract/types.ts";
 import type { AdapterSink, ChatAdapter, Draft, TaggedEvent } from "./adapter.ts";
 import { writeBody } from "./restore.ts";
 import type { Spool, SpoolEntry } from "./spool.ts";
@@ -73,6 +76,8 @@ export class Bridge implements AdapterSink {
   private sentSeq = 0;
   private connected = false;
   private posting = false;
+  /** The waiters for the end of the POST that runs now (`drain`). */
+  private readonly posted: (() => void)[] = [];
   private abort: AbortController | null = null;
   private stopped = false;
   private work: Promise<unknown> = Promise.resolve();
@@ -118,6 +123,10 @@ export class Bridge implements AdapterSink {
         this.turnActive = false;
         this.runningTools.clear();
         turnEnded = true;
+      } else if (event.type === "turn.parked") {
+        // E8a: the park took its checkpoint before the stop; the next turn is the continuation.
+        this.turnActive = false;
+        this.runningTools.clear();
       } else if (event.type === "item.upsert" && event.item.kind === "tool_call") {
         if (event.item.status === "running") this.runningTools.add(event.item.id);
         else this.runningTools.delete(event.item.id);
@@ -434,6 +443,8 @@ export class Bridge implements AdapterSink {
       ...(repos.length > 0 ? { repos } : {}),
       ...(this.options.bridgeVersion ? { bridgeVersion: this.options.bridgeVersion } : {}),
       ...(this.options.image ? { image: this.options.image } : {}),
+      // E8a: a park needs the checkpoint of the workspace (docs/elicitation.md, section 3.5).
+      ...(this.adapter.park && this.options.checkpointer ? { features: [BRIDGE_FEATURE_PARK] } : {}),
       resumeFromBridgeSeq: spool.acked,
     });
     this.connected = true;
@@ -480,9 +491,26 @@ export class Bridge implements AdapterSink {
       }
     } finally {
       this.posting = false;
+      for (const resolve of this.posted.splice(0)) resolve();
     }
     // A message can come while the last POST runs.
     if (this.connected && (this.outbox.length || this.options.spool.entries.some((e) => e.bridgeSeq > this.sentSeq))) void this.pump();
+  }
+
+  /**
+   * Send the outbox before the bridge stops: also after the POST that runs now (`pump` returns at once then). E8a: the
+   * control plane sends `shutdown` while the POST with the result of `park` still runs, and waits for this result.
+   */
+  private async drain(): Promise<void> {
+    for (let attempt = 0; attempt < 3 && this.connected && (this.posting || this.outbox.length); attempt++) {
+      if (!this.posting) {
+        await this.pump();
+        continue;
+      }
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.posted.push(resolve);
+      await promise;
+    }
   }
 
   private result(commandId: string, ok: boolean, error?: string): void {
@@ -507,15 +535,29 @@ export class Bridge implements AdapterSink {
     const spool = this.options.spool;
     switch (message.type) {
       case "prompt.start":
-      case "prompt.steer": {
-        if (spool.knows(message.promptId)) return this.result(message.commandId, true);
-        spool.remember(message.promptId);
+      case "prompt.steer":
+      case "prompt.resume": {
+        // E8a: the continuation has the ID of a prompt that the bridge knows; its command ID runs one time.
+        const key = message.type === "prompt.resume" ? `resume:${message.commandId}` : message.promptId;
+        if (spool.knows(key)) return this.result(message.commandId, true);
+        spool.remember(key);
+        // A later `prompt.start` of the parked prompt (a new spool after a restore) must not run its first text again.
+        if (key !== message.promptId) spool.remember(message.promptId);
         // After a restore, the first prompt tells the agent what changed (docs/session-state.md, section 5).
         const note = spool.restore.note;
         const text = note ? `${note}\n\n${message.content}` : message.content;
         await this.adapter.prompt({ commandId: message.commandId, promptId: message.promptId, text, delivery: message.type === "prompt.steer" ? "steer" : "queue" });
         if (note) spool.takeRestoreNote();
         spool.process = this.adapter.processNumber;
+        return this.result(message.commandId, true);
+      }
+      case "park": {
+        const checkpointer = this.options.checkpointer;
+        if (!this.adapter.park || !checkpointer?.enabled) return this.result(message.commandId, false, "this bridge cannot park");
+        // The one exception to "no running tool": the tool calls of the requests wait for the answers.
+        await this.adapter.park(message.requestIds, async () => {
+          if (!(await this.checkpoint("park"))) throw new Error("the control plane keeps no session files");
+        });
         return this.result(message.commandId, true);
       }
       case "turn.interrupt":
@@ -536,7 +578,7 @@ export class Bridge implements AdapterSink {
         this.log(`shutdown: ${message.reason}`);
         await this.adapter.stop();
         this.result(message.commandId, true);
-        await this.pump();
+        await this.drain();
         this.stop();
         return;
       default:

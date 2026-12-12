@@ -159,6 +159,44 @@ const escalateAtOf = (row: QuestionsRow | undefined, openedAt: string): string |
     ? new Date(Date.parse(openedAt) + num(row.escalate_after_seconds) * 1000).toISOString()
     : null;
 
+/** E8a: a parked session (`session_parks`, docs/elicitation.md, section 3.5). */
+interface ParkRow {
+  session_id: string;
+  prompt_id: string;
+  request_ids: string;
+  checkpoint_id: string | null;
+  process: number | null;
+  resume_command_id: string;
+  at: string;
+}
+
+/** E8a: the park of a session as the control plane uses it. */
+export interface SessionPark {
+  promptId: string;
+  requestIds: string[];
+  checkpointId: string | null;
+  process: number | null;
+  /** The command ID of the continuation (`prompt.resume`): the bridge runs it one time. */
+  resumeCommandId: string;
+  at: string;
+}
+
+const toPark = (row: ParkRow): SessionPark => ({
+  promptId: row.prompt_id, requestIds: JSON.parse(row.request_ids) as string[], checkpointId: row.checkpoint_id,
+  process: row.process === null ? null : num(row.process), resumeCommandId: row.resume_command_id, at: row.at,
+});
+
+/** E8a: the reason of the end of a parked prompt by an interrupt (the feed has no error code for it). */
+export const PARKED_INTERRUPT = "parked";
+
+/** E8a: the text of the tool call of a parked request after the park ends. */
+const PARKED_TOOL_ERROR = "The sandbox was parked while this call waited for an answer. The answer went to the agent in a new message.";
+
+/** E8a: the events that start or end a park, or that a parked session ignores (`runtime.exited`). */
+const PARK_EVENTS: Record<string, true> = {
+  "turn.parked": true, "turn.started": true, "turn.completed": true, "turn.failed": true, "turn.canceled": true, "runtime.exited": true,
+};
+
 /** S5: the answer of the count of one model request of a session (`countModelTurn`). */
 export type ModelTurn =
   /** The request may go: the session has no limits, or it is under them (and the request is counted). */
@@ -345,6 +383,7 @@ const toSession = (
   limits?: LimitsRow,
   policy?: PolicyRow,
   questions?: QuestionsRow,
+  park?: ParkRow,
 ): Session => ({
   id: row.id,
   projectId: row.project_id,
@@ -376,6 +415,7 @@ const toSession = (
   ...toLimits(limits),
   policy: toPolicy(policy),
   questions: toQuestions(questions, row),
+  parked: park ? { at: park.at, promptId: park.prompt_id } : null,
 });
 
 const toEvent = (row: EventRow): SessionEvent => ({
@@ -528,13 +568,13 @@ export class SessionStore {
        WHERE s.id = ?`,
       userId, id,
     );
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id)) : null;
   }
 
   /** The session with no access check. Only for the bridge path, which has its own token check. */
   async sessionById(id: string): Promise<Session | null> {
     const row = await this.db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id)) : null;
   }
 
   /**
@@ -582,8 +622,13 @@ export class SessionStore {
     return this.rowsBySession<QuestionsRow>("session_questions", ids);
   }
 
+  /** E8a: the park rows of sessions. A session that is not parked is not in the map. */
+  private parksOf(ids: string[]): Promise<Map<string, ParkRow>> {
+    return this.rowsBySession<ParkRow>("session_parks", ids);
+  }
+
   /** The rows of a table keyed by `session_id`, for many sessions, in chunks of 200. */
-  private async rowsBySession<T extends { session_id: string }>(table: "session_limits" | "session_questions", ids: string[]): Promise<Map<string, T>> {
+  private async rowsBySession<T extends { session_id: string }>(table: "session_limits" | "session_questions" | "session_parks", ids: string[]): Promise<Map<string, T>> {
     const out = new Map<string, T>();
     for (let start = 0; start < ids.length; start += 200) {
       const chunk = ids.slice(start, start + 200);
@@ -681,7 +726,8 @@ export class SessionStore {
     const limits = await this.limitsOf(rows.map((row) => row.id));
     const policies = await this.policiesOf(rows);
     const questions = await this.questionsOf(rows.map((row) => row.id));
-    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id), questions.get(row.id)));
+    const parks = await this.parksOf(rows.map((row) => row.id));
+    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id), questions.get(row.id), parks.get(row.id)));
   }
 
   /**
@@ -1167,6 +1213,10 @@ export class SessionStore {
         sessionId, seq, event.id, event.type, event.itemId, event.promptId, event.actor, JSON.stringify(data), at, input.bridgeSeq ?? null,
       );
       stored.push(event);
+      // E8a: a parked session keeps its prompt and requests while the harness is away; the park ends with the
+      // continuation (`turn.started`) or with the end of the prompt.
+      const park = Object.hasOwn(PARK_EVENTS, event.type) ? await tx.get<ParkRow>("SELECT * FROM session_parks WHERE session_id = ?", sessionId) : undefined;
+      if (park && event.type === "runtime.exited") continue;
       const needsActivePrompt = event.type === "runtime.exited" || event.type === "turn.completed" || event.type === "turn.failed" || event.type === "turn.canceled";
       const eventPromptId = event.promptId ?? (needsActivePrompt
         ? (await tx.get<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId))?.id ?? null
@@ -1177,6 +1227,8 @@ export class SessionStore {
         });
       }
       await this.writePromptServiceEvent(tx, event, data, eventPromptId);
+      if (event.type === "turn.parked" && !park) queue.splice(index + 1, 0, ...(await this.parkIn(tx, event, data)));
+      else if (park && event.type !== "turn.parked") queue.splice(index + 1, 0, ...(await this.endParkIn(tx, park)));
       const derived = await this.derivedNotice(tx, event, lastTurnEnd);
       if (derived) queue.splice(index + 1, 0, derived);
       if (TURN_END.has(event.type)) lastTurnEnd = seq;
@@ -1185,6 +1237,53 @@ export class SessionStore {
     await tx.run("UPDATE sessions SET last_seq = ?, last_turn_end_seq = ?, updated_at = ? WHERE id = ?", seq, lastTurnEnd, this.now(), sessionId);
     await this.settle(tx, sessionId, status);
     return stored;
+  }
+
+  /**
+   * E8a: `turn.parked` of the bridge (docs/elicitation.md, section 3.5): record the park of the processing prompt (the
+   * last checkpoint is the checkpoint of the park: the bridge stores it before it stops the harness), write the feed
+   * row `session.parked`, and return the control event `session.parked`. No processing prompt: no park.
+   */
+  private async parkIn(tx: Tx, event: SessionEvent, data: Record<string, unknown>): Promise<NewEvent[]> {
+    const { sessionId } = event;
+    const prompt = await tx.get<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId);
+    if (!prompt) return [];
+    const requestIds = Array.isArray(data.requestIds) ? data.requestIds.map(String) : [];
+    const checkpoint = await tx.get<{ id: string }>("SELECT id FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, id DESC LIMIT 1", sessionId);
+    const hello = await tx.get<{ data: string }>("SELECT data FROM events WHERE session_id = ? AND type = 'bridge.connected' ORDER BY seq DESC LIMIT 1", sessionId);
+    const process = hello ? (JSON.parse(hello.data) as { process?: unknown }).process : undefined;
+    const parked = {
+      promptId: prompt.id, requestIds, checkpointId: checkpoint?.id ?? null, process: typeof process === "number" ? process : null,
+    };
+    await tx.run(
+      "INSERT INTO session_parks (session_id, prompt_id, request_ids, checkpoint_id, process, resume_command_id, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      sessionId, prompt.id, JSON.stringify(requestIds), parked.checkpointId, parked.process, newId("cmd_resume"), event.createdAt,
+    );
+    await this.writeServiceEvent(tx, sessionId, "session.parked", event.createdAt, { promptId: prompt.id, status: "paused" });
+    return [{ type: "session.parked", actor: "control", promptId: prompt.id, data: parked }];
+  }
+
+  /**
+   * E8a: the park ends (the continuation started, or the prompt ended). The tool calls of the parked requests still
+   * show `running` in the log (the harness that ran them stopped): they end as `canceled`, with the reason.
+   */
+  private async endParkIn(tx: Tx, park: ParkRow): Promise<NewEvent[]> {
+    const sessionId = park.session_id;
+    await tx.run("DELETE FROM session_parks WHERE session_id = ?", sessionId);
+    const requestIds = JSON.parse(park.request_ids) as string[];
+    if (!requestIds.length) return [];
+    const requests = await tx.all<{ payload: string }>(
+      `SELECT payload FROM requests WHERE session_id = ? AND id IN (${requestIds.map(() => "?").join(", ")})`, sessionId, ...requestIds,
+    );
+    const tools = [...new Set(requests.map((row) => (JSON.parse(row.payload) as AgentRequest).toolCallItemId).filter((id): id is string => !!id))];
+    if (!tools.length) return [];
+    const items = await tx.all<{ data: string }>(
+      `SELECT data FROM items WHERE session_id = ? AND item_id IN (${tools.map(() => "?").join(", ")})`, sessionId, ...tools,
+    );
+    return items
+      .map((row) => JSON.parse(row.data) as Item)
+      .filter((item) => item.kind === "tool_call" && item.status === "running")
+      .map((item) => ({ type: "item.upsert", actor: "control", promptId: park.prompt_id, data: { type: "item.upsert", item: { ...item, status: "canceled", error: PARKED_TOOL_ERROR } } }));
   }
 
   /**
@@ -1356,7 +1455,8 @@ export class SessionStore {
       if (!serviceEvent) return;
       if (next === "archived") {
         await this.writeServiceEvent(tx, sessionId, "session.deleted", this.now(), { status: next });
-      } else if (next === "paused" || next === "failed") {
+      } else if (next === "failed" || (next === "paused" && !(await tx.get("SELECT 1 FROM session_parks WHERE session_id = ?", sessionId)))) {
+        // E8a: a park writes `session.parked` (parkIn), not `session.stopped`.
         await this.writeServiceEvent(tx, sessionId, "session.stopped", this.now(), { status: next });
       }
     }
@@ -2035,20 +2135,53 @@ export class SessionStore {
     });
   }
 
-  /** The session IDs with a prompt that is still processing. */
+  /** The session IDs with a prompt that is still processing. E8a: not a parked session (no harness runs, by design). */
   async processingSessionIds(): Promise<string[]> {
-    const rows = await this.db.all<{ session_id: string }>("SELECT session_id FROM prompts WHERE status = 'processing'");
+    const rows = await this.db.all<{ session_id: string }>(
+      "SELECT session_id FROM prompts p WHERE status = 'processing' AND NOT EXISTS (SELECT 1 FROM session_parks k WHERE k.session_id = p.session_id)",
+    );
     return rows.map((row) => row.session_id);
   }
 
-  /** The owner/sandbox pairs with an active cloud session, even when the prompt is queued but not started. */
+  /** E8a: the park of a session, or null. */
+  async parkOf(sessionId: string): Promise<SessionPark | null> {
+    const row = await this.db.get<ParkRow>("SELECT * FROM session_parks WHERE session_id = ?", sessionId);
+    return row ? toPark(row) : null;
+  }
+
+  /**
+   * E8a: the requests of a park, in their order, with `via`: the service that answered (from `request.resolved`), or
+   * null for the owner or no answer.
+   */
+  async parkRequests(sessionId: string, requestIds: string[]): Promise<(OpenRequest & { via: string | null })[]> {
+    const requests = (await this.listRequests(sessionId)).filter((request) => requestIds.includes(request.id));
+    const resolved = await this.db.all<{ data: string }>("SELECT data FROM events WHERE session_id = ? AND type = 'request.resolved' ORDER BY seq", sessionId);
+    const via = new Map<string, string | null>();
+    for (const row of resolved) {
+      const data = JSON.parse(row.data) as { requestId?: unknown; via?: unknown };
+      if (typeof data.requestId === "string") via.set(data.requestId, typeof data.via === "string" ? data.via : null);
+    }
+    return requests.map((request) => ({ ...request, via: via.get(request.id) ?? null }));
+  }
+
+  /** E8a: the items that still run (`running` tool calls, subagents and background jobs), for the conditions of a park. */
+  async runningItems(sessionId: string): Promise<{ id: string; kind: string }[]> {
+    return this.db.all<{ id: string; kind: string }>(
+      `SELECT item_id AS id, kind FROM items WHERE session_id = ? AND kind IN ('tool_call', 'subagent', 'background_job')
+         AND json_extract(data, '$.status') = 'running' ORDER BY first_seq`,
+      sessionId,
+    );
+  }
+
+  /** The owner/sandbox pairs with an active cloud session, even when the prompt is queued but not started. E8a: not parked. */
   async activeCloudSandboxes(backend: string): Promise<{ userId: string; sandboxId: string }[]> {
     const rows = await this.db.all<{ owner_user_id: string; current_sandbox_id: string }>(
       `SELECT DISTINCT s.owner_user_id, s.current_sandbox_id FROM sessions s
        WHERE s.backend = ? AND s.mode = 'chat' AND s.current_sandbox_id IS NOT NULL
          AND (s.status = 'running' OR EXISTS (
            SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.status IN ('queued', 'processing')
-         ))`,
+         ))
+         AND NOT EXISTS (SELECT 1 FROM session_parks k WHERE k.session_id = s.id)`,
       backend,
     );
     return rows.map(({ owner_user_id, current_sandbox_id }) => ({ userId: owner_user_id, sandboxId: current_sandbox_id }));
@@ -2098,6 +2231,7 @@ export class SessionStore {
          AND (s.status = 'running' OR EXISTS (
            SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.status IN ('queued', 'processing')
          ))
+         AND NOT EXISTS (SELECT 1 FROM session_parks k WHERE k.session_id = s.id)
        ON CONFLICT (owner_user_id, sandbox_id) DO UPDATE SET last_keep_alive = excluded.last_keep_alive
        WHERE session_keepalives.last_keep_alive <= excluded.last_keep_alive - ?
        RETURNING sandbox_id`,

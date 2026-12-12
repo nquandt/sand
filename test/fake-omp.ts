@@ -5,6 +5,7 @@
  * - "tool": a bash tool call with an approval. "Approve" runs it; a different answer denies it.
  * - "slow": a bash tool call that runs until `abort`, or 5 seconds.
  * - "crash": the process stops with the exit code 3 in the turn.
+ * - "[sand] This sandbox was suspended" (the continuation of a park, E8a): one answer "continued: <the answer line>".
  * - else: one answer "done: <text>". With a model that is not the first model: "done: <text> [<provider>/<model>]".
  *
  * The models (0.9.3): `set_model` with a model ID that contains "rejected" fails, as omp fails for a model that it
@@ -80,6 +81,10 @@ async function prompt(id: string, text: string) {
     send({ type: "prompt_result", id, agentInvoked: true, status: "error", error, sessionSettled: true });
     send({ type: "session_settled" });
     return;
+  }
+  if (text.startsWith("[sand] This sandbox was suspended")) {
+    await say(`continued: ${text.split("\n")[1]}`);
+    return end(id, "completed");
   }
   if (text.includes("crash")) {
     await say("I start, then I stop.");

@@ -1,8 +1,8 @@
 # Elicitation: questions, answers, suspend and notifications (design)
 
-Status: E1, E2, E3, E4, E6 and E7 are built; E5 and E8 remain planned. E7's automated tests are built; the dev-tenant
-manual check needs an operator-owned Workflows webhook. The owner approved the features. This page is the design and the
-slice plan; section 4.1 lists where the build of E4 and E6 differs from it.
+Status: E1, E2, E3, E4, E6, E7 and E8a are built; E5 and E8b remain planned. E7's dev-tenant manual check needs an
+operator-owned Workflows webhook, and E8a's manual Azure run is not done. The owner approved the features. This page
+is the design and the slice plan; section 4.1 lists where the build of E4, E6 and E8a differs from it.
 
 Marks: **[code]** means read in the code of `origin/main` (`7c0ac09`, version 0.31.0), not run. **[omp]** means read
 in the bundled JavaScript of omp 18.22.2 (`/usr/local/bin/omp`, the version of the spike recording), not run.
@@ -549,24 +549,24 @@ Each slice ships alone, in this order. Each runs the tests of its files, then th
 | E1 | `cancel` closes the request | `convert.ts`: method `cancel` with `targetId` → `request.closed` (`canceled`) | Converter: a `select` of an open `ask` then `cancel` closes it; an unknown `targetId` makes nothing | built — `src/adapters/omp/convert.ts:943`; `test/convert-omp.test.ts:191` |
 | E2 | The answer path | `GET /v1/sessions/<id>/requests[?status=open]`; validation (`400 invalid_answer`); `requests.delivered_at` and the delivery of undelivered answers after `hello` of the same harness process | API: the validation table; an answer with no bridge reaches the same process after `hello` once; a new process does not get it (the request was canceled) | built — `src/control/sessions/api.ts:70,800`; `src/control/sessions/store.ts:1393,1418`; `src/control/sessions/schema.ts:102,184`; `test/session-api.test.ts:312,366,410` |
 | E3 | Wait returns (the fix of the incident) | `needsInput`, `parked`, `requests` and `until=input` on the prompt wait; `sand wait`, `sand send --wait`, `sand result` exit 4 and print the questions; `--through-input`; `sand requests`, `sand answer`; docs/turns.md, cli.md | `session-wait` with a fake API: a request opens → needs input; an old server (no field) → as today; CLI parse of each `sand answer` form; the long poll answers on `request.opened` | built — `src/control/sessions/api.ts:1403,1426,1455`; `src/contract/session.ts:474`; `src/client/session-wait.ts:110`; `src/cli/main.ts:1121,1201,1255,2555`; `test/session-wait.test.ts:243`; `test/cli-wait.test.ts:270`; `test/cli-requests.test.ts:21`; `docs/turns.md:13` |
-| E4 | Feed events | `request.opened`, `request.answered`, `request.canceled`, `request.escalated`, `session.parked`, fields `requestId`, `requestKind`, opt-in `include=requests` | Store: rows for a `via` session only; no text in a row; without `include` the page is as today | built — `src/contract/service.ts:168,180`; `src/control/sessions/store.ts:1158,1449`; `src/control/sessions/api.ts:994`; `src/control/sessions/schema.ts:203`; `test/service-callers.test.ts:1221`. `session.parked` is a reserved type: E8 writes it |
+| E4 | Feed events | `request.opened`, `request.answered`, `request.canceled`, `request.escalated`, `session.parked`, fields `requestId`, `requestKind`, opt-in `include=requests` | Store: rows for a `via` session only; no text in a row; without `include` the page is as today | built — `src/contract/service.ts:168,180`; `src/control/sessions/store.ts:1158,1449`; `src/control/sessions/api.ts:994`; `src/control/sessions/schema.ts:203`; `test/service-callers.test.ts:1221`. E8a writes `session.parked` (`src/control/sessions/store.ts:1246`) |
 | E5 | The HTML form as one request | `AgentRequest.form`, `fields` on the answer; the converter parse (`HTMLRewriter`), the plan for all fields, the mismatch and invalid-text guards | A new rpc-ui recording of omp 18.22.2 (radio, checkbox with "Other", text, textarea, cancel) in `docs/research`; converter tests on it; a mismatch opens a field request | planned — the form contract is present; converter parsing and replay are not |
 | E6 | Routing | `questions` setting and defaults; who may answer; escalate route, event, audit; the durable escalate timer; `off` (bridge harness route, overlay, appended prompt, the `ask` approval conflict); `--questions`, `sand escalate` | API: the answer matrix of 3.7; the timer survives a restart; bridge argv with `off`; a recording shows no `ask` tool with the overlay | built — `src/contract/session.ts:95,104,813`; `src/control/sessions/api.ts:192,214,537,576,589,1608,2038`; `src/control/sessions/store.ts:150,589,1542,1559,1568`; `src/control/sessions/schema.ts:158,194`; `src/bridge/omp.ts:26,158,310`; `src/bridge/bridge.ts:295`; `src/cli/main.ts:979,1282`; `test/session-limits.test.ts:401,437,472`; `test/service-callers.test.ts:1254`; `test/bridge.test.ts:262`; `docs/research/recording-omp-questions-off.md` |
 | E7 | Teams notifications | Config routes, CLI and web setting; sealed URL; outbox and sweep; Teams renderer; triggers; audit | Renderer: at most 28 KB, no webhook URL, a permission notice has no arguments; fake HTTP server: 429 retry honoring `Retry-After`, no retry on 400, dedupe and restart resume; manual: one real Workflows webhook in the dev tenant | built; dev-tenant manual check pending |
-| E8a | Park on demand | Bridge feature `park`, the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; an old bridge is never parked; manual on Azure: ask → park → answer → result | planned |
+| E8a | Park on demand | Bridge feature `park`, the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; an old bridge is never parked; manual on Azure: ask → park → answer → result | built — `src/contract/session.ts:160,493,584,616`; `src/contract/types.ts:218`; `src/adapters/omp/convert.ts:447,474`; `src/bridge/omp.ts:219`; `src/bridge/bridge.ts:447,504,554`; `src/control/sessions/schema.ts:164`; `src/control/sessions/store.ts:195,1231,1254,2045,2083`; `src/control/sessions/reducer.ts:23`; `src/control/sessions/api.ts:969,1671,1706,1740,1761,2560,2760`; `src/control/service.ts:4415`; `test/park.test.ts`. Manual Azure run: not done |
 | E8b | Automatic park | The `parkAfterSeconds` timer with the conditions of 3.5 | API with a fake clock: a running subagent, a background job, an open approval or a terminal blocks the park | planned |
 
 E3 can ship before E2's redelivery part if the incident needs it first: it reads the snapshot `requests` field, which
 exists.
 
-### 4.1 As built: E4 and E6
+### 4.1 As built: E4, E6 and E8a
 
-Deviations from section 3, decided while building:
+Deviations from section 3, decided while building E4 and E6:
 
 - **The parent.** There is no separate `questionsParent`: the setting is `questions: { route, escalateAfterSeconds,
   parent }` (table `session_questions`, one row for each chat session). `parent` is `user:<oid>`, `agent:<identity>`,
   or `service:<app ID>`; an agent host is recorded as `service:<host app ID>`, not with its actor (the actor is in
-  each event and audit row). `parkAfterSeconds` is not in the setting; E8 adds it.
+  each event and audit row). `parkAfterSeconds` is not in the setting; E8b adds it.
 - **The timer.** Not one row as `session_limits`, but a due time on each request (`requests.escalate_at`, set when the
   request opens and again when the setting changes), swept by the same durable timer as the session deadlines
   (`enforceLimits`, the next due time of the two, at most one hour ahead). A request escalates once
@@ -592,6 +592,56 @@ section 2 history: `cancel` closes the request (E1, `convert.ts:943`); the decis
 new lines: the feed has rows only for a session with `via` (`store.ts`, `writeServiceEvent`), the answer check of a
 service is `user.via && session.via !== user.via` (`api.ts:800`), and omp starts with `--approval-mode always-ask`
 after the bridge arguments (`src/bridge/omp.ts:132`).
+
+Deviations from section 3.5, decided while building E8a (park on demand; no `parkAfterSeconds` timer, that is E8b):
+
+- **Who parks.** Only the owner, with `POST /v1/sessions/<id>/park` and `{clientRequestId}` (`403` for a service, as
+  the route is a test aid). The audit row `session.park` has the owner as actor and `automatic: false`; E8b writes
+  `system:sand`. The answer: `{parked: true, promptId, requestIds, checkpointId}`; when every request got its answer
+  during the park, `{parked: false, resumed: true, …}` and the sandbox does not stop.
+- **The refusals** (`409`): `parked` (already), `park_unsupported` (no session files, not a cloud sandbox of the
+  control plane, or a bridge without the feature `park`), `no_bridge`, `not_waiting` (no running prompt with open
+  requests, or an open approval or choice), `busy` (a running item that no open question links to: another tool
+  call, a subagent, a background job), `park_failed` (the bridge did not send `turn.parked`; the turn goes on). The
+  terminal keep-alive is not checked: the owner decides; E8b must check it.
+- **The feature.** `hello.features: ["park"]` comes from a bridge whose adapter can park and that has a checkpointer
+  (`bridge.ts:447`). The constant is in `src/contract/types.ts`, not `session.ts`: the bridge of the image is built
+  with no `zod` (`test/base-recipe.test.ts`, `importClosure`).
+- **The checkpoint and the stop.** The bridge does not change its checkpoint timer: `park` calls the checkpointer
+  directly (it syncs the mirror first, `checkpoint.ts:164`). The omp adapter checks the turn twice (before and after
+  the checkpoint) and stops omp; a failed checkpoint leaves omp running and the turn goes on. The converter, not the
+  bridge, refuses a running tool call that no parked request links to.
+- **The result has no checkpoint ID** (the `command.result` message has no data). The store takes the newest
+  checkpoint of the session when it applies `turn.parked` (the bridge commits it before), and the harness process
+  from the last `bridge.connected`. It writes the row `session_parks` and the event `session.parked` in the same
+  transaction as `turn.parked`, not after the result.
+- **Status `paused`.** `turn.parked` sets `paused` (`reducer.ts:23`); the attention stays `input` (open requests).
+  The store ignores `runtime.exited` while parked, and a new harness process does not interrupt the parked prompt
+  (`api.ts`, `bridgeUp` and `afterHello`). The store `settle` writes no feed row `session.stopped` for the status
+  `paused` of a park: the feed row is `session.parked` (`store.ts:1246`).
+- **The end of the park.** `session_parks` loses its row at the `turn.started` of the continuation or at the end of
+  the prompt; then the `ask` tool calls that still show `running` end as `canceled` with the reason "parked". The
+  bridge remembers the command ID of `prompt.resume` (`resume:<commandId>` in the spool) and the prompt ID, thus a
+  later `prompt.start` of the same prompt does not run the first text again.
+- **The answer while parked** is stored, never delivered (`delivered: false`, `parked: true` in the answer). When the
+  last request of the park has its answer, the control plane sends `prompt.resume` to a connected bridge, else
+  wakes the sandbox (`wakeSandbox`, the `wake`/`revive` of the prompt path); the `hello` of the new bridge then sends
+  `prompt.resume` (`api.ts:2560`). With no cloud start possible, a notice says `sand start`. A new prompt for a parked
+  session waits in the queue and does not wake the sandbox.
+- **Interrupt** of a parked prompt cancels the prompt (reason `parked`) and its requests, and ends the park; it does
+  not wake the sandbox. A move (`releaseSandbox`) keeps a parked session parked: its checkpoint is the park's.
+- **The continuation text** names the question by its header or text for a `select` or `questions` request (a list
+  when it has more than one choice) and uses the field names for a form; "the caller" when a service answered.
+- **A bridge fix.** The control plane sends `shutdown` while the POST with the result of `park` still runs. Before,
+  `shutdown` called `pump`, which returns at once while a POST runs, then stopped the bridge: the result of
+  `shutdown` was lost and the control plane waited 30 s. `shutdown` now drains the outbox (`bridge.ts:504`).
+
+The `file:line` claims of sections 2.5 and 3.5 hold at `7c0ac09` and moved since. At `de6fb06` (before E8a): the
+Docker suspend is `src/backends/docker.ts:579`; the keep-alive sweep `api.ts:719` (`activeCloudSandboxes`,
+`store.ts:1951`); the bridge recovery `api.ts:662` (`processingSessionIds`, `store.ts:1945`); the checkpoint timer
+`bridge.ts:199` (`runningTools.size > 0`); the known prompt check `bridge.ts:511` and the restore note `:514`; the
+unknown command `bridge.ts:542` (`default`); `wake` and `revive` of the prompt path `api.ts:1534-1535`. The
+`keep-alive.ts:2` interval (4 minutes) and the Azure auto suspend (`azure.ts:174`, 900 s, `Memory`) hold.
 
 ## 5. Open questions
 
