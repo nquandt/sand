@@ -123,6 +123,12 @@ export interface RulesRecord {
    * before, which hold the sandbox token itself, or the rules of a local proxy.
    */
   expiresAt?: string;
+  /**
+   * The egress tickets of the rules before these on the same placement and generation, which a change of the rules
+   * (not a fresh token) replaced; the newest first, at most EGRESS_REPLACED_MAX (src/control/egress-ticket.ts, "The
+   * swap"). Each holds until `until` (ISO time) as the caller of `hash` above. Not there: none.
+   */
+  replaced?: { hash: string; shape: string; until: string }[];
 }
 
 /** A placement on the cloud backend of the control plane. */

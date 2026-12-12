@@ -152,16 +152,16 @@ The ticket is `sbe_` and a value sealed with the seal key of the deployment (AES
 The control plane accepts the ticket only on the paths of the rules: `/gateway`, `/git`, `/bridge`, `/relay`, `/docker` (each with its sub paths),
 `GET /identity/token`, `/azure/forward` and `/feeds/forward`. It refuses it with `401` on `/v1` (also `GET /v1/me`), on each path that makes a token,
 after its end, when the placement or its generation of the sandbox is not the one of the ticket, when the token record `t` is revoked or is not the
-one of the rules now, and when a byte of it is changed. A valid ticket is the same caller as the sandbox token: the same owner, sandbox, identity and grants.
-It never makes a child token.
+one of the rules now (after the grace of a rule change, below), and when a byte of it is changed. A valid ticket is the same caller as the sandbox token:
+the same owner, sandbox, identity and grants. It never makes a child token.
 
 Why 8 hours: a copy of a ticket (for example from the output of `aca sandbox list -o json` in a log) is of use for at most 8 hours, and only on the
 paths of the rules, while each running sandbox needs only 4 rule changes a day. A shorter end gives more rule changes (each one is a write of the
 policy and 4 seconds of wait); a longer end keeps a copy of use for longer.
 
 The renewal: every 60 seconds the writer of the control plane looks for the running cloud sandboxes whose ticket ends in 2 hours or less (thus at
-about 6 hours), at most 10 at a time, and sets their rules again with a new ticket through the usual rule change below (the old token record is revoked
-4 seconds later). A failed change is tried again after 2 minutes. A token request of the sandbox (`sand agent`, `sand send`) also renews a ticket that is due.
+about 6 hours), at most 10 at a time, and sets their rules again with a new ticket through the usual rule change below (the old ticket holds for the
+grace of the change). A failed change is tried again after 2 minutes. A token request of the sandbox (`sand agent`, `sand send`) also renews a ticket that is due.
 A stopped or held sandbox gets no renewal: its ticket ends. Its start (`sand start`, a resume) sets the rules with a fresh ticket before the sandbox runs.
 The Docker host of a grant gets its relay rules again with the agent sandbox (docs/docker-design.md).
 
@@ -185,9 +185,21 @@ and the end of the ticket. It keeps only the hash of the token. A token request 
 
 In all other cases the policy and the token stay, and the answer comes at once.
 
-A change of the policy takes effect after about 1 to 3 seconds. The control plane waits 4 seconds after the change.
-Then it revokes the token that was in the policy before. Thus only one token in the policy of a sandbox is valid, apart from these 4 seconds.
-A request that started with the old token before the change can fail.
+A change of the policy takes effect after about 1 to 3 seconds, and Azure cannot say when; under load it can take longer. The control plane waits 4
+seconds after the change, then records the new rules and revokes the token record of the old ones. Until Azure applies the new policy, its egress still
+adds the old ticket. Thus the old ticket holds for a grace of 10 minutes after a change of the rules on the same placement and generation
+(`EGRESS_GRACE_MS`, `RulesRecord.replaced`; at most the last 4 such tickets): it is then the caller of the new token record, with the same paths. It
+gives nothing that the new ticket does not give, and a reader of the old policy can read the new one.
+After the grace the old ticket gets `401` with the code `egress_ticket_replaced`: the policy is late, and a client may try again (the bridge connects
+again with its spool, for at most its reconnect window of 15 minutes; docs/ui-architecture.md, section 7). Every other refusal is `401 unauthenticated`.
+There is no grace after a fresh token (`sand agent <name> --new-token`), a revoke, a removal of the placement or a new placement or generation:
+the old ticket stops at once with `unauthenticated`, also one in its grace, because the grace ticket is the caller of the current record.
+
+The rule changes of a running sandbox, and so the moments of a swap: the first Docker request (a relay grant starts: the relay rules come), the end of
+the last grant (the Docker host stopped after `SAND_DOCKER_HOST_IDLE_MINUTES`, 30 by default, with no Docker use, or the sandbox stops), the renewal at
+about 6 hours, a change of the feeds or of the address of the control plane, and once the upgrade from the rules of 0.31.0 (the sandbox token of such a
+policy gets no grace). The rules of a Docker host revoke no record: its feed ticket and its relay grant tokens hold until their end.
+
 The removal of a placement (for example `sand move` to Docker) revokes the token of its policy also.
 `sand delete` revokes all tokens of the sandbox and of its children.
 

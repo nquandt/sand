@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { dockerHostSettings, GRANT_ID, RELAY_ALLOW_SET, RELAY_DIAL_PORT as CONTROL_RELAY_DIAL_PORT, RELAY_LISTEN_START, type DockerHostSettings } from "../src/control/docker-host.ts";
 import { AzureApiError } from "../src/backends/azure-api.ts";
 import { toAzureRule } from "../src/backends/azure.ts";
+import { EGRESS_TICKET_REPLACED } from "../src/contract/types.ts";
+import { EGRESS_GRACE_MS } from "../src/control/egress-ticket.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { listen } from "../src/control/listen.ts";
 import { checkRelayToken, relayGrantToken } from "../src/control/relay-token.ts";
@@ -576,10 +578,11 @@ describe("POST /docker/v1/connect and /docker/v1/use, relay mode", () => {
     const { id, token: first } = await plane.make("rl-use");
     const grant = (await plane.api(first, "POST", "/docker/v1/connect", { endpoint: ID_A })).body.grant;
     expect(grant).toMatch(GRANT_ID);
-    // The first grant changed the rules (the relay rules): the egress proxy now adds a new sandbox token.
+    // The first grant changed the rules (the relay rules): the egress proxy now adds a new ticket. The policy can still
+    // send the ticket before for the grace of the change (src/control/egress-ticket.ts, "The swap"): it is the same caller.
     const token = await plane.tokenOf(id);
     expect(token).not.toBe(first);
-    expect((await plane.api(first, "POST", "/docker/v1/use", { grant })).status).toBe(401);
+    expect(await plane.api(first, "POST", "/docker/v1/use", { grant })).toEqual({ status: 200, body: { running: true } });
     expect(await plane.api(token, "POST", "/docker/v1/use", { grant })).toEqual({ status: 200, body: { running: true } });
     expect((await plane.api(token, "POST", "/docker/v1/use", { grant: "docker:other" })).status).toBe(404);
     expect((await plane.api(token, "POST", "/docker/v1/use", { grant: `docker:${id}` })).status).toBe(404);
@@ -1036,6 +1039,36 @@ describe("the relay grant tokens end with the egress tickets and are renewed wit
     expect(await checkRelayToken(master, old, START + 8 * HOUR, false)).toBeNull();
     expect(await checkRelayToken(master, relayTokensIn(agent)[0]!, START + 8 * HOUR, false)).toBe("grant");
     expect(await plane.service.renewEgressTickets()).toEqual({ renewed: [], hosts: [] });
+  });
+
+  test("the trigger at 30 minutes: an idle Docker host stops, its grant ends, the agent rules change; the ticket before holds for the grace", async () => {
+    clock = START;
+    const { id } = await plane.make("gr-idle");
+    const grant = (await plane.api(await plane.tokenOf(id), "POST", "/docker/v1/connect", { endpoint: ID_A })).body.grant as string;
+    const during = await plane.tokenOf(id);
+    // An authenticated caller gets 400 for this body; a refused credential gets 401.
+    const status = async (ticket: string) => {
+      const answer = await plane.api(ticket, "POST", "/docker/v1/connect", { endpoint: "x" });
+      return answer.status === 401 ? `401 ${answer.body.error.code}` : answer.status;
+    };
+    // No Docker use for SAND_DOCKER_HOST_IDLE_MINUTES (30): the sweep stops the Docker host and ends its grant.
+    clock = START + 30 * 60_000;
+    await plane.service.sweepDockerHosts();
+    expect(await plane.store.getConnectionGrant(grant)).toMatchObject({ endReason: "docker host stopped" });
+    const after = await plane.tokenOf(id);
+    expect(after).not.toBe(during);
+    // Azure has not applied the new policy yet: its egress still sends the ticket with the relay rules.
+    expect(await status(during)).toBe(400);
+    expect(await status(after)).toBe(400);
+    // After the grace the old ticket gets the retry code, not `unauthenticated`.
+    clock += EGRESS_GRACE_MS;
+    expect(await status(during)).toBe(`401 ${EGRESS_TICKET_REPLACED}`);
+    expect(await status(after)).toBe(400);
+    // A revoke of the sandbox stops both at once, with `unauthenticated`.
+    clock = START + 30 * 60_000;
+    await plane.store.revokeSandbox("id-alice", id, new Date(clock).toISOString());
+    expect(await status(during)).toBe("401 unauthenticated");
+    expect(await status(after)).toBe("401 unauthenticated");
   });
 });
 

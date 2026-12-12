@@ -241,6 +241,8 @@ It starts the harness through an adapter, and it holds the connection to the con
 The transport: SSE and POST (see "The connection and credentials outside" below)
   Authorization: Bearer <sandbox token of this generation>
   401, 403, 404, 410: the bridge stops.  Other failures: try again after 2 s to 15 s.
+  Except 401 egress_ticket_replaced (the egress rules of the sandbox changed and its egress still sent the
+  ticket before them; docs/agent-identity.md): connect again, spool kept, for at most the reconnect window.
 
 bridge -> control plane
   hello          {harness, harnessVersion, capabilities, native?, resumeFromBridgeSeq}

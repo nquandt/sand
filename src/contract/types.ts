@@ -26,6 +26,14 @@ export const STATE_DIR = "/state";
 
 export const DEFAULT_IMAGE = "sand-base:latest";
 
+/**
+ * The error code of a `401` on a path of the egress rules (docs/agent-identity.md, "What the egress policy holds"): the
+ * egress ticket of the request is one that a change of the rules of its sandbox replaced (the same placement, no fresh
+ * token, no revoke), and the policy still sends it after the grace of the change. The rules apply soon: a client tries
+ * again. Every other `401` (`unauthenticated`) is final.
+ */
+export const EGRESS_TICKET_REPLACED = "egress_ticket_replaced";
+
 export interface ResourceLimits {
   cpus?: number;
   memoryMb?: number;
