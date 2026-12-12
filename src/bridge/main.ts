@@ -107,7 +107,11 @@ async function main(argv: string[]): Promise<number> {
   }
   // After the restore: the process number of a restored session counts after the process of the last bridge.
   const command = process.env.SAND_BRIDGE_OMP ? (JSON.parse(process.env.SAND_BRIDGE_OMP) as string[]) : ["omp"];
-  const adapter = new OmpChatAdapter(bridge, { command, args: positionals, cwd: values.cwd ?? process.cwd(), process: spool.process + 1 });
+  // E6: the question route of the session, before each start of omp (the route `off` removes the `ask` tool).
+  const adapter = new OmpChatAdapter(bridge, {
+    command, args: positionals, cwd: values.cwd ?? process.cwd(), process: spool.process + 1,
+    harnessSettings: () => bridge.getHarnessSettings(), stateDir: spool.folder,
+  });
   bridge.adapter = adapter;
   adapterRef = adapter;
   // The harness starts before the first prompt, thus the control plane gets the native session and the models early.

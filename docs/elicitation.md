@@ -1,6 +1,7 @@
 # Elicitation: questions, answers, suspend and notifications (design)
 
-Status: E1, E2 and E3 are built; E4-E8 remain planned. The owner approved the features. This page is the design and the slice plan.
+Status: E1, E2, E3, E4 and E6 are built; E5, E7 and E8 remain planned. The owner approved the features. This page is
+the design and the slice plan; section 4.1 lists where the build of E4 and E6 differs from it.
 
 Marks: **[code]** means read in the code of `origin/main` (`7c0ac09`, version 0.31.0), not run. **[omp]** means read
 in the bundled JavaScript of omp 18.22.2 (`/usr/local/bin/omp`, the version of the spike recording), not run.
@@ -527,15 +528,49 @@ Each slice ships alone, in this order. Each runs the tests of its files, then th
 | E1 | `cancel` closes the request | `convert.ts`: method `cancel` with `targetId` → `request.closed` (`canceled`) | Converter: a `select` of an open `ask` then `cancel` closes it; an unknown `targetId` makes nothing | built — `src/adapters/omp/convert.ts:943`; `test/convert-omp.test.ts:191` |
 | E2 | The answer path | `GET /v1/sessions/<id>/requests[?status=open]`; validation (`400 invalid_answer`); `requests.delivered_at` and the delivery of undelivered answers after `hello` of the same harness process | API: the validation table; an answer with no bridge reaches the same process after `hello` once; a new process does not get it (the request was canceled) | built — `src/control/sessions/api.ts:70,800`; `src/control/sessions/store.ts:1393,1418`; `src/control/sessions/schema.ts:102,184`; `test/session-api.test.ts:312,366,410` |
 | E3 | Wait returns (the fix of the incident) | `needsInput`, `parked`, `requests` and `until=input` on the prompt wait; `sand wait`, `sand send --wait`, `sand result` exit 4 and print the questions; `--through-input`; `sand requests`, `sand answer`; docs/turns.md, cli.md | `session-wait` with a fake API: a request opens → needs input; an old server (no field) → as today; CLI parse of each `sand answer` form; the long poll answers on `request.opened` | built — `src/control/sessions/api.ts:1403,1426,1455`; `src/contract/session.ts:474`; `src/client/session-wait.ts:110`; `src/cli/main.ts:1121,1201,1255,2555`; `test/session-wait.test.ts:243`; `test/cli-wait.test.ts:270`; `test/cli-requests.test.ts:21`; `docs/turns.md:13` |
-| E4 | Feed events | `request.opened`, `request.answered`, `request.canceled`, `request.escalated`, `session.parked`, fields `requestId`, `requestKind`, opt-in `include=requests` | Store: rows for a `via` session only; no text in a row; without `include` the page is as today | planned |
+| E4 | Feed events | `request.opened`, `request.answered`, `request.canceled`, `request.escalated`, `session.parked`, fields `requestId`, `requestKind`, opt-in `include=requests` | Store: rows for a `via` session only; no text in a row; without `include` the page is as today | built — `src/contract/service.ts:168,180`; `src/control/sessions/store.ts:1158,1449`; `src/control/sessions/api.ts:994`; `src/control/sessions/schema.ts:203`; `test/service-callers.test.ts:1221`. `session.parked` is a reserved type: E8 writes it |
 | E5 | The HTML form as one request | `AgentRequest.form`, `fields` on the answer; the converter parse (`HTMLRewriter`), the plan for all fields, the mismatch and invalid-text guards | A new rpc-ui recording of omp 18.22.2 (radio, checkbox with "Other", text, textarea, cancel) in `docs/research`; converter tests on it; a mismatch opens a field request | planned — the form contract is present; converter parsing and replay are not |
-| E6 | Routing | `questions` setting and defaults; who may answer; escalate route, event, audit; the durable escalate timer; `off` (bridge harness route, overlay, appended prompt, the `ask` approval conflict); `--questions`, `sand escalate` | API: the answer matrix of 3.7; the timer survives a restart; bridge argv with `off`; a recording shows no `ask` tool with the overlay | planned |
+| E6 | Routing | `questions` setting and defaults; who may answer; escalate route, event, audit; the durable escalate timer; `off` (bridge harness route, overlay, appended prompt, the `ask` approval conflict); `--questions`, `sand escalate` | API: the answer matrix of 3.7; the timer survives a restart; bridge argv with `off`; a recording shows no `ask` tool with the overlay | built — `src/contract/session.ts:95,104,813`; `src/control/sessions/api.ts:192,214,537,576,589,1608,2038`; `src/control/sessions/store.ts:150,589,1542,1559,1568`; `src/control/sessions/schema.ts:158,194`; `src/bridge/omp.ts:26,158,310`; `src/bridge/bridge.ts:295`; `src/cli/main.ts:979,1282`; `test/session-limits.test.ts:401,437,472`; `test/service-callers.test.ts:1254`; `test/bridge.test.ts:262`; `docs/research/recording-omp-questions-off.md` |
 | E7 | Teams notifications | Config routes, CLI and web setting; sealed URL; outbox and sweep; Teams renderer; triggers; audit | Renderer: at most 28 KB, no URL, a permission notice has no arguments; outbox with a fake HTTP server: retry on 429, no retry on 400, one send for each request, resume after a restart; manual: one real Workflows webhook in the dev tenant | planned |
 | E8a | Park on demand | Bridge feature `park`, the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; an old bridge is never parked; manual on Azure: ask → park → answer → result | planned |
 | E8b | Automatic park | The `parkAfterSeconds` timer with the conditions of 3.5 | API with a fake clock: a running subagent, a background job, an open approval or a terminal blocks the park | planned |
 
 E3 can ship before E2's redelivery part if the incident needs it first: it reads the snapshot `requests` field, which
 exists.
+
+### 4.1 As built: E4 and E6
+
+Deviations from section 3, decided while building:
+
+- **The parent.** There is no separate `questionsParent`: the setting is `questions: { route, escalateAfterSeconds,
+  parent }` (table `session_questions`, one row for each chat session). `parent` is `user:<oid>`, `agent:<identity>`,
+  or `service:<app ID>`; an agent host is recorded as `service:<host app ID>`, not with its actor (the actor is in
+  each event and audit row). `parkAfterSeconds` is not in the setting; E8 adds it.
+- **The timer.** Not one row as `session_limits`, but a due time on each request (`requests.escalate_at`, set when the
+  request opens and again when the setting changes), swept by the same durable timer as the session deadlines
+  (`enforceLimits`, the next due time of the two, at most one hour ahead). A request escalates once
+  (`requests.escalated_at`); the second `escalate` is `409`.
+- **A session from before E6** has no row: `parent` when it has a `via` (a service keeps the answers that it gave
+  before), else `human` (section 3.4 said "works as `human`" for all).
+- **Who may change what.** A service also changes the approval mode only in the route `parent` (`auto` answers open
+  approvals), and may change the setting only while it is `parent`. `escalate` in the route `human` or `off` is
+  `409 not_parent_route` for the owner and `403 not_parent_route` for a service.
+- **The CLI.** An explicit `--questions` (or `--escalate-after`) on `sand send`, `sand chat` or `sand agent` also
+  changes the route of a session that exists (a `PATCH`); without it, only a session that `sand send` or
+  `sand new --prompt` makes gets `parent`. `sand escalate` checks that the request is open before the call.
+- **The prompt wait** also returns `route` (not there from an older control plane).
+- **The answer audit.** `request.answer` is written for each answer (also by the owner), with `approver` set only for
+  an approval by a person (`permission`, `plan`).
+
+The `file:line` claims of sections 2 and 3 were checked against `7c0ac09` (`git show`) and against the code of E4 and
+E6. At `7c0ac09` they hold, with one inaccuracy: the audit table (2.6, `src/control/store.ts:410-413`) also has `seq`
+and `at`, not only `actor`, `action`, `detail`. Since then E1-E3 moved most lines and made these statements of
+section 2 history: `cancel` closes the request (E1, `convert.ts:943`); the decision is checked against the request
+(E2, `api.ts:73`); an answer made with no bridge reaches the same omp process after `hello` (E2); a list route exists
+(E2); the prompt wait has `needsInput`, `parked` and `requests` (E3). The claims that E4 and E6 build on still hold at
+new lines: the feed has rows only for a session with `via` (`store.ts`, `writeServiceEvent`), the answer check of a
+service is `user.via && session.via !== user.via` (`api.ts:800`), and omp starts with `--approval-mode always-ask`
+after the bridge arguments (`src/bridge/omp.ts:132`).
 
 ## 5. Open questions
 

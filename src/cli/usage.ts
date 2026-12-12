@@ -32,7 +32,7 @@ Usage:
                   [--harness <name>] [--image <image>]
                   [--backend <kind>] [--env KEY=VALUE]...
                   [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--approval auto|ask]
-                  [--max-time <time>]
+                  [--max-time <time>] [--questions parent|human|off] [--escalate-after <time>]
                   [--profile <name> | --no-profile] [--mcp <server>=<JSON entry>]...
                   [--label KEY=VALUE]... [--fresh] [--cpus <n>] [--memory <MiB>] [--disk <GiB>]
                   [--egress open|deny|allow-list] [--allow-host <host>]...
@@ -56,11 +56,15 @@ Usage:
                                            the public feeds. A sandbox gets the feeds with a
                                            credential that it may use without them.
                                            --approval needs a control plane and --harness omp; without a prompt it creates the chat session.
+                                           --questions: who gets the questions of the agent (parent: this caller,
+                                           and the owner; human: the owner only; off: the agent has no ask tool
+                                           and decides or reports). With --prompt the default is parent, which
+                                           escalates to the owner after 30 minutes (--escalate-after changes it).
                                            --profile: the defaults of a profile (default: the
                                            profile of "sand profile use"). --mcp: one more MCP server.
                                            --repo: clone in the sandbox through the Git proxy of
                                            the control plane (no local checkout); see Options.
-  sand agent <name> [--harness <name>] [--model <provider/model>] [--approval auto|ask] [--link]
+  sand agent <name> [--harness <name>] [--model <provider/model>] [--approval auto|ask] [--questions <route>] [--link]
                     [--new-token]          Open the agent session. For omp with a control plane:
                                            the same as sand chat. Other harnesses: the terminal
                                            UI of the harness. Ctrl-\\ detaches.
@@ -70,7 +74,7 @@ Usage:
                                            first --from folder. Without --new, a terminal asks.
   sand detach <name>                       Disconnect the terminals. The agent continues.
   sand send <name> [<prompt>] [--model <provider/model>] [--max-time <time>] [--wait] [--through-input]
-                    [--steer | --interrupt]
+                    [--steer | --interrupt] [--questions parent|human|off] [--escalate-after <time>]
                                            Queue a prompt in the chat session when the control
                                            plane and harness support it; otherwise use a
                                            background turn. No prompt: read standard input.
@@ -80,6 +84,8 @@ Usage:
                                            the next turn. Both need the chat session.
                                            --through-input: with --wait, print each question once
                                            to standard error and keep waiting.
+                                           --questions: as for sand new; a session that sand send
+                                           makes is parent by default; else the route stays.
   sand wait <name> [--timeout <time>] [--through-input] [--json]
                                            Wait for the latest sent prompt. Exit: 0 done,
                                            1 failed, 4 needs input, 124 timeout, 2 bad --timeout.
@@ -91,6 +97,10 @@ Usage:
   sand requests <name> [--all] [--json]    List open requests; --all adds answered ones of the last prompt.
   sand answer <name> <request ID> <answer>... [--json <file|->] [--message <text>]
                                            Answer an agent question or approve a tool request.
+  sand escalate <name> <request ID> [--note <text>]
+                                           Give an open request of a parent session to the owner
+                                           (the request stays open; the first answer wins).
+                                           Exit: 0 escalated, 1 refused or not open, 2 bad arguments.
   sand attach <name> [--link] [-- <command>...]
                                            Open a shell in the sandbox.
   sand exec <name> -- <command> [args...]  Run one command.
@@ -124,7 +134,7 @@ Usage:
   sand sessions [list] [--archived]        (Preview.) Show your sessions: chat sessions, captured
                                            sessions, and one terminal session for each sandbox.
   sand sessions show <id>                  (Preview.) Show one session and its transcript.
-  sand chat <name> [--prompt <text>] [--json]
+  sand chat <name> [--prompt <text>] [--questions parent|human|off] [--json]
                                            (Preview.) Open the chat session of the sandbox in the
                                            terminal. The web chat shows the same session. With no
                                            session, make one and start its bridge (omp only).

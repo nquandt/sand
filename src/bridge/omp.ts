@@ -10,10 +10,26 @@
  * If omp stops, the converter ends the open turn. The next prompt starts omp again with `--resume`.
  */
 import type { Subprocess } from "bun";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { OmpRpcUiConverter, OMP_CAPABILITIES } from "../adapters/omp/convert.ts";
 import type { ApprovalMode, NativeHandle, RequestDecision } from "../contract/session.ts";
 import { ompReplyForDecision } from "../adapters/omp/convert.ts";
 import type { AdapterSink, ChatAdapter, TaggedEvent } from "./adapter.ts";
+
+/**
+ * E6 (docs/elicitation.md, section 3.4): the route `off`. omp has no switch of a tool at run time, thus the bridge
+ * starts omp with this overlay (`--config`), which removes the `ask` tool, and appends `QUESTIONS_OFF_PROMPT` to the
+ * system prompt. Recorded with omp 18.22.2: docs/research/recording-omp-questions-off.md.
+ */
+export const QUESTIONS_OFF_OVERLAY = "ask:\n  enabled: false\n";
+export const QUESTIONS_OFF_FILE = "questions-off.yml";
+export const QUESTIONS_OFF_PROMPT =
+  "No person and no caller can answer questions in this session. Do not ask. Make a reasonable choice, say it in your final answer, and continue. If you cannot continue safely, stop and write a report of what you need.";
+/** E6: the transcript notice when a UI request still comes with the route `off` (for example a `select` of an extension). */
+export const QUESTIONS_OFF_NOTICE =
+  "The agent asked a question, but the question route of this session is off: the bridge canceled the question, and the agent goes on without an answer.";
 
 export interface OmpAdapterOptions {
   /** The omp program and the arguments before the bridge arguments. Default: ["omp"]. */
@@ -30,6 +46,13 @@ export interface OmpAdapterOptions {
   log?: (line: string) => void;
   /** The time that `configure` waits for the answer of omp. Default: 30 s. */
   answerMs?: number;
+  /**
+   * E6: the settings of the session (`Bridge.getHarnessSettings`), asked before each start of omp: a change to or from
+   * the route `off` applies at the next start. Not there, null, or a failure: omp starts with its `ask` tool.
+   */
+  harnessSettings?: () => Promise<{ questions?: { route?: string } } | null>;
+  /** E6: the folder of the overlay file of the route `off` (the state folder of the bridge). Default: the temp folder. */
+  stateDir?: string;
 }
 
 type Json = Record<string, any>;
@@ -46,6 +69,10 @@ export class OmpChatAdapter implements ChatAdapter {
   private approvalMode: ApprovalMode = "auto";
   private readonly openApprovals = new Set<string>();
   private started = false;
+  /** A start that waits for the harness settings: a second `start` in that time waits for it (no second process). */
+  private starting: Promise<void> | null = null;
+  /** E6: the omp process runs with the route `off` (no `ask` tool): a UI request that still comes is canceled. */
+  private questionsOff = false;
   /** The commands that wait for the `response` of omp, by the command ID. */
   private readonly waiting = new Map<string, { resolve: (data: Json) => void; reject: (error: Error) => void }>();
   /** The model that omp accepted last. A new omp process gets it again before a prompt. */
@@ -78,21 +105,35 @@ export class OmpChatAdapter implements ChatAdapter {
     return this.proc !== null;
   }
 
-  async start(options: { resume?: NativeHandle } = {}): Promise<void> {
-    if (this.proc) return;
+  start(options: { resume?: NativeHandle } = {}): Promise<void> {
+    if (this.proc) return Promise.resolve();
+    this.starting ??= this.startProcess(options).finally(() => (this.starting = null));
+    return this.starting;
+  }
+
+  private async startProcess(options: { resume?: NativeHandle }): Promise<void> {
+    const off = await this.routeOff();
     if (this.started) this.converter.newProcess();
     this.started = true;
     if (options.resume) this.nativeHandle = options.resume;
     const resumeFile = (this.nativeHandle?.data as { sessionFile?: string } | undefined)?.sessionFile;
+    let offArgs: string[] = [];
+    if (off) {
+      const overlay = join(this.options.stateDir ?? tmpdir(), QUESTIONS_OFF_FILE);
+      writeFileSync(overlay, QUESTIONS_OFF_OVERLAY, { mode: 0o600 });
+      offArgs = ["--config", overlay, "--append-system-prompt", QUESTIONS_OFF_PROMPT];
+    }
     const argv = [
       ...(this.options.command ?? ["omp"]),
       "--mode", "rpc-ui", "--no-title",
       ...(resumeFile ? ["--resume", resumeFile] : []),
       ...(this.options.args ?? []),
+      ...offArgs,
       "--approval-mode", "always-ask",
     ];
     const proc = Bun.spawn(argv, { cwd: this.options.cwd, env: this.options.env ?? process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     this.proc = proc;
+    this.questionsOff = off;
     let markReady!: () => void;
     this.ready = new Promise((resolve) => (markReady = resolve));
     void this.readLines(proc.stdout, (line) => this.fromOmp(line, markReady));
@@ -111,6 +152,17 @@ export class OmpChatAdapter implements ChatAdapter {
     // A process that never says `ready` must not stop the bridge for ever.
     await Promise.race([this.ready, Bun.sleep(60_000)]);
     if (this.proc !== proc) throw new Error("omp stopped before it was ready");
+  }
+
+  /** E6: true when the settings of the session have the question route `off`. A failure is logged and is not `off`. */
+  private async routeOff(): Promise<boolean> {
+    if (!this.options.harnessSettings) return false;
+    try {
+      return (await this.options.harnessSettings())?.questions?.route === "off";
+    } catch (error) {
+      (this.options.log ?? ((text) => process.stderr.write(`${text}\n`)))(`the harness settings were not read (${error instanceof Error ? error.message : String(error)}); omp starts with its ask tool`);
+      return false;
+    }
   }
 
   async prompt(command: { commandId: string; promptId: string; text: string; delivery: "queue" | "steer" }): Promise<void> {
@@ -254,6 +306,17 @@ export class OmpChatAdapter implements ChatAdapter {
           this.answerUiRequest(opened.event.request.id, { type: "allow_once" }, false);
         } else {
           this.openApprovals.add(opened.event.request.id);
+        }
+      } else if (opened?.event.type === "request.opened" && this.questionsOff) {
+        // E6, the route `off`: nobody may get the question. Cancel it at once and say so in the transcript.
+        const omp = this.converter.uiRequest(opened.event.request.id);
+        if (omp) {
+          this.write({ type: "extension_ui_response", id: omp.id, cancelled: true });
+          this.converter.noteCommandTagged({ type: "answer", requestId: opened.event.request.id, decision: { type: "deny" } });
+          visible = [
+            ...tagged.filter((entry) => entry.event.type !== "request.opened"),
+            { promptId: opened.promptId, event: { type: "notice", level: "warning", message: QUESTIONS_OFF_NOTICE } },
+          ];
         }
       }
     }

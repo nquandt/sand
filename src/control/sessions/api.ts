@@ -38,6 +38,10 @@ import {
   sessionPolicyProblem,
   policyHasRepository,
   type SessionPolicy,
+  EscalateRequestBody,
+  PERSON_PARENT_ESCALATE_AFTER_SECONDS,
+  type QuestionsInput,
+  type SessionQuestions,
 } from "../../contract/session.ts";
 import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS, viaOrigin } from "../../contract/service.ts";
 import { Hub, sseResponse, type SessionSignal } from "./hub.ts";
@@ -170,8 +174,50 @@ export interface SessionUser {
 
 /** Who acts: the actor of an agent host, else the user. */
 const actorOf = (user: SessionUser): string => user.host?.actor ?? user.id;
+/** An owner as a principal: `user:<oid>`, or the agent owner (`agent:<identity>`) as it is. */
+const principalOf = (owner: string): string => (isAgentOwner(owner) ? owner : `user:${owner}`);
+/**
+ * E6: who acts in an audit record of a request (platform ADR 0015, decision 6): the actor of an agent host, else the
+ * service (`via`), else the person.
+ */
+const auditActorOf = (user: SessionUser): string => user.host?.actor ?? (user.via ? `service:${user.via}` : principalOf(user.id));
 /** The source of a prompt: `host:<appId>` for an agent host; else the default of the store. */
 const sourceOf = (user: SessionUser): string | undefined => (user.host && user.via ? `host:${user.via}` : undefined);
+
+/**
+ * E6 (docs/elicitation.md, section 3.4): the question setting of a create (`current` null) or a PATCH. Not given: the
+ * route stays, or for a new session `parent` for a service or an agent host and `human` for a person. A person that
+ * makes its session `parent` (the CLI of `sand new --prompt`) escalates after 30 minutes; a service sets its own time.
+ */
+function questionsFor(user: SessionUser, input: QuestionsInput | undefined, approvalMode: ApprovalMode, current: SessionQuestions | null): SessionQuestions {
+  const route = input?.route ?? current?.route ?? (user.via ? "parent" : "human");
+  if (route === "human" && isAgentOwner(user.id)) {
+    throw new SessionApiError(400, "invalid", '"questions.route": "human" needs a person as the owner; an agent owner has none');
+  }
+  if (route === "off" && approvalMode === "ask") {
+    throw new SessionApiError(400, "invalid", '"questions.route": "off" with the approval mode "ask": nobody would answer the approvals');
+  }
+  let escalateAfterSeconds: number | null;
+  if (input?.escalateAfterSeconds !== undefined) {
+    if (input.escalateAfterSeconds !== null && route !== "parent") throw new SessionApiError(400, "invalid", '"questions.escalateAfterSeconds" needs the route "parent"');
+    escalateAfterSeconds = input.escalateAfterSeconds;
+  } else if (route !== "parent") escalateAfterSeconds = null;
+  else if (current?.route === "parent") escalateAfterSeconds = current.escalateAfterSeconds;
+  else escalateAfterSeconds = user.via ? null : PERSON_PARENT_ESCALATE_AFTER_SECONDS;
+  return { route, escalateAfterSeconds, parent: current ? current.parent : user.via ? `service:${user.via}` : principalOf(user.id) };
+}
+
+/**
+ * E6, the answer matrix of docs/elicitation.md (section 3.7): a service or an agent host (`via`; the session is its own,
+ * else the caller got 404) answers, escalates and approves only in the route `parent`. The owner always may.
+ */
+function checkParentRoute(user: SessionUser, session: Session, what: string): void {
+  const route = session.questions?.route ?? "human";
+  if (user.via && route !== "parent") {
+    throw new SessionApiError(403, "not_parent_route", `the question route of this session is "${route}": only the owner may ${what}`);
+  }
+}
+
 /**
  * S7: true when the session of this caller needs a policy with "git" and "repositories": an app-only service or an
  * agent host that acts for a person. A person, a delegated token of a service and an agent owner: optional.
@@ -481,12 +527,12 @@ export class SessionApi {
     this.cancelLimitTimer = undefined;
   }
 
-  // ---------------------------------------------------------------- S5: the deadline and the turn limit
+  // ---------------------------------------------------------------- S5: the deadline and the turn limit; E6: escalations
 
   /**
-   * End each session whose deadline passed, then set the timer to the next deadline. The deadlines are in the store,
-   * thus a restart of the control plane loses none: the start calls this (`limitsStarted`). Calls that come while one
-   * runs make one more run after it.
+   * End each session whose deadline passed, escalate each open request of a `parent` session whose escalate time passed
+   * (E6), then set the timer to the next of the two. The due times are in the store, thus a restart of the control
+   * plane loses none: the start calls this (`limitsStarted`). Calls that come while one runs make one more run after it.
    */
   enforceLimits(): Promise<void> {
     if (this.limitsRunning) {
@@ -497,11 +543,13 @@ export class SessionApi {
       do {
         this.limitsAgain = false;
         try {
-          for (const id of await this.store.dueDeadlines(new Date(this.clock()).toISOString())) await this.endAtLimit(id, "deadline");
+          const now = new Date(this.clock()).toISOString();
+          for (const id of await this.store.dueDeadlines(now)) await this.endAtLimit(id, "deadline");
+          for (const due of await this.store.dueEscalations(now)) await this.escalateByTimer(due);
           await this.armLimitTimer();
         } catch (error) {
           // For example a database handoff: try again in a minute.
-          console.error("the check of the session deadlines failed:", message(error));
+          console.error("the check of the session deadlines and escalations failed:", message(error));
           this.setLimitTimer(LIMIT_RETRY_MS);
         }
       } while (this.limitsAgain && !this.recoveryStopped);
@@ -510,14 +558,37 @@ export class SessionApi {
     return this.limitsRunning;
   }
 
-  /** Set the timer to the next deadline (at most an hour ahead; it is set again then). */
+  /** Set the timer to the next deadline or escalation (at most an hour ahead; it is set again then). */
   private async armLimitTimer(): Promise<void> {
     if (this.recoveryStopped) return;
-    const next = await this.store.nextDeadline();
+    const times = [await this.store.nextDeadline(), await this.store.nextEscalation()].filter((at): at is string => at !== null);
     this.cancelLimitTimer?.();
     this.cancelLimitTimer = undefined;
-    if (next === null || this.recoveryStopped) return;
-    this.setLimitTimer(Math.min(Math.max(0, Date.parse(next) - this.clock()), MAX_LIMIT_TIMER_MS));
+    if (times.length === 0 || this.recoveryStopped) return;
+    const next = Math.min(...times.map((at) => Date.parse(at)));
+    this.setLimitTimer(Math.min(Math.max(0, next - this.clock()), MAX_LIMIT_TIMER_MS));
+  }
+
+  /**
+   * E6: the parent did not answer in `escalateAfterSeconds`: the request goes to the owner, with the note "the caller did
+   * not answer", the event `request.escalated` and the audit record `request.escalate` (actor `system:sand`).
+   */
+  private async escalateByTimer(due: { sessionId: string; requestId: string; ownerUserId: string; via: string | null }): Promise<void> {
+    const escalated = await this.store.escalateRequest(due.sessionId, due.requestId, { actor: "control", by: "timer", note: "the caller did not answer" });
+    if (!escalated) return;
+    await this.changed(due.sessionId, escalated.events);
+    await this.auditRequest("request.escalate", "system:sand", due.via, {
+      owner: principalOf(due.ownerUserId), approver: null, sessionId: due.sessionId, requestId: due.requestId, kind: escalated.kind, by: "timer", outcome: "ok",
+    });
+  }
+
+  /**
+   * E6: the audit record of an answer or an escalation (docs/elicitation.md, section 3.7). Until ID-5 changes the audit
+   * table, the owner, the approver and the outcome are in `detail`. Never an answer value, a question text or a note.
+   */
+  private async auditRequest(action: "request.answer" | "request.escalate", actor: string, via: string | null, detail: Record<string, unknown>): Promise<void> {
+    await this.audit?.({ actor, action, detail, via })
+      .catch((error) => console.error(`the audit record ${action} of session ${String(detail.sessionId)} failed: ${message(error)}`));
   }
 
   private setLimitTimer(delayMs: number): void {
@@ -764,16 +835,28 @@ export class SessionApi {
             throw new SessionApiError(400, "policy_required", RUN_POLICY_REQUIRED);
           }
         }
+        // E6: the question route. A service changes it only while it is the parent; once the owner took the questions
+        // (`human`), only the owner changes it back.
+        let questions: SessionQuestions | undefined;
+        if (patch.questions) {
+          if (session.mode !== "chat") throw new SessionApiError(400, "invalid", '"questions" apply only to a chat session');
+          checkParentRoute(user, session, "change the question route");
+          const current = session.questions ?? { route: "human", escalateAfterSeconds: null, parent: null };
+          const parent = current.parent ?? (session.via ? `service:${session.via}` : principalOf(session.ownerUserId));
+          questions = questionsFor(user, patch.questions, (await this.store.approvalModeChoice(id)).approvalMode, { ...current, parent });
+        }
         const others: string[] = [];
         let changed: Session | null;
         try {
-          changed = await this.store.patchSession(user.id, id, { ...patch, repos }, others);
+          changed = await this.store.patchSession(user.id, id, { ...patch, repos, questions }, others);
         } catch (error) {
           if (error instanceof PolicyWideningError) throw new SessionApiError(403, "policy_widening", error.message);
           throw error;
         }
         if (!changed) throw new SessionApiError(404, "not_found", "no such session");
         await this.changed(id, []);
+        // E6: the escalate times of the open requests changed: set the timer again.
+        if (questions) await this.enforceLimits();
         // The archive of a sandbox also archived its other sessions.
         for (const other of others) await this.changed(other, []);
         return Response.json({ session: changed });
@@ -834,8 +917,10 @@ export class SessionApi {
       if (status !== null && status !== "open") throw new SessionApiError(400, "invalid", '"status" must be "open"');
       return Response.json({ requests: await this.store.listRequests(id, status === "open" ? { status } : {}) });
     }
-    if (action === "requests" && method === "POST" && sub) {
+    if (action === "requests" && method === "POST" && sub && extra === "escalate") return this.escalate(request, session, user, sub);
+    if (action === "requests" && method === "POST" && sub && !extra) {
       const body = await parse(request, ResolveRequestBody);
+      checkParentRoute(user, session, "answer a request");
       return this.command(id, body.clientRequestId, async () => {
         const open = (await this.store.openRequests(id)).find(({ request }) => request.id === sub);
         if (!open) throw new SessionApiError(409, "conflict", "the request is not open");
@@ -844,6 +929,12 @@ export class SessionApi {
         const resolution = normalized.decision;
         const events = await this.store.resolveRequest(id, sub, actorOf(user), resolution, user.via);
         if (!events) throw new SessionApiError(409, "conflict", "the request is not open");
+        // An approver is a person (platform ADR 0006 and 0015): the owner that allows or denies a tool, never a service.
+        const approval = open.request.kind === "permission" || open.request.kind === "plan";
+        await this.auditRequest("request.answer", auditActorOf(user), user.via ?? null, {
+          owner: principalOf(session.ownerUserId), approver: approval && !user.via ? principalOf(user.id) : null, sessionId: id, requestId: sub,
+          kind: open.request.kind, decision: resolution.type, outcome: "ok",
+        });
         await this.changed(id, events);
         const commandId = newCommandId();
         const sent = this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId: sub, resolution });
@@ -857,6 +948,11 @@ export class SessionApi {
     if (action === "approval-mode" && method === "POST" && !sub) {
       if (session.mode !== "chat" || session.source !== "bridge") throw new SessionApiError(409, "conflict", "approval mode applies only to bridged chat sessions");
       const body = await parse(request, SetApprovalModeBody);
+      // E6: `auto` approves the open approvals, thus a service sets it only as the parent; `ask` needs somebody to answer.
+      checkParentRoute(user, session, "change the approval mode");
+      if (body.approvalMode === "ask" && session.questions?.route === "off") {
+        throw new SessionApiError(400, "invalid", 'the approval mode "ask" with the question route "off": nobody would answer the approvals');
+      }
       return this.command(id, body.clientRequestId, async () => {
         const commandId = await this.chooseApprovalMode(id, body.approvalMode, actorOf(user), user.via);
         return { commandId, approvalMode: body.approvalMode, status: "pending", delivered: this.hub.hasBridge(id) };
@@ -888,14 +984,18 @@ export class SessionApi {
     return null;
   }
 
-  /** The durable, transcript-free status feed for an authorized service app. */
+  /**
+   * The durable, transcript-free status feed for an authorized service app. E4: `include=requests` (a list, comma
+   * separated or repeated) adds the request rows; an unknown value is ignored, as an older control plane ignores the query.
+   */
   async serviceEvents(request: Request, url: URL, via: string, until: number | null): Promise<Response> {
     const after = numberParam(url, "after") ?? 0;
     const labels = labelFilter(url);
+    const include = { requests: url.searchParams.getAll("include").flatMap((value) => value.split(",")).some((value) => value.trim() === "requests") };
     const waitSeconds = Math.min(numberParam(url, "wait") ?? SERVICE_EVENT_WAIT_MAX_SECONDS, SERVICE_EVENT_WAIT_MAX_SECONDS);
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
-      const page = await this.store.serviceEventsAfter(via, after, labels);
+      const page = await this.store.serviceEventsAfter(via, after, labels, undefined, include);
       if (page.expired) {
         return Response.json({ error: { code: "cursor_expired", message: "the event cursor is older than the retained feed" }, cursor: page.latestCursor }, { status: 410 });
       }
@@ -904,7 +1004,7 @@ export class SessionApi {
       const remaining = Math.min(deadline - Date.now(), until === null ? Number.POSITIVE_INFINITY : until - Date.now());
       if (request.signal.aborted || remaining <= 0) return Response.json({ events: [], cursor: after, more: false });
       await this.waitServiceChange(request, via, remaining, async () => {
-        const current = await this.store.serviceEventsAfter(via, after, labels);
+        const current = await this.store.serviceEventsAfter(via, after, labels, undefined, include);
         return current.events.length > 0 || current.expired || current.invalid;
       });
     }
@@ -967,6 +1067,9 @@ export class SessionApi {
       const bad = Object.keys(body.labels ?? {}).find((key) => !key.startsWith("agentplane."));
       if (bad !== undefined) throw new SessionApiError(400, "invalid", `an agent host can set only labels with the prefix "agentplane.", not "${bad}"`);
     }
+    // E6: the question route (docs/elicitation.md, section 3.4); only a chat session asks.
+    if (body.questions && body.mode !== "chat") throw new SessionApiError(400, "invalid", '"questions" apply only to a chat session');
+    const questions = body.mode === "chat" ? questionsFor(user, body.questions, body.approvalMode, null) : undefined;
     // S5: the limits are a whole number from 1 to the maximum of the deployment; only a chat session has a turn.
     if (body.limits) {
       if (body.mode !== "chat") throw new SessionApiError(400, "invalid", '"limits" apply only to a chat session');
@@ -1141,6 +1244,7 @@ export class SessionApi {
         backend: body.backend,
         mode: body.mode,
         approvalMode: body.approvalMode,
+        ...(questions ? { questions } : {}),
         source: "bridge",
         repos,
         via: user.via ?? null,
@@ -1492,7 +1596,35 @@ export class SessionApi {
     const status = prompt.status === "completed" ? "done" : prompt.status === "failed" ? "failed" : prompt.status === "canceled" ? (prompt.startedAt ? "interrupted" : "cancelled") : "running";
     const requests = await this.store.listRequests(session.id, { status: "open", promptId });
     const needsInput = status === "running" && requests.length > 0;
-    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, needsInput, parked: false, requests, ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
+    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, needsInput, parked: false, requests, ...(current.questions ? { route: current.questions.route } : {}), ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
+  }
+
+  /**
+   * E6: `POST /v1/sessions/<id>/requests/<rid>/escalate`: the parent gives an open request to the owner (docs/elicitation.md,
+   * section 3.4). Only in the route `parent`; the owner and the parent may (section 3.7). The request stays open, and
+   * the first answer of the two wins. The event `request.escalated` (with the redacted note), the feed row, and the
+   * audit record `request.escalate` (no note).
+   */
+  private async escalate(request: Request, session: Session, user: SessionUser, requestId: string): Promise<Response> {
+    const body = await parse(request, EscalateRequestBody);
+    const route = session.questions?.route ?? "human";
+    if (route !== "parent") {
+      checkParentRoute(user, session, "escalate a request");
+      throw new SessionApiError(409, "not_parent_route", `the question route of this session is "${route}": its requests already go to the owner`);
+    }
+    return this.command(session.id, body.clientRequestId, async () => {
+      const open = (await this.store.listRequests(session.id, { status: "open" })).find((entry) => entry.id === requestId);
+      if (!open) throw new SessionApiError(409, "conflict", "the request is not open");
+      if (open.escalatedAt) throw new SessionApiError(409, "conflict", `the request escalated at ${open.escalatedAt}`);
+      const note = body.note?.trim() || undefined;
+      const escalated = await this.store.escalateRequest(session.id, requestId, { actor: actorOf(user), by: "parent", ...(note ? { note } : {}), via: user.via ?? null });
+      if (!escalated) throw new SessionApiError(409, "conflict", "the request is not open");
+      await this.changed(session.id, escalated.events);
+      await this.auditRequest("request.escalate", auditActorOf(user), user.via ?? null, {
+        owner: principalOf(session.ownerUserId), approver: null, sessionId: session.id, requestId, kind: escalated.kind, by: "parent", outcome: "ok",
+      });
+      return { escalated: requestId, kind: escalated.kind };
+    });
   }
 
   /**
@@ -1901,6 +2033,9 @@ export class SessionApi {
     if (action === "files" && request.method === "GET") return this.bridgeFileRead(session, request);
     if (action === "restore" && request.method === "GET") return Response.json(await this.restorePlan(session));
     if (action === "checkpoints" && request.method === "POST") return this.bridgeCheckpoint(session, await parse(request, CheckpointManifest));
+    // E6: the harness settings before the bridge starts the harness (docs/elicitation.md, section 3.4): with the route
+    // `off`, the bridge starts omp with no `ask` tool. An older control plane answers 404; the bridge then starts omp as before.
+    if (action === "harness" && request.method === "GET") return Response.json({ questions: { route: session.questions?.route ?? "human" } });
     throw new SessionApiError(404, "not_found", "no such path");
   }
 
@@ -2075,6 +2210,8 @@ export class SessionApi {
       run = [];
       acked = result.ackedBridgeSeq;
       await this.changed(id, result.events);
+      // E6: a request that opened may have an escalate time: set the timer to the next one.
+      if (result.events.some((event) => event.type === "request.opened")) void this.enforceLimits();
       this.hub.sendBridge(id, { type: "ack", bridgeSeq: acked });
     };
     let hello = false;

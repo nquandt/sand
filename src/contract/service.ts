@@ -161,14 +161,25 @@ export function viaOrigin(chain: readonly string[] | null | undefined): string |
   return first?.startsWith(SERVICE_PRINCIPAL_PREFIX) ? first.slice(SERVICE_PRINCIPAL_PREFIX.length) : null;
 }
 
-/** Durable, transcript-free events exposed to an app-only service principal with Sand.Service. */
+/**
+ * Durable, transcript-free events exposed to an app-only service principal with Sand.Service. A consumer ignores a
+ * type that it does not know: a later release adds types.
+ */
 export const ServiceEventType = z.enum([
   "session.created", "session.stopped", "session.deleted", "prompt.queued", "prompt.started",
   "prompt.done", "prompt.failed", "prompt.interrupted", "prompt.canceled", "sandbox.lost",
   // S5: the control plane ended the session at a limit; `errorCode` is `deadline` or `turn_limit`.
   "session.ended",
+  // E4 (docs/elicitation.md, section 3.2): the requests of the agent, with `requestId` and `requestKind`. Only with
+  // `GET /v1/events?include=requests` (SERVICE_REQUEST_EVENT_TYPES). `session.parked` is reserved for E8: not written yet.
+  "request.opened", "request.answered", "request.canceled", "request.escalated", "session.parked",
 ]);
 export type ServiceEventType = z.infer<typeof ServiceEventType>;
+
+/** E4: the types that a feed page has only with `include=requests`. Without it the page is as before E4. */
+export const SERVICE_REQUEST_EVENT_TYPES: readonly ServiceEventType[] = [
+  "request.opened", "request.answered", "request.canceled", "request.escalated", "session.parked",
+];
 
 export const ServiceEvent = z.object({
   cursor: z.number().int().positive(),
@@ -179,6 +190,10 @@ export const ServiceEvent = z.object({
   promptId: z.string().optional(),
   status: z.string().optional(),
   errorCode: z.string().optional(),
+  /** E4: the request of a `request.*` row (`GET /v1/sessions/<id>/requests` has its form). Never its text. */
+  requestId: z.string().optional(),
+  /** E4: `permission`, `question`, `choice` or `plan`. */
+  requestKind: z.enum(["permission", "question", "choice", "plan"]).optional(),
 });
 export type ServiceEvent = z.infer<typeof ServiceEvent>;
 
