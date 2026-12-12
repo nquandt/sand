@@ -213,3 +213,6 @@ export function validateSpec(spec: SandboxSpec): void {
     }
   }
 }
+
+/** E8a: the bridge feature of a park (`hello.features`). Here, not in session.ts: the bridge of the image has no zod. */
+export const BRIDGE_FEATURE_PARK = "park";

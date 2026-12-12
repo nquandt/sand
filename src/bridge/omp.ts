@@ -215,6 +215,23 @@ export class OmpChatAdapter implements ChatAdapter {
     await proc.exited;
   }
 
+  /** E8a: see `ChatAdapter.park`. The converter makes `turn.parked` when omp exits (`processExitedTagged`). */
+  async park(requestIds: string[], save: () => Promise<void>): Promise<void> {
+    if (!this.proc) throw new Error("omp does not run");
+    this.converter.park(requestIds);
+    try {
+      await save();
+      // omp may have closed a request while the checkpoint ran (`cancel`): check again before the stop.
+      this.converter.park(requestIds);
+    } catch (error) {
+      // The exit of omp is not a park now: the turn goes on.
+      this.converter.cancelPark();
+      throw error;
+    }
+    for (const id of requestIds) this.openApprovals.delete(id);
+    await this.stop();
+  }
+
   // ------------------------------------------------------------ inside
 
   private async ensure(): Promise<void> {

@@ -19,6 +19,9 @@ export function statusAfter(status: SessionStatus, type: string): SessionStatus 
       return "idle";
     case "turn.failed":
       return "failed";
+    // E8a: the harness stopped for a park; the prompt waits for the answers (docs/elicitation.md, section 3.5).
+    case "turn.parked":
+      return "paused";
     case "runtime.exited":
       return status === "running" || status === "starting" ? "failed" : status;
     case "bridge.connected":

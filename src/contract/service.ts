@@ -171,7 +171,8 @@ export const ServiceEventType = z.enum([
   // S5: the control plane ended the session at a limit; `errorCode` is `deadline` or `turn_limit`.
   "session.ended",
   // E4 (docs/elicitation.md, section 3.2): the requests of the agent, with `requestId` and `requestKind`. Only with
-  // `GET /v1/events?include=requests` (SERVICE_REQUEST_EVENT_TYPES). `session.parked` is reserved for E8: not written yet.
+  // `GET /v1/events?include=requests` (SERVICE_REQUEST_EVENT_TYPES). E8a: `session.parked` (with `promptId`, status
+  // `paused`) in place of `session.stopped` when the control plane parks the session.
   "request.opened", "request.answered", "request.canceled", "request.escalated", "session.parked",
 ]);
 export type ServiceEventType = z.infer<typeof ServiceEventType>;

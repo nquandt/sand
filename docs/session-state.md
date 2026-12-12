@@ -57,7 +57,9 @@ A mirrored byte is not yet a saved state. A **checkpoint** is the commit point:
 
 1. The bridge waits for a settled boundary: the end of a turn (completed, failed, or canceled), or, in a long turn,
    a point with no tool in progress at least 5 minutes after the start of the turn or the last checkpoint. The
-   bridge also takes one at `checkpoint` (command) and at its stop.
+   bridge also takes one at `checkpoint` (command) and at its stop. E8a: the `park` command takes one while the
+   `ask` tool calls of the parked questions still run, the one exception to "no tool in progress"
+   ([elicitation.md](elicitation.md), section 3.5); any other running tool call refuses the park.
 2. The bridge syncs the native mirror and walks `/workspace` (section 4). For each repository it makes the WIP
    commit and the bundle (below). It uploads each object and sealed file that the store does not have.
 3. The bridge sends the manifest (`POST /bridge/v1/sessions/{id}/checkpoints`): for each native file its size,

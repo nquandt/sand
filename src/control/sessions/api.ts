@@ -42,18 +42,19 @@ import {
   PERSON_PARENT_ESCALATE_AFTER_SECONDS,
   type QuestionsInput,
   type SessionQuestions,
+  type OpenRequest,
 } from "../../contract/session.ts";
 import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS, viaOrigin } from "../../contract/service.ts";
 import { Hub, sseResponse, type SessionSignal } from "./hub.ts";
 import { TURN_END } from "./reducer.ts";
-import { PolicyWideningError, type SessionStore, type TerminalSandbox } from "./store.ts";
+import { PARKED_INTERRUPT, PolicyWideningError, type SessionPark, type SessionStore, type TerminalSandbox } from "./store.ts";
 import type { ModelList } from "../../contract/models.ts";
 import { getHarness } from "../../harness/registry.ts";
 import { newSandboxId } from "../../engine/engine.ts";
 import { KEEP_ALIVE_MS, KEEP_ALIVE_SWEEP_MS } from "../keep-alive.ts";
 import { cleanRepoKey, MAX_REPOS, type RepoRef } from "../../contract/repo.ts";
 import { checkRepoSpecs, isCommitRef, isSafeFolder, repoFolder, RepoSpecError, type RepoSpec } from "../../contract/repo-spec.ts";
-import { NAME_PATTERN } from "../../contract/types.ts";
+import { BRIDGE_FEATURE_PARK, NAME_PATTERN } from "../../contract/types.ts";
 import { FileOffsetConflict, validFileKey, type SessionFileStore } from "../session-files.ts";
 import type { Sealer } from "../seal.ts";
 
@@ -397,6 +398,8 @@ export interface SandboxHost {
    * Compute that exists stays: the answer is false.
    */
   recreateSandbox?(input: { sandboxId: string; harness: string; progress: (text: string, level: "info" | "error") => Promise<void> }): Promise<boolean>;
+  /** E8a: stop a cloud sandbox (the disk stays) after a park. Not there: the sandbox stays on (Azure suspends it later). */
+  stopSandbox?(sandboxId: string): Promise<void>;
 }
 
 /** The answer about the bridge after a start. */
@@ -406,6 +409,9 @@ export type BridgeStart = { state: "started" | "running" | "connected" } | { sta
 const SNAPSHOT_ITEMS = 200;
 
 const MAX_PENDING_COMMANDS = 4096;
+
+/** E8a: the longest wait for the park of a bridge (a checkpoint of the workspace, then the stop of the harness). */
+const PARK_WAIT_MS = 180_000;
 
 /** The largest part of a file in one `PUT .../files`. */
 const MAX_FILE_PART = 8 * 1024 * 1024;
@@ -438,7 +444,9 @@ export class SessionApi {
   private readonly bridgeRelease: SessionApiOptions["bridgeRelease"];
   private readonly imageRoll: SessionApiOptions["imageRoll"];
   /** The version and the image that each connected bridge said in its hello. */
-  private readonly bridgeInfo = new Map<string, { version: string | null; image: number | null }>();
+  private readonly bridgeInfo = new Map<string, { version: string | null; image: number | null; features: string[] }>();
+  /** E8a: the sessions whose park runs now: an answer goes to the store only (the harness is about to stop). */
+  private readonly parking = new Set<string>();
   /** The last update try of each session: the target version and the time. */
   private readonly bridgeUpdates = new Map<string, { version: string; at: number }>();
   private readonly bridgeUpdateRetryMs: number;
@@ -894,6 +902,12 @@ export class SessionApi {
       return this.command(id, body.clientRequestId, async () => {
         const processing = await this.store.processingPrompt(id);
         if (!processing) throw new SessionApiError(409, "no_bridge", "there is no processing prompt to interrupt without a connected bridge");
+        // E8a: a parked prompt has no harness: the control plane ends it (and the park) itself.
+        if (session.parked?.promptId === processing.id) {
+          const events = await this.store.interruptProcessingPrompt(id, processing.id, PARKED_INTERRUPT, "The prompt was interrupted while the session was parked. Its question was not answered.");
+          if (events.length) await this.changed(id, events);
+          return { interrupted: true, reason: PARKED_INTERRUPT };
+        }
         if (!this.hub.hasBridge(id)) {
           const process = await this.store.bridgeProcess(id);
           await this.interruptLostPrompt(id, processing.id, "The bridge was lost before the interrupt reached the running prompt. The prompt was interrupted; its work may be incomplete.", process ?? undefined);
@@ -936,6 +950,13 @@ export class SessionApi {
           kind: open.request.kind, decision: resolution.type, outcome: "ok",
         });
         await this.changed(id, events);
+        // E8a: a parked harness is gone, and a harness that parks now drops the answer: the answer stays in the store,
+        // and the last answer of the park resumes the session with a continuation.
+        const parked = await this.store.parkOf(id);
+        if (parked || this.parking.has(id)) {
+          if (parked) await this.resumeParked(id, parked, host);
+          return { resolved: sub, delivered: false, parked: true };
+        }
         const commandId = newCommandId();
         const sent = this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId: sub, resolution });
         if (sent) {
@@ -945,6 +966,7 @@ export class SessionApi {
         return { resolved: sub, delivered: sent };
       });
     }
+    if (action === "park" && method === "POST" && !sub) return this.park(request, session, user, host);
     if (action === "approval-mode" && method === "POST" && !sub) {
       if (session.mode !== "chat" || session.source !== "bridge") throw new SessionApiError(409, "conflict", "approval mode applies only to bridged chat sessions");
       const body = await parse(request, SetApprovalModeBody);
@@ -1524,19 +1546,31 @@ export class SessionApi {
       } else {
         await this.dispatch(session.id);
       }
-      // A prompt for a stopped sandbox starts the sandbox (phase 3d). The prompt waits in the queue.
-      if (host?.cloudBackend && session.mode === "chat" && session.currentSandboxId && !this.hub.hasBridge(session.id)) {
-        const sandbox = (await this.sandboxes?.(user.id))?.find((entry) => entry.sandboxId === session.currentSandboxId);
-        // A session of a service wakes only a sandbox of that service.
-        const own = !session.via || sandbox?.via === session.via;
-        if (own && sandbox && sandbox.backend === host.cloudBackend) {
-          // No compute (retired) or lost compute: new compute restores the session from its checkpoint.
-          if ((sandbox.compute === false || sandbox.state === "lost" || sandbox.state === "retired") && host.recreateSandbox) void this.revive(host, session, sandbox);
-          else if (sandbox.state === "stopped" || sandbox.state === "idle") void this.wake(host, session, sandbox);
-        }
-      }
+      // A prompt for a stopped sandbox starts the sandbox (phase 3d). The prompt waits in the queue. E8a: a parked
+      // session wakes only for its answers (a prompt runs after the parked prompt anyway).
+      const parked = await this.store.parkOf(session.id);
+      if (parked) await this.resumeParked(session.id, parked, host);
+      else await this.wakeSandbox(session, user.id, host);
     }
     return Response.json({ prompt }, { status: created ? 202 : 200 });
+  }
+
+  /**
+   * Start the cloud sandbox of a chat session with no bridge: `wake` a stopped one, `revive` one with no compute. The
+   * bridge then connects, and its `hello` continues the session. False: nothing started (a running sandbox, another
+   * backend, no cloud, a sandbox of another service).
+   */
+  private async wakeSandbox(session: Session, userId: string, host?: SandboxHost): Promise<boolean> {
+    if (!host?.cloudBackend || session.mode !== "chat" || !session.currentSandboxId || this.hub.hasBridge(session.id)) return false;
+    const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId);
+    // A session of a service wakes only a sandbox of that service.
+    const own = !session.via || sandbox?.via === session.via;
+    if (!own || !sandbox || sandbox.backend !== host.cloudBackend) return false;
+    // No compute (retired) or lost compute: new compute restores the session from its checkpoint.
+    if ((sandbox.compute === false || sandbox.state === "lost" || sandbox.state === "retired") && host.recreateSandbox) void this.revive(host, session, sandbox);
+    else if (sandbox.state === "stopped" || sandbox.state === "idle") void this.wake(host, session, sandbox);
+    else return false;
+    return true;
   }
 
   /** Wait for one prompt to finish; its session lookup applies owner and service-via scope. */
@@ -1596,7 +1630,7 @@ export class SessionApi {
     const status = prompt.status === "completed" ? "done" : prompt.status === "failed" ? "failed" : prompt.status === "canceled" ? (prompt.startedAt ? "interrupted" : "cancelled") : "running";
     const requests = await this.store.listRequests(session.id, { status: "open", promptId });
     const needsInput = status === "running" && requests.length > 0;
-    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, needsInput, parked: false, requests, ...(current.questions ? { route: current.questions.route } : {}), ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
+    return Response.json({ status, prompt, bridge: this.hub.hasBridge(session.id), sessionStatus: current.status, needsInput, parked: current.parked?.promptId === promptId, requests, ...(current.questions ? { route: current.questions.route } : {}), ...(TERMINAL_PROMPT_STATUS[prompt.status] ? { result: await this.store.promptResult(session.id, promptId) } : {}) });
   }
 
   /**
@@ -1625,6 +1659,138 @@ export class SessionApi {
       });
       return { escalated: requestId, kind: escalated.kind };
     });
+  }
+
+  /**
+   * E8a: `POST /v1/sessions/<id>/park` (docs/elicitation.md, section 3.5): park the session now, while its prompt only
+   * waits for questions. The owner only (E8a parks on demand; E8b adds the timer). The steps: the conditions
+   * (`parkProblem`); `park` to the bridge (a checkpoint, then the harness stops with `turn.parked`, which the store
+   * records with `session.parked`); the audit record `session.park`; then `shutdown` (reason `park`) and the stop of the
+   * sandbox in the background. An answer that came during the park resumes the session at once.
+   */
+  private async park(request: Request, session: Session, user: SessionUser, host?: SandboxHost): Promise<Response> {
+    const body = await parse(request, CommandBody);
+    if (user.via) throw new SessionApiError(403, "forbidden", "only the owner parks a session");
+    const id = session.id;
+    return this.command(id, body.clientRequestId, async () => {
+      const ready = await this.parkProblem(session, user.id, host);
+      if ("code" in ready) throw new SessionApiError(409, ready.code, ready.message);
+      this.parking.add(id);
+      let result: { ok: boolean; error?: string };
+      try {
+        result = await this.sendAndWait(id, { type: "park", commandId: newCommandId(), requestIds: ready.requestIds }, PARK_WAIT_MS);
+      } finally {
+        this.parking.delete(id);
+      }
+      // The park event is stored before the result (the bridge sends its events first): it is the proof of the park.
+      const park = await this.store.parkOf(id);
+      if (!park) {
+        // The harness still runs and waits: an answer that came during the try (stored, not delivered) goes to it now.
+        const prompt = await this.store.processingPrompt(id);
+        if (prompt) await this.deliverAnswers(id, prompt.id);
+        throw new SessionApiError(409, "park_failed", `the bridge did not park the session (${result.error ?? "no park event"}); the turn goes on`);
+      }
+      await this.audit?.({
+        actor: auditActorOf(user), action: "session.park", via: null,
+        detail: { owner: principalOf(session.ownerUserId), sessionId: id, promptId: park.promptId, requests: park.requestIds.length, checkpointId: park.checkpointId, automatic: false, outcome: "ok" },
+      }).catch((error) => console.error(`the audit record session.park of session ${id} failed: ${message(error)}`));
+      if (await this.parkAnswered(id, park)) {
+        await this.resumeParked(id, park, host);
+        return { parked: false, resumed: true, promptId: park.promptId, checkpointId: park.checkpointId };
+      }
+      void this.stopParked(id, ready.sandboxId, host!).catch((error) => console.error(`the stop of the parked session ${id} failed: ${message(error)}`));
+      return { parked: true, promptId: park.promptId, requestIds: park.requestIds, checkpointId: park.checkpointId };
+    });
+  }
+
+  /**
+   * E8a: why the session cannot park now (docs/elicitation.md, section 3.5), or the requests to park and the sandbox.
+   * A cloud sandbox of this control plane with session files, a bridge with the feature `park`, a running prompt whose
+   * open requests are all questions, and no running work except the tool calls of these questions.
+   */
+  private async parkProblem(session: Session, userId: string, host?: SandboxHost): Promise<{ code: string; message: string } | { requestIds: string[]; sandboxId: string }> {
+    const id = session.id;
+    if (session.mode !== "chat" || session.source !== "bridge" || !session.currentSandboxId) return { code: "conflict", message: "only the chat session of a sandbox parks" };
+    if (session.parked) return { code: "parked", message: `the session is parked since ${session.parked.at}` };
+    if (!this.files) return { code: "park_unsupported", message: "this control plane keeps no session files: a park needs a checkpoint" };
+    const sandbox = host?.cloudBackend ? (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId) : undefined;
+    if (!sandbox || sandbox.backend !== host?.cloudBackend || !host.stopSandbox) {
+      return { code: "park_unsupported", message: "only a cloud sandbox of the control plane parks; a local sandbox waits in memory" };
+    }
+    if (!this.hub.hasBridge(id)) return { code: "no_bridge", message: "the session has no connected bridge" };
+    if (!this.bridgeInfo.get(id)?.features.includes(BRIDGE_FEATURE_PARK)) {
+      return { code: "park_unsupported", message: "the bridge of this sandbox cannot park (an image before recipe 38); `sand roll` gives it the current image" };
+    }
+    const prompt = await this.store.processingPrompt(id);
+    const open = prompt && session.status === "running" ? await this.store.listRequests(id, { status: "open" }) : [];
+    if (!open.length) return { code: "not_waiting", message: "no running prompt waits for an answer" };
+    if (open.some((entry) => entry.request.kind !== "question")) {
+      return { code: "not_waiting", message: "an approval or a choice waits: only a session that waits for questions parks" };
+    }
+    const linked = new Set(open.map((entry) => entry.request.toolCallItemId).filter(Boolean));
+    const busy = (await this.store.runningItems(id)).filter((item) => !(item.kind === "tool_call" && linked.has(item.id)));
+    if (busy.length) return { code: "busy", message: `the agent still runs work that a park would stop: ${busy.map((item) => `${item.kind} ${item.id}`).join(", ")}` };
+    return { requestIds: open.map((entry) => entry.id), sandboxId: sandbox.sandboxId };
+  }
+
+  /** E8a: each request of the park is answered (or no longer open). */
+  private async parkAnswered(id: string, park: SessionPark): Promise<boolean> {
+    return (await this.store.parkRequests(id, park.requestIds)).every((request) => request.status !== "open");
+  }
+
+  /** Send the stored answers that the harness of the prompt did not get yet (E2: after `hello`; E8a: after a failed park). */
+  private async deliverAnswers(id: string, promptId: string): Promise<void> {
+    for (const { requestId, resolution } of await this.store.undeliveredRequestAnswers(id, promptId)) {
+      const commandId = newCommandId();
+      if (this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId, resolution })) {
+        await this.store.markRequestDelivered(id, requestId);
+        this.rememberPending(commandId, { sessionId: id, type: "request.resolve" });
+      }
+    }
+  }
+
+  /**
+   * E8a: after the park, stop the harness and the bridge (`shutdown`, reason `park`), then the sandbox (the disk stays).
+   * An answer that came meanwhile resumes the session (after the stop: the start wakes it again).
+   */
+  private async stopParked(id: string, sandboxId: string, host: SandboxHost): Promise<void> {
+    const stopped = await this.sendAndWait(id, { type: "shutdown", commandId: newCommandId(), reason: "park" }, 30_000);
+    if (!stopped.ok) console.error(`the bridge of the parked session ${id} did not stop (${stopped.error ?? "no reason"}); the sandbox stops`);
+    let park = await this.store.parkOf(id);
+    if (!park) return;
+    if (await this.parkAnswered(id, park)) return this.resumeParked(id, park, host);
+    try {
+      await host.stopSandbox!(sandboxId);
+    } catch (error) {
+      // The keep-alive does not run for a parked session: Azure suspends the sandbox after 15 minutes anyway.
+      await this.notice(id, `The parked sandbox did not stop: ${message(error)}. It suspends by itself later.`, "error");
+    }
+    park = await this.store.parkOf(id);
+    if (park && (await this.parkAnswered(id, park))) await this.resumeParked(id, park, host);
+  }
+
+  /**
+   * E8a: when every request of the park has its answer, continue the parked prompt: `prompt.resume` to a connected
+   * bridge, else start the sandbox (a `wake`, or a `revive` with no compute); the `hello` of its bridge sends it. With
+   * no way to start it here, a notice says how. The park ends when the continuation starts (`turn.started`).
+   */
+  private async resumeParked(id: string, park: SessionPark, host?: SandboxHost): Promise<void> {
+    if (!(await this.parkAnswered(id, park))) return;
+    if (this.hub.hasBridge(id)) {
+      const content = continuationText(await this.store.parkRequests(id, park.requestIds));
+      if (this.hub.sendBridge(id, { type: "prompt.resume", commandId: park.resumeCommandId, promptId: park.promptId, content })) {
+        this.rememberPending(park.resumeCommandId, { sessionId: id, type: "prompt.resume", promptId: park.promptId });
+      }
+      return;
+    }
+    const session = await this.store.sessionById(id);
+    if (!session || (await this.wakeSandbox(session, session.ownerUserId, host))) return;
+    // A sandbox that runs with no bridge (the stop did not happen): start the bridge.
+    if (this.startBridgeIn && session.currentSandboxId) {
+      await this.restartBridge(id, this.sessionUser(session), session);
+      return;
+    }
+    await this.notice(id, "The parked question has its answer. Start the sandbox (sand start) to continue the task.", "info");
   }
 
   /**
@@ -1953,6 +2119,8 @@ export class SessionApi {
       }
       // The harness stops. The stop of the sandbox after this is the fence: the source cannot write again.
       await this.sendAndWait(id, { type: "shutdown", commandId: newCommandId(), reason: "move" }, 30_000);
+    } else if (session.parked) {
+      // E8a: a parked session has its checkpoint (of the park) and stays parked: the answer continues it on the target.
     } else if (session.status !== "moving") {
       // No bridge: the last checkpoint counts (a bridge takes one when it stops).
       await this.store.setRuntime(id, { status: "moving" });
@@ -2227,7 +2395,9 @@ export class SessionApi {
         case "hello": {
           hello = true;
           helloProcess = message.process;
-          this.bridgeInfo.set(id, { version: message.bridgeVersion ?? null, image: message.image && /^\d+$/.test(message.image) ? Number(message.image) : null });
+          this.bridgeInfo.set(id, {
+            version: message.bridgeVersion ?? null, image: message.image && /^\d+$/.test(message.image) ? Number(message.image) : null, features: message.features ?? [],
+          });
           }
           const previousProcess = message.process === undefined ? null : await this.store.bridgeProcess(id);
           if (message.process !== undefined && previousProcess !== message.process) harnessRestarted = true;
@@ -2287,7 +2457,7 @@ export class SessionApi {
           if (message.ok || !command) break;
           const events = await this.store.append(id, [{ type: "notice", actor: "bridge", data: { type: "notice", level: "error", message: `the command ${command.type} failed: ${message.error ?? "no reason"}` } }]);
           await this.changed(id, events);
-          if (command.type === "prompt.start" && command.promptId) {
+          if ((command.type === "prompt.start" || command.type === "prompt.resume") && command.promptId) {
             // The turn did not start. The end event fails the prompt, thus the queue can continue.
             const failed = await this.store.append(id, [{ type: "turn.failed", actor: "control", promptId: command.promptId, data: { type: "turn.failed", turnId: message.commandId, message: message.error ?? "the bridge did not start the prompt" } }]);
             await this.changed(id, failed);
@@ -2304,7 +2474,8 @@ export class SessionApi {
       }
     }
     await flush();
-    if (harnessRestarted) {
+    // E8a: a parked prompt has no harness by design: a new harness process continues it (`afterHello`).
+    if (harnessRestarted && !(await this.store.parkOf(id))) {
       const prompt = await this.store.processingPrompt(id);
       if (prompt) await this.interruptLostPrompt(id, prompt.id, "The harness restarted while this prompt was processing. The prompt was interrupted; its work may be incomplete.");
     }
@@ -2400,17 +2571,12 @@ export class SessionApi {
     if (this.hub.sendBridge(id, { type: "configure", commandId: approvalCommandId, approvalMode: approval.approvalMode })) {
       this.rememberPending(approvalCommandId, { sessionId: id, type: "configure", approvalMode: approval.approvalMode });
     }
+    // E8a: a parked harness forgot its requests: the answers go in the continuation, not one by one.
+    const parked = await this.store.parkOf(id);
+    if (parked) return this.resumeParked(id, parked);
     if (!harnessRestarted && process !== undefined) {
       const prompt = await this.store.processingPrompt(id);
-      if (prompt) {
-        for (const { requestId, resolution } of await this.store.undeliveredRequestAnswers(id, prompt.id)) {
-          const commandId = newCommandId();
-          if (this.hub.sendBridge(id, { type: "request.resolve", commandId, requestId, resolution })) {
-            await this.store.markRequestDelivered(id, requestId);
-            this.rememberPending(commandId, { sessionId: id, type: "request.resolve" });
-          }
-        }
-      }
+      if (prompt) await this.deliverAnswers(id, prompt.id);
     }
     const session = await this.store.sessionById(id);
     const prompt = await this.store.processingPrompt(id);
@@ -2592,6 +2758,33 @@ export class SessionApi {
     if (session.via) for (const wake of this.serviceWaiters.get(session.via) ?? []) wake();
     this.hub.emitList(session.ownerUserId, { id, ...(Object.keys(session.labels).length ? { labels: session.labels } : {}), status: session.status, attention: session.attention, statusVersion: session.statusVersion, lastSeq: session.lastSeq });
   }
+}
+
+/**
+ * E8a: the text of the continuation of a parked prompt (docs/elicitation.md, section 3.5). The answers have the shape of
+ * the result of the omp `ask` tool: the values by field name for a form; else by the text (or header) of each question,
+ * a list for a question with more than one choice. `via` on an answer: a service answered ("the caller").
+ */
+export function continuationText(requests: (Pick<OpenRequest, "request" | "resolution"> & { via: string | null })[]): string {
+  const calls = [...new Set(requests.map(({ request }) => request.toolCallItemId).filter((id): id is string => !!id))];
+  const answers: Record<string, string | string[]> = {};
+  for (const { request, resolution } of requests) {
+    if (resolution?.type !== "answer") continue;
+    if (resolution.fields) {
+      Object.assign(answers, resolution.fields);
+      continue;
+    }
+    (request.questions ?? []).forEach((question, index) => {
+      const values = resolution.values[index] ?? [];
+      answers[question.header ?? question.text] = question.multiSelect || values.length > 1 ? values : (values[0] ?? "");
+    });
+  }
+  const call = calls.length === 0 ? "Your `ask` call shows" : calls.length === 1 ? `Your \`ask\` call ${calls[0]} shows` : `Your \`ask\` calls ${calls.join(", ")} show`;
+  return [
+    `[sand] This sandbox was suspended while your question waited, and omp started again. ${call} "outcome unknown": that is the restart, not a failure. The answer of ${requests.some((entry) => entry.via) ? "the caller" : "the owner"} is:`,
+    JSON.stringify(answers),
+    "Continue the task with this answer. Do not ask the same question again.",
+  ].join("\n");
 }
 
 /**

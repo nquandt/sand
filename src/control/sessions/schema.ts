@@ -157,6 +157,13 @@ const COMMON = [
   // A session with no row is from before E6 (`questionsOf`). A new table: an old database needs no ALTER TABLE.
   `CREATE TABLE IF NOT EXISTS session_questions (
     session_id TEXT PRIMARY KEY, route TEXT NOT NULL, escalate_after_seconds INTEGER, parent TEXT, updated_at TEXT NOT NULL)`,
+  // E8a (docs/elicitation.md, section 3.5): a parked session. The prompt `prompt_id` waits for the answers of
+  // `request_ids` (JSON); `checkpoint_id` is the checkpoint of the park, `process` the harness process that stopped, and
+  // `resume_command_id` the command ID of the continuation (the bridge runs it one time). The row goes when the
+  // continuation starts or the prompt ends. A new table: an old database needs no ALTER TABLE.
+  `CREATE TABLE IF NOT EXISTS session_parks (
+    session_id TEXT PRIMARY KEY, prompt_id TEXT NOT NULL, request_ids TEXT NOT NULL, checkpoint_id TEXT, process INTEGER,
+    resume_command_id TEXT NOT NULL, at TEXT NOT NULL)`,
 ];
 
 const SQLITE_TEXT = [
