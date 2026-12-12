@@ -8,10 +8,13 @@
  * - E8a: `park` checkpoints and stops the harness of a turn that waits for answers; `prompt.resume` runs its continuation
  *   once for each command ID (docs/elicitation.md, section 3.5).
  * - 401, 403, 404, 410: the bridge stops. A 409 is transient; a superseded stream gets an explicit `superseded` frame and stops cleanly.
+ * - Except a 401 `egress_ticket_replaced` (EGRESS_TICKET_REPLACED): the egress rules of the sandbox changed and its egress
+ *   still sent the ticket before them. The bridge connects again (the spool stays) while such answers came for less
+ *   than the reconnect window; a success ends that window.
  * - The durable event spool holds at most 64 MiB of unacknowledged events; a full spool stops the bridge and harness.
  */
 import type { BridgeDown, BridgeUp, NativeHandle, RestorePlan } from "../contract/session.ts";
-import { BRIDGE_FEATURE_PARK } from "../contract/types.ts";
+import { BRIDGE_FEATURE_PARK, EGRESS_TICKET_REPLACED } from "../contract/types.ts";
 import type { AdapterSink, ChatAdapter, Draft, TaggedEvent } from "./adapter.ts";
 import { writeBody } from "./restore.ts";
 import type { Spool, SpoolEntry } from "./spool.ts";
@@ -66,6 +69,18 @@ export class BridgeRefused extends Error {
 
 const BATCH = 500;
 
+/** True: the body of an answer is the error `egress_ticket_replaced` of the control plane. */
+function ticketReplaced(text: string): boolean {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const error = body && typeof body === "object" && "error" in body ? body.error : null;
+  return !!error && typeof error === "object" && "code" in error && error.code === EGRESS_TICKET_REPLACED;
+}
+
 export class Bridge implements AdapterSink {
   adapter!: ChatAdapter;
   private readonly fetch: Fetch;
@@ -96,6 +111,8 @@ export class Bridge implements AdapterSink {
   private reposSent: string | null = null;
   /** The discovery of the turn end, while it runs. */
   private reposRun: Promise<void> | null = null;
+  /** The time of the first `egress_ticket_replaced` since the last request that the control plane accepted, or null. */
+  private replacedSince: number | null = null;
 
   constructor(private readonly options: BridgeOptions) {
     this.fetch = options.fetch ?? ((request) => fetch(request));
@@ -216,7 +233,8 @@ export class Bridge implements AdapterSink {
       while (!this.stopped) {
         try {
           await this.connectOnce(() => {
-            wait = first;
+            // While the egress sends a replaced ticket, the POSTs fail after each welcome: the wait keeps growing.
+            if (this.replacedSince === null) wait = first;
             disconnectedAt = null;
           });
         } catch (error) {
@@ -286,7 +304,12 @@ export class Bridge implements AdapterSink {
   async getRestorePlan(): Promise<RestorePlan | null> {
     const response = await this.fetch(new Request(this.url("restore"), { headers: this.headers() }));
     if (response.status === 404 || response.status === 501) return null;
-    if ([401, 403, 410].includes(response.status)) throw new BridgeRefused(response.status, `the control plane refused the restore: ${response.status}`);
+    if ([401, 403, 410].includes(response.status)) {
+      const text = await response.text();
+      // A replaced ticket: the caller tries again (restoreSession).
+      if (response.status === 401 && ticketReplaced(text)) throw new Error(`the restore plan gave 401: ${text}`);
+      throw new BridgeRefused(response.status, `the control plane refused the restore: ${response.status}`);
+    }
     if (response.status !== 200) throw new Error(`the restore plan gave ${response.status}`);
     // The image has no zod: the control plane makes the plan from its schema. Check only the shape.
     const plan = (await response.json()) as RestorePlan;
@@ -363,6 +386,23 @@ export class Bridge implements AdapterSink {
     return { ...(this.options.token ? { authorization: `Bearer ${this.options.token}` } : {}), ...extra };
   }
 
+  /**
+   * A refusal `401 egress_ticket_replaced` (src/contract/types.ts): the egress rules of the sandbox changed, and its
+   * egress still sent the ticket before them. True: connect again (the spool stays), while such refusals came for less
+   * than the reconnect window since the last accepted request. False: another refusal, or the window ended: stop.
+   */
+  private replacedRetry(status: number, text: string): boolean {
+    if (status !== 401 || !ticketReplaced(text)) return false;
+    const now = Date.now();
+    this.replacedSince ??= now;
+    if (now - this.replacedSince < (this.options.reconnectLimitMs ?? 15 * 60_000)) {
+      this.log("the egress rules of the sandbox changed and the old ticket came; connecting again");
+      return true;
+    }
+    this.log("the egress still sends a replaced ticket after the reconnect window; stopping");
+    return false;
+  }
+
   private async connectOnce(onWelcome: () => void): Promise<void> {
     const abort = new AbortController();
     this.abort = abort;
@@ -374,7 +414,9 @@ export class Bridge implements AdapterSink {
       clearTimeout(timer);
     }
     if ([401, 403, 404, 410].includes(response.status)) {
-      throw new BridgeRefused(response.status, `the control plane refused the bridge: ${response.status} ${await response.text()}`);
+      const text = await response.text();
+      if (this.replacedRetry(response.status, text)) throw new Error(`the command stream gave 401, the egress rules of the sandbox changed: ${text}`);
+      throw new BridgeRefused(response.status, `the control plane refused the bridge: ${response.status} ${text}`);
     }
     if (response.status !== 200 || !response.body) throw new Error(`the command stream gave ${response.status}`);
     this.lastFrame = Date.now();
@@ -481,10 +523,11 @@ export class Bridge implements AdapterSink {
           const text = await response.text();
           this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
           this.log(`a POST gave ${response.status}: ${text}`);
-          if ([401, 403, 404, 410].includes(response.status)) this.stop();
+          if ([401, 403, 404, 410].includes(response.status) && !this.replacedRetry(response.status, text)) this.stop();
           else this.abort?.abort();
           break;
         }
+        this.replacedSince = null;
         if (events.length) this.sentSeq = Math.max(this.sentSeq, events.at(-1)!.bridgeSeq);
         const answer = (await response.json()) as { ackedBridgeSeq?: number };
         if (typeof answer.ackedBridgeSeq === "number") spool.ack(answer.ackedBridgeSeq);

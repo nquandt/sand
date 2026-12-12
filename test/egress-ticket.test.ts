@@ -1,11 +1,20 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { toAzureRule } from "../src/backends/azure.ts";
 import { FakeBackend } from "../src/backends/fake.ts";
+import type { ChatAdapter } from "../src/bridge/adapter.ts";
+import { Bridge, BridgeRefused } from "../src/bridge/bridge.ts";
+import { Spool } from "../src/bridge/spool.ts";
+import type { RequestRule } from "../src/contract/backend.ts";
+import { EGRESS_TICKET_REPLACED } from "../src/contract/types.ts";
 import { parseAgentSettings } from "../src/control/agents.ts";
-import { EGRESS_RENEW_MS, EGRESS_TICKET_MS, egressPath, openEgressTicket, sealEgressTicket } from "../src/control/egress-ticket.ts";
+import { EGRESS_GRACE_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, egressPath, openEgressTicket, sealEgressTicket } from "../src/control/egress-ticket.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, hashToken } from "../src/control/service.ts";
+import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
 
 /**
@@ -29,17 +38,29 @@ const settings = parseAgentSettings(
   }),
 );
 
-/** A fake Azure backend with egress rules; it counts the rule changes. */
+/**
+ * A fake Azure backend with egress rules; it counts the rule changes. `applied`: the rules that its egress sends now.
+ * With `lag`, a new policy is accepted (`rules`) but its egress keeps the one before until `apply()`: the propagation
+ * of Azure, ended by the test.
+ */
 class RulesBackend extends FakeBackend {
   ruleCalls = 0;
+  lag = false;
+  readonly applied = new Map<string, RequestRule[]>();
   constructor() {
     super({ kind: "azure", requestRules: true });
     const rules = this.requestRules!;
     const setRules = rules.setRules.bind(rules);
     rules.setRules = async (placement, list) => {
       this.ruleCalls += 1;
-      return setRules(placement, list);
+      await setRules(placement, list);
+      if (!this.lag) this.applied.set(placement.ref, structuredClone(list));
     };
+  }
+
+  /** The egress sends the last accepted policy of each sandbox from now. */
+  apply(): void {
+    for (const [ref, list] of this.rules) this.applied.set(ref, structuredClone(list));
   }
 }
 
@@ -272,7 +293,7 @@ describe("the ticket in the rules", () => {
 });
 
 describe("the renewal", () => {
-  test("the sweep renews the rules before the end, with a margin, once; the old ticket stops", async () => {
+  test("the sweep renews the rules before the end, with a margin, once; the old ticket stops after the grace", async () => {
     const { id, ticket } = await sandbox();
     expect(cloud.ruleCalls).toBe(1);
     // 5 hours later 3 hours are left: more than the margin of 2 hours, nothing changes.
@@ -287,7 +308,10 @@ describe("the renewal", () => {
     expect(next).not.toBe(ticket);
     expect((await openEgressTicket(sealer, next))!.x).toBe(clock + EGRESS_TICKET_MS);
     expect((await entryOf(id)).rules!.expiresAt).toBe(new Date(clock + EGRESS_TICKET_MS).toISOString());
-    // Only the ticket of the current rules holds, before the end of the old one.
+    // The old ticket holds only for the grace of the change (the policy can still send it), then only the current one.
+    expect(await egress(next)).toBe(200);
+    expect(await egress(ticket)).toBe(200);
+    clock += EGRESS_GRACE_MS;
     expect(await egress(next)).toBe(200);
     expect(await egress(ticket)).toBe(401);
     // A second sweep at once changes nothing.
@@ -355,6 +379,8 @@ describe("the renewal", () => {
     } finally {
       console.error = error;
     }
+    expect(await egress(ticket)).toBe(200);
+    clock += EGRESS_GRACE_MS;
     expect(await egress(ticket)).toBe(401);
     expect(await egress(await ticketOf(id))).toBe(200);
   });
@@ -400,5 +426,214 @@ describe("the upgrade from the rules of 0.31 (the sandbox token in the policy)",
     expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`, { fresh: true })).body.rules).toBe("set");
     expect(await egress(token)).toBe(401);
     expect(await ticketOf(id)).toStartWith("sbe_");
+  });
+});
+
+describe("the swap: a change of the rules while the egress still sends the ticket before", () => {
+  /** The answer of the control plane to a ticket on a path of the rules: 200, or "401 <code>". */
+  async function answer(ticket: string): Promise<string | number> {
+    const response = await service.fetch(new Request("http://control.test/bridge/v1/program", { headers: { authorization: `Bearer ${ticket}` } }));
+    if (response.status !== 401) return 200;
+    const body: unknown = await response.json();
+    const error = body && typeof body === "object" && "error" in body ? body.error : null;
+    return `401 ${error && typeof error === "object" && "code" in error ? String(error.code) : "?"}`;
+  }
+  /** A change of the rules on the same placement (as a relay grant that starts or ends): the ticket that it replaced. */
+  async function change(id: string): Promise<string> {
+    const before = await ticketOf(id);
+    const rules = (await entryOf(id)).rules!;
+    // The rules are due now (the shape of the rules of this deployment cannot change in a test with no feeds or relay).
+    await store.setSandboxRules("id-alice", id, { ...rules, expiresAt: new Date(clock).toISOString() });
+    expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
+    expect(await ticketOf(id)).not.toBe(before);
+    return before;
+  }
+
+  test("the ticket before holds for the grace as the caller of the current record, then gets egress_ticket_replaced", async () => {
+    const { id, ticket } = await sandbox();
+    clock = START + EGRESS_TICKET_MS - EGRESS_RENEW_MS;
+    expect(await service.renewEgressTickets()).toEqual({ renewed: [id], hosts: [] });
+    const next = await ticketOf(id);
+    const entry = await entryOf(id);
+    expect(await answer(ticket)).toBe(200);
+    const caller = await authAs(ticket, "GET", "/bridge/v1/program");
+    expect([caller.kind, caller.token.hash, caller.egress]).toEqual(["sandbox", entry.rules!.hash, true]);
+    // The old record itself is revoked: only the grace of the rules record admits the ticket.
+    expect((await store.getSandboxToken((await openEgressTicket(sealer, ticket))!.t))!.revokedAt).not.toBeNull();
+    clock += EGRESS_GRACE_MS - 1;
+    expect(await answer(ticket)).toBe(200);
+    clock += 1;
+    expect(await answer(ticket)).toBe(`401 ${EGRESS_TICKET_REPLACED}`);
+    expect(await answer(next)).toBe(200);
+    // Not after a change of the generation of the placement.
+    clock -= 1;
+    await store.putSandbox({ ...entry, cloud: { ...entry.cloud!, generation: entry.cloud!.generation + 1 } });
+    expect(await answer(ticket)).toBe("401 unauthenticated");
+    expect(await answer(next)).toBe("401 unauthenticated");
+  });
+
+  test("changes in a row: each ticket before holds in its grace; the oldest beyond EGRESS_REPLACED_MAX stops", async () => {
+    const { id } = await sandbox();
+    const before: string[] = [];
+    for (let n = 0; n < EGRESS_REPLACED_MAX + 1; n++) before.push(await change(id));
+    expect(await answer(await ticketOf(id))).toBe(200);
+    expect(await answer(before[0]!)).toBe("401 unauthenticated");
+    for (const ticket of before.slice(1)) expect(await answer(ticket)).toBe(200);
+  });
+
+  test("a fresh token stops the ticket before at once, also one in its grace", async () => {
+    const { id } = await sandbox();
+    const first = await change(id);
+    const second = await ticketOf(id);
+    expect(await answer(first)).toBe(200);
+    expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`, { fresh: true })).body.rules).toBe("set");
+    expect(await answer(first)).toBe("401 unauthenticated");
+    expect(await answer(second)).toBe("401 unauthenticated");
+    expect(await answer(await ticketOf(id))).toBe(200);
+    expect((await entryOf(id)).rules!.replaced).toBeUndefined();
+  });
+
+  test("a revoke stops the ticket before at once, in its grace and after it", async () => {
+    const { id } = await sandbox();
+    const first = await change(id);
+    await store.revokeSandbox("id-alice", id, new Date(clock).toISOString());
+    expect(await answer(first)).toBe("401 unauthenticated");
+    expect(await answer(await ticketOf(id))).toBe("401 unauthenticated");
+    clock += EGRESS_GRACE_MS;
+    expect(await answer(first)).toBe("401 unauthenticated");
+  });
+
+  describe("the bridge behind the egress of the sandbox", () => {
+    const folders: string[] = [];
+    const stops: (() => Promise<void>)[] = [];
+    afterEach(async () => {
+      for (const stop of stops.splice(0)) await stop();
+      for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+    });
+
+    // The bridge runs its own reconnect timers (retryMs) on the real clock, and tells nothing when it delivered: poll.
+    async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
+      const end = Date.now() + 8000;
+      while (!(await check())) {
+        if (Date.now() > end) throw new Error(`timed out: ${what}`);
+        await Bun.sleep(5);
+      }
+    }
+
+    /**
+     * A cloud sandbox with a chat session, and a bridge whose requests go through the egress of the fake backend: it
+     * adds the ticket of the policy that the egress applies now (`cloud.applied`), as Azure does.
+     */
+    async function rig() {
+      const sessions = await sqliteSessionStore();
+      const plane = new ControlPlane({
+        store, sessions, verifier, allowedUsers: new Set(["id-alice"]), sealer, providers: [], cloud, cloudImage: "sand-base",
+        cloudLocation: "testregion", plainRules: true, publicUrl: "http://control.test", now: () => new Date(clock),
+      } as ConstructorParameters<typeof ControlPlane>[0]);
+      /** The fields of the answers that the rig reads. */
+      type Answer = { sandbox?: { sandboxId: string }; session?: { id: string }; rules?: string; bridge?: boolean };
+      const call = async (method: string, path: string, body?: unknown) => {
+        const response = await plane.fetch(new Request(`http://control.test${path}`, {
+          method, headers: { authorization: "Bearer alice", "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+        }));
+        return { status: response.status, body: (await response.json()) as Answer };
+      };
+      const made = await call("POST", "/v1/sandboxes", { name: "swap" });
+      expect(made.status).toBe(201);
+      const id = made.body.sandbox!.sandboxId;
+      expect((await call("POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
+      const created = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", title: "swap", sandboxId: id });
+      expect(created.status).toBe(201);
+      const sessionId = created.body.session!.id;
+      const ref = (await entryOf(id)).cloud!.ref;
+      const sent: string[] = [];
+      const folder = mkdtempSync(join(tmpdir(), "sand-swap-"));
+      folders.push(folder);
+      const spool = Spool.open(join(folder, sessionId));
+      const logs: string[] = [];
+      const bridge = new Bridge({
+        baseUrl: "http://control.test",
+        token: null,
+        sessionId,
+        spool,
+        retryMs: [5, 20],
+        log: (line) => void logs.push(line),
+        fetch: async (request) => {
+          const rule = (cloud.applied.get(ref) ?? []).find((item) => item.path === "/bridge/*")!;
+          const headers = new Headers(request.headers);
+          for (const [name, value] of Object.entries(rule.headers)) headers.set(name, value);
+          sent.push(headers.get("authorization")!.replace(/^Bearer /, ""));
+          return plane.fetch(new Request(request, { headers }));
+        },
+      });
+      const adapter: ChatAdapter = {
+        harness: "omp", capabilities: [], harnessVersion: undefined, processNumber: 1, native: () => undefined,
+        start: async () => {}, running: () => true, prompt: async () => {}, interrupt: async () => {}, answer: async () => {},
+        configure: async () => {}, stop: async () => {},
+      };
+      bridge.adapter = adapter;
+      let ended: "stopped" | "refused" | null = null;
+      const running = bridge.run().then(() => void (ended = "stopped"), (error) => void (ended = error instanceof BridgeRefused ? "refused" : "stopped"));
+      stops.push(async () => {
+        bridge.stop();
+        await running;
+        plane.dockerHosts?.close();
+      });
+      await until(async () => (await call("GET", `/v1/sessions/${sessionId}`)).body.bridge === true, "the bridge connects");
+      let n = 0;
+      /** An event of the harness; true when the control plane acknowledged every event of the spool. */
+      const emit = () => bridge.events([{ promptId: null, event: { type: "notice", level: "info", message: `event ${++n}` } }]);
+      const delivered = () => spool.acked === spool.bridgeSeq && spool.bridgeSeq === n;
+      return { id, call, bridge, spool, logs, sent, emit, delivered, ended: () => ended };
+    }
+
+    test("the bridge keeps going through the swap, connects again after the grace, and delivers each event once", async () => {
+      const r = await rig();
+      const old = await ticketOf(r.id);
+      r.emit();
+      await until(r.delivered, "the first event");
+      // A change of the rules (the renewal; a relay grant that starts or ends is the same) that Azure applies late.
+      cloud.lag = true;
+      clock = START + EGRESS_TICKET_MS - EGRESS_RENEW_MS;
+      expect(await service.renewEgressTickets()).toEqual({ renewed: [r.id], hosts: [] });
+      expect(await ticketOf(r.id)).not.toBe(old);
+      // In the grace the egress still sends the old ticket, and the control plane takes it.
+      r.emit();
+      await until(r.delivered, "an event in the grace");
+      expect(r.sent.at(-1)).toBe(old);
+      // After the grace: 401 egress_ticket_replaced; the bridge connects again and keeps its spool.
+      clock += EGRESS_GRACE_MS;
+      r.emit();
+      await until(() => r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED)), "the refusal of the replaced ticket");
+      expect(r.delivered()).toBe(false);
+      expect(r.ended()).toBeNull();
+      // Azure applies the new policy: the next connection delivers the event.
+      cloud.apply();
+      await until(r.delivered, "the event after the new policy applies");
+      expect(r.ended()).toBeNull();
+      expect(r.sent.at(-1)).toBe(await ticketOf(r.id));
+      expect(r.logs.some((line) => line.includes("stopping"))).toBe(false);
+    });
+
+    test("a revoke in the grace stops the bridge", async () => {
+      const r = await rig();
+      cloud.lag = true;
+      clock = START + EGRESS_TICKET_MS - EGRESS_RENEW_MS;
+      expect(await service.renewEgressTickets()).toEqual({ renewed: [r.id], hosts: [] });
+      await store.revokeSandbox("id-alice", r.id, new Date(clock).toISOString());
+      r.emit();
+      await until(() => r.ended() !== null, "the bridge stops");
+      expect(r.logs.some((line) => line.includes("401") && line.includes("unauthenticated"))).toBe(true);
+      expect(r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED))).toBe(false);
+    });
+
+    test("a fresh token stops the bridge while the egress still sends the ticket before", async () => {
+      const r = await rig();
+      cloud.lag = true;
+      expect((await r.call("POST", `/v1/sandboxes/${r.id}/token`, { fresh: true })).body.rules).toBe("set");
+      r.emit();
+      await until(() => r.ended() !== null, "the bridge stops");
+      expect(r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED))).toBe(false);
+    });
   });
 });

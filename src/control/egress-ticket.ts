@@ -13,13 +13,21 @@ import type { Sealer } from "./seal.ts";
  * - `r`, `g`: the placement (its reference and generation) whose policy holds it;
  * - `h`: the shape hash of the rules (the rules with no token, see `ruleShape` in service.ts);
  * - `t`: the hash of the sandbox token record that the ticket stands for (each rule change makes a new record and
- *   revokes the one before, so only the ticket of the current rules holds);
+ *   revokes the one before);
  * - `p`: the purpose, always "egress";
  * - `x`: the end time (ms since 1970).
  *
  * The control plane accepts a ticket only on the paths of the rules (`egressPath`), never on "/v1"; it maps the ticket
  * to the sandbox caller of the record `t`, refuses it after `x`, after a change of the placement or generation, after a
- * change of the rules, and after a revoke. A ticket cannot make a child token.
+ * change of the rules (once the grace below ends), and after a revoke. A ticket cannot make a child token.
+ *
+ * The swap: Azure applies a new policy some time after it accepted it (about 1 to 3 s, and longer under load), and
+ * until then its egress still adds the ticket before. A change of the rules on the same placement and generation (a
+ * relay grant that starts or ends, a renewal, new feeds; not a fresh token) thus keeps the replaced ticket for
+ * EGRESS_GRACE_MS (`RulesRecord.replaced`). In that time it is the caller of the current record, so a revoke or a fresh
+ * token stops it at once as it stops the current ticket. After the grace it gets `401 egress_ticket_replaced`
+ * (EGRESS_TICKET_REPLACED of src/contract/types.ts), which a client may retry; every other refusal is `401
+ * unauthenticated`.
  */
 
 /** The prefix of an egress ticket. Never "sbt_": a ticket is no sandbox token. */
@@ -40,6 +48,14 @@ export const EGRESS_TICKET_MS = 8 * 60 * 60 * 1000;
  * suspended) has 2 hours of tries before the ticket ends. A ticket is thus renewed after 6 hours.
  */
 export const EGRESS_RENEW_MS = 2 * 60 * 60 * 1000;
+/**
+ * How long a ticket that a change of the rules replaced still holds (see "The swap" above): 10 minutes, far more than
+ * the propagation of a policy. The replaced ticket is no more than the current one: the same sandbox, placement,
+ * paths and caller (the current record), and a reader of the old policy can read the new one. At most
+ * EGRESS_REPLACED_MAX replaced tickets are kept.
+ */
+export const EGRESS_GRACE_MS = 10 * 60 * 1000;
+export const EGRESS_REPLACED_MAX = 4;
 
 export interface EgressTicketFacts {
   /** The owner. */

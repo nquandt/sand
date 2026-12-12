@@ -53,12 +53,12 @@ import {
 import { LoginExpired, type LoginResult, type ProviderAdapter } from "./provider.ts";
 import type { Sealer } from "./seal.ts";
 import { NotifyConfigurationError, NotifyDeliveryError, TeamsNotifications, type NotifyFetch } from "./notify.ts";
-import { EGRESS_RENEW_MS, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
+import { EGRESS_GRACE_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
 import { relayGrantToken } from "./relay-token.ts";
 import type { KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
 import { grantLive } from "./store.ts";
 import { type Backend, type DockerHosts, isSettled, LOCAL_FORWARD_HEADERS, type PlacementState, type RequestRule } from "../contract/backend.ts";
-import { type ExecRequest, type Placement, SandError, type SandboxSpec, validateSpec } from "../contract/types.ts";
+import { EGRESS_TICKET_REPLACED, type ExecRequest, type Placement, SandError, type SandboxSpec, validateSpec } from "../contract/types.ts";
 import type { LoginStatus, CloudState } from "../client/control.ts";
 import { AZURE_LOGIN, CLAUDE_ENV_PREFIX, connectSandbox, OMP_SETUP_DONE, OUTSIDE_TOKEN } from "../client/gateway.ts";
 import { ensureLink } from "../client/link.ts";
@@ -3049,6 +3049,11 @@ export class ControlPlane {
    * The caller of an egress ticket (src/control/egress-ticket.ts): the sandbox of the record that the ticket stands
    * for, as a sandbox token would be, but only on the paths of the egress rules. Refused: another path, the end time,
    * a different placement or generation, rules that changed since (a new record), a revoke.
+   *
+   * A ticket of the rules before (`rules.replaced`: a change of the rules on this placement, not a fresh token) is the
+   * caller of the current record until its grace ends: the policy can still send it ("The swap"). Then it gets `401
+   * egress_ticket_replaced`, which a client may retry. The current record is checked first, so after a revoke (or a
+   * fresh token, which keeps no replaced ticket) each ticket gets `401 unauthenticated`.
    */
   private async egressCaller(ticket: string, request: Request): Promise<Extract<Caller, { kind: "sandbox" }>> {
     if (!egressPath(request.method, new URL(request.url).pathname)) {
@@ -3057,18 +3062,25 @@ export class ControlPlane {
     const refused = () => new HttpError(401, "unauthenticated", "the egress ticket is not valid");
     const facts = await openEgressTicket(this.sealer, ticket);
     if (!facts) throw refused();
-    if (facts.x <= this.now().getTime()) {
+    const now = this.now().getTime();
+    if (facts.x <= now) {
       throw new HttpError(401, "unauthenticated", "the egress ticket has ended; the control plane renews it in the rules of the sandbox");
     }
     const entry = await this.store.getSandbox(facts.u, facts.s);
     const rules = entry?.rules;
     if (!entry || !entry.cloud || !rules || this.proxyMode(entry) !== "cloud") throw refused();
     if (entry.cloud.ref !== facts.r || entry.cloud.generation !== facts.g) throw refused();
-    if (rules.ref !== facts.r || rules.generation !== facts.g || rules.shape !== facts.h || rules.hash !== facts.t) throw refused();
-    const record = await this.store.getSandboxToken(facts.t);
+    if (rules.ref !== facts.r || rules.generation !== facts.g) throw refused();
+    const current = rules.shape === facts.h && rules.hash === facts.t;
+    const replaced = current ? undefined : rules.replaced?.find((item) => item.hash === facts.t && item.shape === facts.h);
+    if (!current && !replaced) throw refused();
+    const record = await this.store.getSandboxToken(rules.hash);
     const fits = record && !record.revokedAt && record.userId === facts.u && record.sandboxId === facts.s;
     const user = fits ? await this.store.getUser(record.userId) : null;
     if (!record || !user) throw refused();
+    if (replaced && Date.parse(replaced.until) <= now) {
+      throw new HttpError(401, EGRESS_TICKET_REPLACED, "the egress rules of the sandbox changed, and its egress still sent the ticket before them; try again");
+    }
     await this.requireAllowedUser(user.id);
     return { kind: "sandbox", user, token: record, egress: true };
   }
@@ -5190,12 +5202,20 @@ export class ControlPlane {
       await this.store.replaceSandboxToken(hash, null, this.now().toISOString()).catch(() => 0);
       throw error;
     }
+    // The policy can still send the ticket of the rules before for a while ("The swap", src/control/egress-ticket.ts):
+    // it holds for EGRESS_GRACE_MS from now as the caller of the new record, and then gets `401 egress_ticket_replaced`.
+    // Only a ticket (not the sandbox token of the rules of 0.31), only on the same placement and generation, never after
+    // a fresh token. The newest EGRESS_REPLACED_MAX stay.
+    const replaced = !fresh && old?.expiresAt && old.ref === placement.ref && old.generation === placement.generation
+      ? [{ hash: old.hash, shape: old.shape, until: new Date(this.now().getTime() + EGRESS_GRACE_MS).toISOString() }, ...(old.replaced ?? [])].slice(0, EGRESS_REPLACED_MAX)
+      : [];
     await this.store.setSandboxRules(caller.user.id, sandboxId, {
-      hash, ref: placement.ref, generation: placement.generation, shape, expiresAt: new Date(end).toISOString(),
+      hash, ref: placement.ref, generation: placement.generation, shape, expiresAt: new Date(end).toISOString(), ...(replaced.length ? { replaced } : {}),
     });
     this.renewWait.delete(`${caller.user.id}/${sandboxId}`);
-    // Now the new rules apply, thus the old record (and the ticket or the token of the old rules) can stop. Its child
-    // tokens move to the new record: the delegated sandboxes keep their access, and a revoke of the sandbox still revokes them.
+    // Now the new rules apply, thus the old record (and the token of the old rules) can stop; a replaced ticket above is
+    // the caller of the new record. Its child tokens move to the new record: the delegated sandboxes keep their access,
+    // and a revoke of the sandbox still revokes them.
     const revoked = dropped + (old && !fresh ? await this.store.replaceSandboxToken(old.hash, hash, this.now().toISOString()) : 0);
     await this.audit(caller, "sandbox.token", { sandboxId, outside: true, rules: "set", ...(fresh ? { fresh } : {}), ...(reason ? { reason } : {}), revoked });
     return { token: OUTSIDE_TOKEN, sandboxId, credentialsOutside: true, rules: "set" };

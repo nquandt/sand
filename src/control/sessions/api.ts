@@ -1719,7 +1719,7 @@ export class SessionApi {
     }
     if (!this.hub.hasBridge(id)) return { code: "no_bridge", message: "the session has no connected bridge" };
     if (!this.bridgeInfo.get(id)?.features.includes(BRIDGE_FEATURE_PARK)) {
-      return { code: "park_unsupported", message: "the bridge of this sandbox cannot park (an image before recipe 38); `sand roll` gives it the current image" };
+      return { code: "park_unsupported", message: "the bridge of this sandbox cannot park (an image before recipe 39); `sand roll` gives it the current image" };
     }
     const prompt = await this.store.processingPrompt(id);
     const open = prompt && session.status === "running" ? await this.store.listRequests(id, { status: "open" }) : [];

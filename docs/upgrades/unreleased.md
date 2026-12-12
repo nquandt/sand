@@ -2,7 +2,7 @@
 version: unreleased
 from: 0.32.0
 deploy: same-flags
-image-recipe: 38
+image-recipe: 39
 database: additive
 rollback: yes
 cli: any
@@ -46,10 +46,16 @@ it a page is as before.
 ## The deploy
 
 The usual command. The changed bridge inputs (the E2 request contract, the E6 harness settings with the route `off`,
-and the E8a `park` and `prompt.resume` commands) produce base image recipe 38 (recipes 36 and 37 were not released).
+and the E8a `park` and `prompt.resume` commands) produce base image recipe 39 (recipes 36 to 38 were not released).
 A sandbox on an older image keeps the `ask` tool of omp with the route `off` (its bridge does not ask for the harness
 settings) and cannot be parked (its bridge has no feature `park`: `409 park_unsupported`) until it gets the new image
 (`sand roll`). A new bridge with an older control plane works as before: the older `hello` schema drops `features`.
+
+The fix of the egress ticket swap (CHANGELOG "Fix (egress tickets, Azure)") needs no step. Its control plane part
+applies at the deploy to every running cloud sandbox: after a change of its egress rules (a relay grant that starts
+or ends, the renewal, new feeds) the old ticket holds for 10 minutes, so a bridge of 0.32.0 no longer stops in that
+window. The retry of the bridge on `401 egress_ticket_replaced` comes with base image recipe 39 (the deploy builds
+it) and with the bridge of the release that `sand-bridge-start` downloads at its next start.
 
 ## After the deploy
 
@@ -69,9 +75,12 @@ Sand injects it as the `SAND_NOTIFY_TEAMS_URL` secret reference. Its host must p
 ## Checks
 
 - `GET /v1/version` gives the new version.
+- Egress tickets: in a cloud sandbox with a chat session, run one Docker command (a relay grant starts), wait more
+  than 30 minutes with no Docker use (the Docker host stops, the grant ends, the rules change) and send a prompt
+  around that time: the prompt completes, and the chat bridge does not restart.
 - E6: `PATCH /v1/sessions/<id>` with `{"questions": {"route": "off"}}` on a test session gives `questions.route: "off"`
   in the answer; a new omp start in its sandbox has no `ask` tool.
-- E8a (a cloud sandbox on recipe 38): `sand new --prompt "ask me which database to use, with the ask tool"`, then
+- E8a (a cloud sandbox on recipe 39): `sand new --prompt "ask me which database to use, with the ask tool"`, then
   `POST /v1/sessions/<id>/park` gives `parked: true`; the sandbox stops; `sand answer` starts it, and `sand wait`
   returns the result of the prompt.
 - R-7 (when the host has the mode `app`): `POST /v1/sessions` of the host with `x-sand-on-behalf-of`, `x-via:
@@ -85,6 +94,9 @@ Sand injects it as the `SAND_NOTIFY_TEAMS_URL` secret reference. Its host must p
 ## Rollback
 
 A deploy of 0.32.0 is possible.
+
+Egress tickets: 0.32.0 ignores the field `replaced` of a rules record; it again revokes the old ticket at each rule
+change, so a bridge can again stop in the swap window.
 
 E6 and E4: the new table and columns stay; 0.32.0 does not read them. After a rollback a service may again answer
 the requests of its sessions in every route, the escalate timer stops, and the route `off` is ignored at the next

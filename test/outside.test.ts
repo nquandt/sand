@@ -6,6 +6,7 @@ import { type ExecRequest, type Placement, SandError } from "../src/contract/typ
 import { parseAgentSettings } from "../src/control/agents.ts";
 import { FORWARD_HOSTS } from "../src/control/forward.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
+import { EGRESS_GRACE_MS } from "../src/control/egress-ticket.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, hashToken } from "../src/control/service.ts";
 import { SqliteStore } from "../src/control/store.ts";
@@ -65,12 +66,15 @@ const settings = parseAgentSettings(
 let cloud: RecordingBackend;
 let store: SqliteStore;
 let service: ControlPlane;
+/** The clock of the control plane runs this much ahead of the real one (the grace of a replaced ticket). */
+let ahead: number;
 /** The requests that the forward path sent, and the answer that the fake Azure host gives. */
 let sent: { url: string; method: string; headers: Record<string, string>; body: string; redirect?: string }[];
 let upstream: () => Response;
 let entraCalls: number;
 
 beforeEach(async () => {
+  ahead = 0;
   cloud = new RecordingBackend();
   store = new SqliteStore();
   service = new ControlPlane({
@@ -82,6 +86,7 @@ beforeEach(async () => {
     cloud,
     cloudImage: "sand-base",
     cloudLocation: "testregion",
+    now: () => new Date(Date.now() + ahead),
     // The tests use "http://control.test". A real control plane needs "https:" for the credentials outside.
     plainRules: true,
     agents: {
@@ -292,6 +297,9 @@ test("new rules that are not fresh keep the child tokens", async () => {
   const child = await oldChild(id);
   await service.fetch(new Request(`http://other.test/v1/sandboxes/${id}/token`, { method: "POST", headers: { authorization: "Bearer alice" } }));
   expect(cloud.rules.get(ref)![0]!.headers.authorization!).not.toBe(`Bearer ${one}`);
+  // The policy can still send the old ticket for a while (EGRESS_GRACE_MS); then it stops.
+  expect(await egress(one)).toBe(200);
+  ahead = EGRESS_GRACE_MS;
   expect(await egress(one)).toBe(401);
   // The child moves to the token record of the new ticket.
   expect((await store.getSandboxToken(await hashToken(child)))!.parentHash).toBe((await store.getSandbox("id-alice", id))!.rules!.hash);
@@ -326,7 +334,7 @@ test("the rules of the credentials outside need an https address of the service"
   expect(rules[0]!.port).toBeUndefined();
 });
 
-test("a different address of the service changes the rules, and the old token stops", async () => {
+test("a different address of the service changes the rules, and the old token stops after the grace", async () => {
   const id = (await api("alice", "POST", "/v1/sandboxes", { name: "cli" })).body.sandbox.sandboxId as string;
   const ref = await refOf(id);
   await api("alice", "POST", `/v1/sandboxes/${id}/token`);
@@ -338,6 +346,8 @@ test("a different address of the service changes the rules, and the old token st
   const rules = cloud.rules.get(ref)!;
   expect(rules[0]!.host).toBe("other.test");
   const two = rules[0]!.headers.authorization!.replace(/^Bearer /, "");
+  expect(await egress(one)).toBe(200);
+  ahead = EGRESS_GRACE_MS;
   expect(await egress(one)).toBe(401);
   expect(await egress(two)).toBe(200);
 });
