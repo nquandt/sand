@@ -87,6 +87,35 @@ export type RequestDecision = z.infer<typeof RequestDecision>;
 export const ApprovalMode = z.enum(["auto", "ask"]);
 export type ApprovalMode = z.infer<typeof ApprovalMode>;
 
+/**
+ * E6 (docs/elicitation.md, section 3.4): who learns of a question of the agent first and who may answer it. `parent`:
+ * the caller that made the session (it, and the owner, may answer and escalate). `human`: the owner only. `off`: the
+ * agent has no `ask` tool and is told to decide or report.
+ */
+export const QuestionRoute = z.enum(["parent", "human", "off"]);
+export type QuestionRoute = z.infer<typeof QuestionRoute>;
+/** E6: the escalate timer of a person's CLI that is the parent (`sand new --prompt`): 30 minutes. A service sets its own. */
+export const PERSON_PARENT_ESCALATE_AFTER_SECONDS = 30 * 60;
+/** E6: the longest `escalateAfterSeconds`: 7 days. */
+export const MAX_ESCALATE_AFTER_SECONDS = 7 * 24 * 60 * 60;
+/** E6: the most characters of an escalation note. */
+export const MAX_ESCALATE_NOTE = 1000;
+/** E6: the `questions` of a create or a PATCH. Each field is optional; a PATCH changes only the fields it has. */
+export const QuestionsInput = z.object({
+  route: QuestionRoute.optional(),
+  /** Route `parent`: an open request escalates to the owner after this many seconds. Null: no timer. */
+  escalateAfterSeconds: z.number().int().positive().max(MAX_ESCALATE_AFTER_SECONDS).nullable().optional(),
+}).strict();
+export type QuestionsInput = z.infer<typeof QuestionsInput>;
+/** E6: the setting of a session as the control plane keeps it. */
+export const SessionQuestions = z.object({
+  route: QuestionRoute,
+  escalateAfterSeconds: z.number().int().nullable(),
+  /** The principal that made the session: `user:<oid>`, `agent:<identity>` or `service:<app ID>`. Null: unknown (a session from before E6). */
+  parent: z.string().nullable(),
+});
+export type SessionQuestions = z.infer<typeof SessionQuestions>;
+
 export const SessionConfigState = z.object({
   model: z.string().optional(), mode: z.string().optional(), thinking: z.string().optional(),
   models: z.array(z.object({ id: z.string(), label: z.string(), resolved: z.string().optional(), effortLevels: z.array(z.string()).optional() })),
@@ -447,6 +476,11 @@ export const Session = z.object({
   ended: z.object({ reason: SessionEndReason, at: z.string() }).nullable().default(null),
   /** R-15: the Git and pull-request policy of the sandbox of the session (`policy` of the create call). Null: none. */
   policy: SessionPolicy.nullable().default(null),
+  /**
+   * E6: the routing of the questions of the agent (docs/elicitation.md, section 3.4). The control plane always sends it;
+   * a session from before E6 has `parent` when it has `via` (a service or an agent host made it), else `human`.
+   */
+  questions: SessionQuestions.nullable().default(null),
 });
 export type Session = z.infer<typeof Session>;
 
@@ -472,12 +506,16 @@ export const OpenRequest = z.object({
   id: z.string(), sessionId: z.string(), promptId: z.string().nullable(), request: AgentRequest,
   status: z.enum(["open", "resolved", "canceled"]), resolvedBy: z.string().nullable(),
   resolution: RequestDecision.nullable(), createdAt: z.string(), resolvedAt: z.string().nullable(),
+  /** E6: the time of the escalation to the owner (by the parent or by the timer). Null: not escalated. */
+  escalatedAt: z.string().nullable().default(null),
 });
 export type OpenRequest = z.infer<typeof OpenRequest>;
 export const PromptWaitResponse = z.object({
   status: z.enum(["running", "done", "failed", "cancelled", "interrupted"]), prompt: Prompt,
   result: PromptTurnResult.optional(), bridge: z.boolean(), sessionStatus: SessionStatus,
   needsInput: z.boolean(), parked: z.boolean(), requests: z.array(OpenRequest),
+  /** E6: the question route of the session. Not there: a control plane before E6. */
+  route: QuestionRoute.optional(),
 });
 export type PromptWaitResponse = z.infer<typeof PromptWaitResponse>;
 
@@ -493,6 +531,8 @@ export const ControlEventType = z.enum([
   "session.saved",
   // S5: the control plane ended the session at a limit (data: reason, at, deadlineAt, maxTurns, turns).
   "session.ended",
+  // E6: the parent or the escalate timer gave an open request to the owner (data: requestId, kind, by, note?, via?).
+  "request.escalated",
 ]);
 export type ControlEventType = z.infer<typeof ControlEventType>;
 
@@ -758,11 +798,19 @@ export const CreateSessionBody = z.object({
    * (`SessionPolicy`; docs/git.md, "The policy of a session"). It only narrows the deployment and the identity or login.
    */
   policy: SessionPolicy.optional(),
+  /**
+   * E6, optional, only for a chat session: the question route (docs/elicitation.md, section 3.4). Not there: `parent`
+   * for a service or an agent host, `human` for a person. A person's `parent` escalates after 30 minutes unless
+   * `escalateAfterSeconds` says otherwise. `human` for an agent owner, and `off` with `approvalMode: "ask"`, are 400.
+   */
+  questions: QuestionsInput.optional(),
 });
 export const SetApprovalModeBody = z.object({ clientRequestId: ClientRequestId, approvalMode: ApprovalMode });
 export const PostPromptBody = z.object({ clientRequestId: ClientRequestId, content: z.string().min(1).max(200_000), intent: PromptIntent.default("queue") });
 export const CommandBody = z.object({ clientRequestId: ClientRequestId });
 export const ResolveRequestBody = z.object({ clientRequestId: ClientRequestId, resolution: RequestDecision });
+/** E6: give an open request of a `parent` session to the owner. The note is redacted and at most 1000 characters. */
+export const EscalateRequestBody = z.object({ clientRequestId: ClientRequestId, note: z.string().max(MAX_ESCALATE_NOTE).optional() });
 export const ConfigureBody = z.object({ clientRequestId: ClientRequestId, model: z.string().optional(), mode: z.string().optional(), thinking: z.string().optional() });
 /** 0.9.3: queue a failed prompt again, optionally with a different model. Only the last prompt, and only one time. */
 export const RetryPromptBody = z.object({ clientRequestId: ClientRequestId, model: z.string().min(3).max(200).optional() });
@@ -781,6 +829,12 @@ export const PatchSessionBody = z.object({
    * `policy_widening`. docs/git.md, "The policy of a session".
    */
   policy: SessionPolicy.optional(),
+  /**
+   * E6: change the question route or the escalate time. It applies at once to who may answer and to the timer of the
+   * open requests; a change to or from `off` reaches the agent at the next start of the harness. A service may change
+   * it only while the route is `parent`.
+   */
+  questions: QuestionsInput.optional(),
 });
 
 export const ImportBody = z.object({

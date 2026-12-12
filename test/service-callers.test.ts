@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { FakeBackend } from "../src/backends/fake.ts";
 import type { ExecRequest, ExecResult, Placement } from "../src/contract/types.ts";
-import { ON_BEHALF_OF_HEADER, SERVICE_ROLE, type ServiceApp } from "../src/contract/service.ts";
+import { ON_BEHALF_OF_HEADER, SERVICE_ROLE, type ServiceApp, type ServiceEvent } from "../src/contract/service.ts";
+import type { OpenRequest } from "../src/contract/session.ts";
 import type { Gateway } from "../src/control/gateway.ts";
 import { checkServices, EntraVerifier, parsePersonClients, parseServices } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -1204,5 +1205,92 @@ describe("S7: the run policy of a session that a service makes for a person (doc
     const own = await create({}, person, {});
     expect((await patch(own.body.session.id, { git: "read" }, person, {})).status).toBe(200);
     expect((await patch(own.body.session.id, { git: "push-branch", branchPrefix: "agent/x/" }, person, {})).body.error.code).toBe("policy_widening");
+  });
+});
+
+describe("E4 and E6: request rows of the event feed and who may answer (docs/elicitation.md, 3.2, 3.4 and 3.7)", () => {
+  const question = (id: string) => ({
+    type: "request.opened", actor: "bridge",
+    data: { type: "request.opened", request: { id, kind: "question", title: "private question marker", options: ["A", "B"] } },
+  });
+  const permission = (id: string) => ({
+    type: "request.opened", actor: "bridge",
+    data: { type: "request.opened", request: { id, kind: "permission", title: "private tool marker" } },
+  });
+
+  test("E4: a service session gets one row for each change of a request, only with include=requests, and with no text", async () => {
+    const { call, sessions } = await setup();
+    const obo = await userToken(ALICE, SERVICE);
+    const made = await call("POST", "/v1/sessions", obo, { harness: "omp", backend: "azure", labels: { "planner.dispatch": "d1" } });
+    const id = made.body.session.id as string;
+    // A session of the person: no feed rows at all.
+    const own = (await call("POST", "/v1/sessions", await userToken(ALICE), { harness: "omp", backend: "azure" })).body.session.id as string;
+    for (const session of [id, own]) await sessions.append(session, [question("q1"), question("q2"), permission("p1")]);
+    const answered = await call("POST", `/v1/sessions/${id}/requests/q1`, obo, { clientRequestId: crypto.randomUUID(), resolution: { type: "answer", values: [["A"]] } });
+    expect(answered.status).toBe(200);
+    await sessions.append(id, [{ type: "request.closed", actor: "bridge", data: { type: "request.closed", requestId: "q2", outcome: "canceled" } }]);
+    expect((await call("POST", `/v1/sessions/${id}/requests/p1/escalate`, obo, { clientRequestId: crypto.randomUUID(), note: "private note marker" })).status).toBe(200);
+    // The end of the turn cancels the open request p1.
+    await sessions.append(id, [{ type: "turn.completed", actor: "bridge", data: { type: "turn.completed", turnId: "t1", stopReason: "end" } }]);
+
+    const app = await appToken(SERVICE);
+    const plain = await call("GET", "/v1/events?after=0&wait=0", app);
+    expect(plain.body.events.map((event: { type: string }) => event.type)).toEqual(["session.created"]);
+    const full = await call("GET", "/v1/events?after=0&wait=0&include=requests&label=planner.dispatch%3Dd1", app);
+    expect(full.body.events.filter((event: ServiceEvent) => event.type.startsWith("request.")).map((event: ServiceEvent) => [event.type, event.requestId, event.requestKind, event.sessionId])).toEqual([
+      ["request.opened", "q1", "question", id],
+      ["request.opened", "q2", "question", id],
+      ["request.opened", "p1", "permission", id],
+      ["request.answered", "q1", "question", id],
+      ["request.canceled", "q2", "question", id],
+      ["request.escalated", "p1", "permission", id],
+      ["request.canceled", "p1", "permission", id],
+    ]);
+    for (const marker of ["private question marker", "private tool marker", "private note marker", '"A"']) expect(JSON.stringify(full.body)).not.toContain(marker);
+    // An unknown include value is ignored, as an older control plane ignores the query.
+    expect((await call("GET", "/v1/events?after=0&wait=0&include=other", app)).body.events).toHaveLength(1);
+  });
+
+  test("E6: the answer matrix; a service keeps its answers and approvals only in the route parent", async () => {
+    const { db, call, sessions } = await setup();
+    const obo = await userToken(ALICE, SERVICE);
+    const person = await userToken(ALICE);
+    const made = await call("POST", "/v1/sessions", obo, { harness: "omp", backend: "azure" });
+    const id = made.body.session.id as string;
+    // A service: parent, with no timer unless it sets one.
+    expect(made.body.session.questions).toEqual({ route: "parent", escalateAfterSeconds: null, parent: `service:${SERVICE}` });
+    await sessions.append(id, [question("q1"), question("q2"), permission("p1"), permission("p2")]);
+    const answer = (token: string, requestId: string, resolution: unknown) =>
+      call("POST", `/v1/sessions/${id}/requests/${requestId}`, token, { clientRequestId: crypto.randomUUID(), resolution });
+    const audit = () => db.query<{ actor: string; via: string | null; detail: string }, []>("SELECT actor, via, detail FROM audit WHERE action = 'request.answer' ORDER BY seq").all()
+      .map((row) => ({ ...row, detail: JSON.parse(row.detail) }));
+
+    // Route parent: the service answers a question and an approval; the service is the actor, with no approver.
+    expect((await answer(obo, "q1", { type: "answer", values: [["A"]] })).status).toBe(200);
+    expect((await answer(obo, "p1", { type: "allow_once" })).status).toBe(200);
+    expect(audit()[1]).toEqual({ actor: `service:${SERVICE}`, via: SERVICE, detail: {
+      owner: `user:${ALICE}`, approver: null, sessionId: id, requestId: "p1", kind: "permission", decision: "allow_once", outcome: "ok",
+    } });
+    expect(JSON.stringify(audit())).not.toContain('"A"');
+    // Another person sees nothing.
+    expect((await answer(await userToken(BOB), "q2", { type: "answer", values: [["A"]] })).status).toBe(404);
+
+    // The owner takes the questions: the service may read, but not answer, approve, escalate, or change it back.
+    expect((await call("PATCH", `/v1/sessions/${id}`, person, { questions: { route: "human" } })).body.session.questions)
+      .toEqual({ route: "human", escalateAfterSeconds: null, parent: `service:${SERVICE}` });
+    expect((await call("GET", `/v1/sessions/${id}/requests?status=open`, obo)).body.requests.map((request: OpenRequest) => request.id)).toEqual(["q2", "p2"]);
+    for (const refused of [
+      await answer(obo, "q2", { type: "answer", values: [["A"]] }),
+      await answer(obo, "p2", { type: "allow_once" }),
+      await call("POST", `/v1/sessions/${id}/requests/q2/escalate`, obo, { clientRequestId: crypto.randomUUID() }),
+      await call("PATCH", `/v1/sessions/${id}`, obo, { questions: { route: "parent" } }),
+    ]) expect([refused.status, refused.body.error.code]).toEqual([403, "not_parent_route"]);
+    // The owner answers; an approval by the owner records the owner as the approver.
+    expect((await answer(person, "p2", { type: "deny" })).status).toBe(200);
+    expect(audit().at(-1)).toMatchObject({ actor: `user:${ALICE}`, via: null, detail: { approver: `user:${ALICE}`, decision: "deny" } });
+    expect((await answer(person, "q2", { type: "answer", values: [["B"]] })).status).toBe(200);
+    // The owner gives the route back to the parent with a timer.
+    const back = await call("PATCH", `/v1/sessions/${id}`, person, { questions: { route: "parent", escalateAfterSeconds: 120 } });
+    expect(back.body.session.questions).toEqual({ route: "parent", escalateAfterSeconds: 120, parent: `service:${SERVICE}` });
   });
 });

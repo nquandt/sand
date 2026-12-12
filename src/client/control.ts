@@ -4,7 +4,7 @@ import { CLIENT_HEADER, SERVICE_HEADER, VERSION, compareVersions, sameRelease } 
 import { type ExecRequest, type ExecResult, SandError } from "../contract/types.ts";
 import type { ReleaseManifest, ReleaseTarget } from "../contract/release.ts";
 import type { GitAccessRequestView, GitGrantView, RepositoryCheck } from "../contract/repo-spec.ts";
-import type { ApprovalMode, Item, Prompt, Session } from "../contract/session.ts";
+import type { ApprovalMode, Item, Prompt, QuestionsInput, Session } from "../contract/session.ts";
 import { accessToken, jwtExpiry } from "./entra.ts";
 import { HttpApi } from "@sand/client-core/http.ts";
 import type { LocalRulesAnswer, SandboxAccess } from "./gateway.ts";
@@ -457,8 +457,20 @@ export class ControlClient {
   }
 
   /** (Preview.) Make a chat session. With `sandboxId`, the bridge in that sandbox runs it. */
-  async createSession(body: { harness: string; backend: string; sandboxId?: string; title?: string; prompt?: string; model?: string; approvalMode?: ApprovalMode; repos?: { repo: string; baseBranch?: string }[] }): Promise<Session> {
+  async createSession(body: { harness: string; backend: string; sandboxId?: string; title?: string; prompt?: string; model?: string; approvalMode?: ApprovalMode; repos?: { repo: string; baseBranch?: string }[]; questions?: QuestionsInput }): Promise<Session> {
     return (await this.call<{ session: Session }>("POST", "/v1/sessions", { ...body, approvalMode: body.approvalMode ?? "auto", clientRequestId: crypto.randomUUID() })).session;
+  }
+
+  /** E6: change the question route of a session (docs/elicitation.md, section 3.4). */
+  async setSessionQuestions(id: string, questions: QuestionsInput): Promise<Session> {
+    return (await this.call<{ session: Session }>("PATCH", `/v1/sessions/${encodeURIComponent(id)}`, { questions })).session;
+  }
+
+  /** E6: give an open request of a `parent` session to the owner. */
+  async escalateRequest(id: string, requestId: string, note?: string): Promise<void> {
+    await this.call("POST", `/v1/sessions/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}/escalate`, {
+      clientRequestId: crypto.randomUUID(), ...(note ? { note } : {}),
+    });
   }
 
   /** (Preview.) One session: the record and the newest items. */

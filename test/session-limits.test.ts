@@ -376,4 +376,114 @@ describe("session deadline and turn limit", () => {
     await service.sessions!.enforceLimits();
     expect(timers.at(-1)!.delayMs).toBe(1);
   });
+
+  // ------------------------------------------------------------------ E6: the escalate timer (docs/elicitation.md, 3.4)
+
+  /** A chat session that Alice's CLI makes as the parent (`sand new --prompt`), with the feed of SERVICE. */
+  const parentSession = async (questions: Record<string, unknown> = { route: "parent" }) => {
+    const made = await call("POST", "/v1/sessions", "entra-alice", { harness: "fake", backend: "docker", title: "t", questions });
+    expect(made.status).toBe(201);
+    const id = made.body.session.id as string;
+    await sessions.db.run("UPDATE sessions SET via = ? WHERE id = ?", SERVICE, id);
+    return { id, made: made.body.session };
+  };
+  /** The agent asks: the event that the bridge sends. Then the API sets its timer, as after a bridge batch. */
+  const openQuestion = async (id: string, requestId: string, title = "Which secret database name?") => {
+    await sessions.append(id, [{ type: "request.opened", actor: "bridge", data: { type: "request.opened", request: { id: requestId, kind: "question", title, options: ["a", "b"] } } }]);
+    await service.sessions!.enforceLimits();
+  };
+  const escalations = async () => (await store.listAudit(100)).filter((entry) => entry.action === "request.escalate");
+  const requestFeed = async (include: boolean) =>
+    (await sessions.serviceEventsAfter(SERVICE, 0, {}, undefined, { requests: include })).events
+      .filter((event) => event.type.startsWith("request."))
+      .map((event) => [event.type, event.requestId, event.requestKind]);
+
+  test("E6: a person's parent session escalates after 30 minutes; the stored due time survives a restart", async () => {
+    const { id, made } = await parentSession();
+    expect(made.questions).toEqual({ route: "parent", escalateAfterSeconds: 1800, parent: "user:alice" });
+    clock = START + 60_000;
+    await openQuestion(id, "q1");
+    expect(timers.at(-1)).toEqual({ delayMs: 1800_000, canceled: false });
+
+    // The control plane stops; the due time passes while it is down.
+    service.sessions!.stopRecovery();
+    clock = START + 60_000 + 1800_000 + 5;
+    timers = [];
+    service = await makeService();
+    await service.sessions!.limitsStarted;
+
+    const [request] = (await call("GET", `/v1/sessions/${id}/requests`)).body.requests;
+    expect(request).toMatchObject({ id: "q1", status: "open", escalatedAt: new Date(clock).toISOString() });
+    const escalated = (await sessions.eventsAfter(id, 0)).filter((event) => event.type === "request.escalated");
+    expect(escalated.map((event) => [event.actor, event.data])).toEqual([["control", { requestId: "q1", kind: "question", by: "timer", note: "the caller did not answer" }]]);
+    expect(await escalations()).toEqual([expect.objectContaining({
+      actor: "system:sand", via: SERVICE,
+      detail: { owner: "user:alice", approver: null, sessionId: id, requestId: "q1", kind: "question", by: "timer", outcome: "ok" },
+    })]);
+    // E4: the feed row, only with include=requests, and with no text of the question.
+    expect(await requestFeed(true)).toEqual([["request.opened", "q1", "question"], ["request.escalated", "q1", "question"]]);
+    expect(await requestFeed(false)).toEqual([]);
+    expect(JSON.stringify(await sessions.serviceEventsAfter(SERVICE, 0, {}, undefined, { requests: true }))).not.toContain("secret database");
+    // No timer is left, and a second sweep escalates nothing again.
+    expect(timers).toEqual([]);
+    await service.sessions!.enforceLimits();
+    expect(await escalations()).toHaveLength(1);
+    // The request stays open: the owner still answers.
+    const answered = await call("POST", `/v1/sessions/${id}/requests/q1`, "entra-alice", { clientRequestId: crypto.randomUUID(), resolution: { type: "answer", values: [["a"]] } });
+    expect(answered.status).toBe(200);
+    expect(await requestFeed(true)).toContainEqual(["request.answered", "q1", "question"]);
+  });
+
+  test("E6: the parent escalates at once with a note; a change of the route moves or clears the timer", async () => {
+    const { id } = await parentSession({ route: "parent", escalateAfterSeconds: 600 });
+    await openQuestion(id, "q1");
+    await openQuestion(id, "q2");
+    expect(timers.at(-1)!.delayMs).toBe(600_000);
+
+    const note = "Please pick; token ghp_abcdefghijklmnopqrstuvwxyz0123456789 is not for you";
+    const escalated = await call("POST", `/v1/sessions/${id}/requests/q1/escalate`, "entra-alice", { clientRequestId: crypto.randomUUID(), note });
+    expect([escalated.status, escalated.body]).toEqual([200, { escalated: "q1", kind: "question" }]);
+    const event = (await sessions.eventsAfter(id, 0)).find((entry) => entry.type === "request.escalated")!;
+    expect(event.data).toMatchObject({ requestId: "q1", by: "parent", note: expect.stringContaining("Please pick") });
+    expect(JSON.stringify(event.data)).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    // The audit has no note.
+    expect(JSON.stringify(await escalations())).not.toContain("Please pick");
+    // One escalation for each request.
+    const again = await call("POST", `/v1/sessions/${id}/requests/q1/escalate`, "entra-alice", { clientRequestId: crypto.randomUUID() });
+    expect(again.status).toBe(409);
+    expect((await call("POST", `/v1/sessions/${id}/requests/nope/escalate`, "entra-alice", { clientRequestId: crypto.randomUUID() })).status).toBe(409);
+    expect((await call("POST", `/v1/sessions/${id}/requests/q2/escalate`, "entra-alice", { clientRequestId: crypto.randomUUID(), note: "x".repeat(1001) })).status).toBe(400);
+
+    // A longer time moves the due time of the open request (from the time it opened).
+    clock = START + 100_000;
+    expect((await call("PATCH", `/v1/sessions/${id}`, "entra-alice", { questions: { escalateAfterSeconds: 3000 } })).status).toBe(200);
+    expect(timers.at(-1)!.delayMs).toBe(2_900_000);
+    // The route human: no timer, and the escalate route is for the parent route only.
+    expect((await call("PATCH", `/v1/sessions/${id}`, "entra-alice", { questions: { route: "human" } })).body.session.questions)
+      .toEqual({ route: "human", escalateAfterSeconds: null, parent: "user:alice" });
+    expect(timers.at(-1)!.canceled).toBe(true);
+    clock = START + 10_000_000;
+    await service.sessions!.enforceLimits();
+    expect(await escalations()).toHaveLength(1);
+    const refused = await call("POST", `/v1/sessions/${id}/requests/q2/escalate`, "entra-alice", { clientRequestId: crypto.randomUUID() });
+    expect([refused.status, refused.body.error.code]).toEqual([409, "not_parent_route"]);
+  });
+
+  test("E6: the checks of the question setting", async () => {
+    const bad = async (body: Record<string, unknown>) => (await call("POST", "/v1/sessions", "entra-alice", { harness: "fake", backend: "docker", ...body })).status;
+    // A person's session with no setting: human, no timer.
+    expect((await call("POST", "/v1/sessions", "entra-alice", { harness: "fake", backend: "docker" })).body.session.questions)
+      .toEqual({ route: "human", escalateAfterSeconds: null, parent: "user:alice" });
+    expect(await bad({ questions: { route: "off" }, approvalMode: "ask" })).toBe(400);
+    expect(await bad({ questions: { route: "human", escalateAfterSeconds: 60 } })).toBe(400);
+    expect(await bad({ questions: { route: "parent", escalateAfterSeconds: 0 } })).toBe(400);
+    expect(await bad({ questions: { route: "nobody" } })).toBe(400);
+    expect(await bad({ mode: "terminal", questions: { route: "parent" } })).toBe(400);
+    // The approval mode ask and the route off exclude each other, also later.
+    const { id } = await parentSession({ route: "off" });
+    const ask = await call("POST", `/v1/sessions/${id}/approval-mode`, "entra-alice", { clientRequestId: crypto.randomUUID(), approvalMode: "ask" });
+    expect([ask.status, ask.body.error.code]).toEqual([400, "invalid"]);
+    expect((await call("PATCH", `/v1/sessions/${id}`, "entra-alice", { questions: { route: "human" } })).status).toBe(200);
+    expect((await call("POST", `/v1/sessions/${id}/approval-mode`, "entra-alice", { clientRequestId: crypto.randomUUID(), approvalMode: "ask" })).status).toBe(200);
+  });
 });

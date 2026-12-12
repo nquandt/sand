@@ -15,6 +15,7 @@ A program (for example a parent agent, a script, or a service) can give work to 
 | `sand result <name> [--json] [--turn <n>]` | Shows the prompt's final answer, model, usage when reported, status, and uncommitted files. `--turn` applies only to the legacy path. | 0 done, 1 failed, 3 running, 4 needs input |
 | `sand requests <name> [--all] [--json]` | Lists open requests for the sandbox's chat session. `--all` adds answered requests from the latest prompt that has an answer. | 0 |
 | `sand answer <name> <request ID> <answer>...` | Answers a question or approves a tool request. Use `--json <file|->` for a `RequestDecision` or `{ "fields": ... }`. | 0 answered, 1 not open or refused, 2 invalid answer |
+| `sand escalate <name> <request ID> [--note <text>]` | Gives an open request of a `parent` session to the owner. The request stays open; the first answer (yours or the owner's) wins. Prints one line for your own thread. | 0 escalated, 1 not open or refused, 2 bad arguments |
 
 With a control plane and the `omp` session bridge, the web UI shows the same prompt and live stream as `sand chat`. Prompts queue in the session; `sand send` prints the session ID and prompt ID, and notes when another prompt is running. JSON output includes these IDs.
 
@@ -30,6 +31,13 @@ For `sand answer`, use `allow`, `allow-session`, or `deny [--message <text>]` fo
 
 The wait JSON for a request has `status: "needs_input"`, `promptStatus`, `parked`, and `requests`. Each request includes its ID, kind, title, questions or form, and an `answer` command.
 
+The questions of the agent follow the question route of the chat session ([elicitation.md](elicitation.md), section
+3.4). `sand new --prompt` and a `sand send` that makes the session set `parent`: you (the caller) get them first with
+exit code 4 of `sand wait`, and the owner may also answer. A request that is still open after 30 minutes escalates to
+the owner (`--escalate-after <time>` changes the time); `sand escalate` does it at once. `--questions human` gives
+them to the owner only. `--questions off` removes the `ask` tool of omp at its next start and tells the agent to
+decide, or to stop and report what it needs; it does not go with `--approval ask`. An explicit `--questions` on
+`sand send` also changes the route of a session that exists.
 
 `--model <provider/model>` selects the session model through the same configuration path as the web model selector; the session API has no per-prompt model field. `--max-time <time>` is enforced by the waiting CLI: after the prompt starts and the time elapses, the CLI re-reads the prompt and current queue before sending a session interrupt. It keeps polling until the prompt is terminal or the `sand wait` timeout ends (the timeout wins even after the interrupt). A completion or failure that wins the race keeps its server status; an interrupt that reaches the harness reports `max time`, while a bridge loss reports `bridge_lost`. Keep `sand wait` or `sand send --wait` running for the limit to be enforced. Durations accept `ms`, `s`, `m`, `h`, and `d`. Each command accepts `--json`.
 

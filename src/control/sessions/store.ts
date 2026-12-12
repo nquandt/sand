@@ -17,6 +17,7 @@ import type {
   OpenRequest,
   Prompt,
   PromptIntent,
+  QuestionRoute,
   RequestDecision,
   Session,
   SessionConfigState,
@@ -25,11 +26,12 @@ import type {
   SessionEvent,
   SessionMode,
   SessionPolicy,
+  SessionQuestions,
   SessionSource,
   SessionStatus,
 } from "../../contract/session.ts";
 import { policyWidening } from "../../contract/session.ts";
-import { SERVICE_EVENT_PAGE_SIZE, SERVICE_EVENT_RETENTION_DAYS, type ServiceEvent, type ServiceEventType } from "../../contract/service.ts";
+import { SERVICE_EVENT_PAGE_SIZE, SERVICE_EVENT_RETENTION_DAYS, SERVICE_REQUEST_EVENT_TYPES, type ServiceEvent, type ServiceEventType } from "../../contract/service.ts";
 import { cleanRepoKey, MAX_REPOS, type RepoRef } from "../../contract/repo.ts";
 import { sumUsageEvents, type UsageEventData, type UsageTotals } from "@sand/client-core/usage.ts";
 import type { Db, Tx } from "./db.ts";
@@ -91,6 +93,8 @@ export interface CreateSession {
   labels?: Record<string, string>;
   /** S5: the limits that the control plane enforces (validated by the caller). Not there: none. */
   limits?: { deadlineAt: string | null; maxTurns: number | null };
+  /** E6: the question route (resolved by the caller: defaults and checks). Not there: no row (the route of `toQuestions`). */
+  questions?: SessionQuestions;
   /** R-15: the policy of the new sandbox `currentSandboxId` (validated by the caller). Not there: none. */
   policy?: SessionPolicy;
 }
@@ -130,6 +134,29 @@ interface LimitsRow {
   ended_reason: string | null;
   ended_at: string | null;
 }
+
+/** E6: the question route of a session (`session_questions`). */
+interface QuestionsRow {
+  session_id: string;
+  route: string;
+  escalate_after_seconds: number | null;
+  parent: string | null;
+}
+
+/**
+ * E6: the setting of a session. No row (a session from before E6, or a terminal session): `parent` when a service or
+ * an agent host made it (`via`), else `human`, with no timer; thus a service keeps the answers that it gave before E6.
+ */
+const toQuestions = (row: QuestionsRow | undefined, session: Pick<SessionRow, "via">): SessionQuestions =>
+  row
+    ? { route: row.route as QuestionRoute, escalateAfterSeconds: row.escalate_after_seconds === null ? null : num(row.escalate_after_seconds), parent: row.parent }
+    : { route: session.via ? "parent" : "human", escalateAfterSeconds: null, parent: session.via ? `service:${session.via}` : null };
+
+/** E6: the due time of the escalate timer of a request opened at `openedAt`, or null (no timer, or not `parent`). */
+const escalateAtOf = (row: QuestionsRow | undefined, openedAt: string): string | null =>
+  row?.route === "parent" && row.escalate_after_seconds !== null
+    ? new Date(Date.parse(openedAt) + num(row.escalate_after_seconds) * 1000).toISOString()
+    : null;
 
 /** S5: the answer of the count of one model request of a session (`countModelTurn`). */
 export type ModelTurn =
@@ -258,6 +285,21 @@ interface ServiceEventRow {
   error_code: string | null;
   labels: string;
   at: string;
+  request_id?: string | null;
+  request_kind?: string | null;
+}
+
+/** E4: what the feed may give besides the status rows. `requests`: the `request.*` and `session.parked` rows. */
+export interface ServiceEventInclude {
+  requests?: boolean;
+}
+
+/** E4: a request that a projection opened, answered, canceled or escalated: one feed row. */
+interface RequestChange {
+  type: "request.opened" | "request.answered" | "request.canceled" | "request.escalated";
+  requestId: string;
+  kind: string;
+  promptId: string | null;
 }
 
 export interface ServiceEventPage {
@@ -286,6 +328,7 @@ const toSession = (
   labels: Record<string, string> = {},
   limits?: LimitsRow,
   policy?: PolicyRow,
+  questions?: QuestionsRow,
 ): Session => ({
   id: row.id,
   projectId: row.project_id,
@@ -316,6 +359,7 @@ const toSession = (
   savedAt: row.last_checkpoint_at ?? null,
   ...toLimits(limits),
   policy: toPolicy(policy),
+  questions: toQuestions(questions, row),
 });
 
 const toEvent = (row: EventRow): SessionEvent => ({
@@ -444,7 +488,8 @@ export class SessionStore {
           id, input.limits.deadlineAt, input.limits.maxTurns,
         );
       }
-      await this.appendIn(tx, id, [{ type: "session.created", actor: input.ownerUserId, data: { title: input.title, harness: input.harness, backend: input.backend, mode: input.mode, source: input.source, approvalMode, approvalStatus } }]);
+      if (input.questions) await this.putQuestionsIn(tx, id, input.questions, at);
+      await this.appendIn(tx, id, [{ type: "session.created", actor: input.ownerUserId, data: { title: input.title, harness: input.harness, backend: input.backend, mode: input.mode, source: input.source, approvalMode, approvalStatus, ...(input.questions ? { questions: input.questions } : {}) } }]);
       await this.writeServiceEvent(tx, id, "session.created", at, { status });
     });
     return (await this.getSession(input.ownerUserId, id))!;
@@ -467,13 +512,13 @@ export class SessionStore {
        WHERE s.id = ?`,
       userId, id,
     );
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id)) : null;
   }
 
   /** The session with no access check. Only for the bridge path, which has its own token check. */
   async sessionById(id: string): Promise<Session | null> {
     const row = await this.db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id)) : null;
   }
 
   /**
@@ -512,17 +557,49 @@ export class SessionStore {
   }
 
   /** S5: the limits rows of sessions. A session with no limits is not in the map. */
-  private async limitsOf(ids: string[]): Promise<Map<string, LimitsRow>> {
-    const out = new Map<string, LimitsRow>();
+  private limitsOf(ids: string[]): Promise<Map<string, LimitsRow>> {
+    return this.rowsBySession<LimitsRow>("session_limits", ids);
+  }
+
+  /** E6: the question rows of sessions. A session from before E6 is not in the map. */
+  private questionsOf(ids: string[]): Promise<Map<string, QuestionsRow>> {
+    return this.rowsBySession<QuestionsRow>("session_questions", ids);
+  }
+
+  /** The rows of a table keyed by `session_id`, for many sessions, in chunks of 200. */
+  private async rowsBySession<T extends { session_id: string }>(table: "session_limits" | "session_questions", ids: string[]): Promise<Map<string, T>> {
+    const out = new Map<string, T>();
     for (let start = 0; start < ids.length; start += 200) {
       const chunk = ids.slice(start, start + 200);
-      const rows = await this.db.all<LimitsRow>(
-        `SELECT * FROM session_limits WHERE session_id IN (${chunk.map(() => "?").join(", ")})`,
-        ...chunk,
-      );
+      const rows = await this.db.all<T>(`SELECT * FROM ${table} WHERE session_id IN (${chunk.map(() => "?").join(", ")})`, ...chunk);
       for (const row of rows) out.set(row.session_id, row);
     }
     return out;
+  }
+
+  /** E6: the question row of one session, in a transaction. */
+  private async questionsIn(tx: Pick<Tx, "get">, sessionId: string): Promise<QuestionsRow | undefined> {
+    return (await tx.get<QuestionsRow>("SELECT * FROM session_questions WHERE session_id = ?", sessionId)) ?? undefined;
+  }
+
+  /**
+   * E6: write the question setting of a session, and set the escalate timer of its open requests that did not escalate
+   * again (from the time each opened): the setting applies at once to the requests that wait.
+   */
+  private async putQuestionsIn(tx: Tx, sessionId: string, questions: SessionQuestions, at: string): Promise<void> {
+    await tx.run(
+      `INSERT INTO session_questions (session_id, route, escalate_after_seconds, parent, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (session_id) DO UPDATE SET route = excluded.route, escalate_after_seconds = excluded.escalate_after_seconds,
+         parent = excluded.parent, updated_at = excluded.updated_at`,
+      sessionId, questions.route, questions.escalateAfterSeconds, questions.parent, at,
+    );
+    const row = await this.questionsIn(tx, sessionId);
+    const open = await tx.all<{ id: string; created_at: string }>(
+      "SELECT id, created_at FROM requests WHERE session_id = ? AND status = 'open' AND escalated_at IS NULL", sessionId,
+    );
+    for (const request of open) {
+      await tx.run("UPDATE requests SET escalate_at = ? WHERE session_id = ? AND id = ?", escalateAtOf(row, request.created_at), sessionId, request.id);
+    }
   }
 
   /** The labels of sessions. A session with no label is not in the map. */
@@ -587,7 +664,8 @@ export class SessionStore {
     const labels = await this.labelsOf(rows.map((row) => row.id));
     const limits = await this.limitsOf(rows.map((row) => row.id));
     const policies = await this.policiesOf(rows);
-    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id)));
+    const questions = await this.questionsOf(rows.map((row) => row.id));
+    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id), questions.get(row.id)));
   }
 
   /**
@@ -845,7 +923,7 @@ export class SessionStore {
   async patchSession(
     userId: string,
     id: string,
-    patch: { title?: string; archived?: boolean; repos?: RepoRef[]; policy?: SessionPolicy },
+    patch: { title?: string; archived?: boolean; repos?: RepoRef[]; policy?: SessionPolicy; questions?: SessionQuestions },
     changed: string[] = [],
   ): Promise<Session | null> {
     const session = await this.getSession(userId, id);
@@ -863,6 +941,7 @@ export class SessionStore {
         await this.putPolicyIn(tx, userId, sandboxId, patch.policy, id, this.now(), true);
       }
       if (patch.title !== undefined) await tx.run("UPDATE sessions SET title = ? WHERE id = ?", patch.title, id);
+      if (patch.questions) await this.putQuestionsIn(tx, id, patch.questions, this.now());
       if (repos?.length) await this.addOwnedRepos(tx, id, repos);
       if (patch.archived === true) {
         await tx.run("UPDATE sessions SET archived_at = ? WHERE id = ?", this.now(), id);
@@ -1076,7 +1155,11 @@ export class SessionStore {
       const eventPromptId = event.promptId ?? (needsActivePrompt
         ? (await tx.get<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId))?.id ?? null
         : null);
-      await this.project(tx, event, data, item);
+      for (const change of await this.project(tx, event, data, item)) {
+        await this.writeServiceEvent(tx, sessionId, change.type, event.createdAt, {
+          ...(change.promptId ? { promptId: change.promptId } : {}), requestId: change.requestId, requestKind: change.kind,
+        });
+      }
       await this.writePromptServiceEvent(tx, event, data, eventPromptId);
       const derived = await this.derivedNotice(tx, event, lastTurnEnd);
       if (derived) queue.splice(index + 1, 0, derived);
@@ -1160,8 +1243,11 @@ export class SessionStore {
     }
   }
 
-  /** The projection of one event: items, the text index, requests, prompts, config. */
-  private async project(tx: Tx, event: SessionEvent, data: Record<string, unknown>, item: Item | null): Promise<void> {
+  /**
+   * The projection of one event: items, the text index, requests, prompts, config. The answer: the requests whose state
+   * the event changed (E4: one row each on the service event feed).
+   */
+  private async project(tx: Tx, event: SessionEvent, data: Record<string, unknown>, item: Item | null): Promise<RequestChange[]> {
     const { sessionId, seq } = event;
     if (item) {
       await tx.run(
@@ -1172,53 +1258,67 @@ export class SessionStore {
       await tx.run("DELETE FROM item_text WHERE session_id = ? AND item_id = ?", sessionId, item.id);
       const text = itemText(item);
       if (text) await tx.run("INSERT INTO item_text (session_id, item_id, kind, text) VALUES (?, ?, ?, ?)", sessionId, item.id, item.kind, text);
-      return;
+      return [];
     }
+    const changes = (type: RequestChange["type"], rows: { id: string; kind: string; prompt_id: string | null }[]): RequestChange[] =>
+      rows.map((row) => ({ type, requestId: row.id, kind: row.kind, promptId: row.prompt_id }));
     switch (event.type) {
       case "request.opened": {
         const request = data.request as AgentRequest;
-        await tx.run(
-          `INSERT INTO requests (session_id, id, prompt_id, kind, payload, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)
-           ON CONFLICT (session_id, id) DO NOTHING`,
-          sessionId, request.id, event.promptId, request.kind, JSON.stringify(request), event.createdAt,
-        );
-        return;
+        // E6: the due time of the escalate timer of a `parent` session (docs/elicitation.md, section 3.4).
+        const escalateAt = escalateAtOf(await this.questionsIn(tx, sessionId), event.createdAt);
+        return changes("request.opened", await tx.all(
+          `INSERT INTO requests (session_id, id, prompt_id, kind, payload, status, created_at, escalate_at) VALUES (?, ?, ?, ?, ?, 'open', ?, ?)
+           ON CONFLICT (session_id, id) DO NOTHING RETURNING id, kind, prompt_id`,
+          sessionId, request.id, event.promptId, request.kind, JSON.stringify(request), event.createdAt, escalateAt,
+        ));
       }
       case "request.closed": {
         const status = data.outcome === "canceled" ? "canceled" : "resolved";
-        await tx.run("UPDATE requests SET status = ?, resolved_at = ? WHERE session_id = ? AND id = ? AND status = 'open'", status, event.createdAt, sessionId, data.requestId);
-        return;
+        return changes(status === "canceled" ? "request.canceled" : "request.answered", await tx.all(
+          "UPDATE requests SET status = ?, resolved_at = ? WHERE session_id = ? AND id = ? AND status = 'open' RETURNING id, kind, prompt_id",
+          status, event.createdAt, sessionId, data.requestId,
+        ));
       }
       case "request.resolved":
-        await tx.run(
-          "UPDATE requests SET status = 'resolved', resolved_by = ?, resolution = ?, resolved_at = ? WHERE session_id = ? AND id = ? AND status = 'open'",
+        return changes("request.answered", await tx.all(
+          `UPDATE requests SET status = 'resolved', resolved_by = ?, resolution = ?, resolved_at = ? WHERE session_id = ? AND id = ? AND status = 'open'
+           RETURNING id, kind, prompt_id`,
           event.actor, JSON.stringify(data.resolution), event.createdAt, sessionId, data.requestId,
-        );
-        return;
+        ));
+      case "request.escalated":
+        return changes("request.escalated", await tx.all(
+          "UPDATE requests SET escalated_at = ? WHERE session_id = ? AND id = ? AND status = 'open' AND escalated_at IS NULL RETURNING id, kind, prompt_id",
+          event.createdAt, sessionId, data.requestId,
+        ));
       case "turn.completed":
       case "turn.failed":
       case "turn.canceled":
       case "runtime.exited": {
         if (event.type === "runtime.exited") {
           const open = await tx.get("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId);
-          if (!open) return;
+          if (!open) return [];
         }
-        await tx.run("UPDATE requests SET status = 'canceled', resolved_at = ? WHERE session_id = ? AND status = 'open'", event.createdAt, sessionId);
+        const canceled = await tx.all<{ id: string; kind: string; prompt_id: string | null }>(
+          "UPDATE requests SET status = 'canceled', resolved_at = ? WHERE session_id = ? AND status = 'open' RETURNING id, kind, prompt_id",
+          event.createdAt, sessionId,
+        );
         const promptStatus = event.type === "turn.completed" ? "completed" : event.type === "turn.canceled" ? "canceled" : "failed";
         const error = event.type === "turn.failed" ? String(data.message ?? "") : event.type === "runtime.exited" ? "the harness stopped" : event.type === "turn.canceled" && typeof data.reason === "string" ? data.reason : null;
         await tx.run(
           "UPDATE prompts SET status = ?, error = ?, completed_at = ? WHERE session_id = ? AND status = 'processing'",
           promptStatus, error, event.createdAt, sessionId,
         );
-        return;
+        return changes("request.canceled", canceled);
       }
       case "config.changed":
         await tx.run("UPDATE sessions SET config = ? WHERE id = ?", JSON.stringify(data.config), sessionId);
-        return;
+        return [];
       case "native.changed":
         await tx.run("UPDATE sessions SET native = ? WHERE id = ?", JSON.stringify(data.native), sessionId);
-        return;
+        return [];
     }
+    return [];
   }
 
   /** Write the status, calculate the attention, and increase `status_version` if one of the two changed. */
@@ -1251,7 +1351,7 @@ export class SessionStore {
     sessionId: string,
     type: ServiceEventType,
     at: string,
-    fields: { promptId?: string; status?: string; errorCode?: string } = {},
+    fields: { promptId?: string; status?: string; errorCode?: string; requestId?: string; requestKind?: string } = {},
   ): Promise<void> {
     const session = await tx.get<{ via: string | null }>("SELECT via FROM sessions WHERE id = ?", sessionId);
     if (!session?.via) return;
@@ -1260,10 +1360,10 @@ export class SessionStore {
     const allocated = await tx.get<{ cursor: number }>("UPDATE service_event_state SET cursor = cursor + 1 WHERE id = 1 RETURNING cursor");
     if (!allocated) throw new Error("the service event cursor is not initialized");
     await tx.run(
-      `INSERT INTO service_events (cursor, via, session_id, type, prompt_id, status, error_code, labels, at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO service_events (cursor, via, session_id, type, prompt_id, status, error_code, labels, at, request_id, request_kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       num(allocated.cursor), session.via, sessionId, type, fields.promptId ?? null, fields.status ?? null,
-      fields.errorCode ?? null, JSON.stringify(labels), at,
+      fields.errorCode ?? null, JSON.stringify(labels), at, fields.requestId ?? null, fields.requestKind ?? null,
     );
     await this.pruneServiceEvents(tx, at);
   }
@@ -1325,7 +1425,11 @@ export class SessionStore {
     );
   }
 
-  async serviceEventsAfter(via: string, after: number, labels: Record<string, string>, limit = SERVICE_EVENT_PAGE_SIZE): Promise<ServiceEventPage> {
+  /**
+   * A page of the feed of a service. E4: the `request.*` and `session.parked` rows only with `include.requests`; without
+   * it the page is as before E4 (a skipped row only leaves a gap in the cursors, as the rows of other services do).
+   */
+  async serviceEventsAfter(via: string, after: number, labels: Record<string, string>, limit = SERVICE_EVENT_PAGE_SIZE, include: ServiceEventInclude = {}): Promise<ServiceEventPage> {
     let state = await this.db.get<{ cursor: number; pruned_through: number }>("SELECT cursor, pruned_through FROM service_event_state WHERE id = 1");
     if (!state) throw new Error("the service event cursor is not initialized");
     const now = this.now();
@@ -1342,6 +1446,10 @@ export class SessionStore {
     if (expired || invalid) return { events: [], cursor: after, more: false, latestCursor, expired, invalid };
     const where = ["e.via = ?", "e.cursor > ?", "e.at >= ?"];
     const params: unknown[] = [via, after, cutoff];
+    if (!include.requests) {
+      where.push(`e.type NOT IN (${SERVICE_REQUEST_EVENT_TYPES.map(() => "?").join(", ")})`);
+      params.push(...SERVICE_REQUEST_EVENT_TYPES);
+    }
     for (const [key, value] of Object.entries(labels)) {
       where.push("EXISTS (SELECT 1 FROM session_labels l WHERE l.session_id = e.session_id AND l.key = ? AND l.value = ?)");
       params.push(key, value);
@@ -1360,6 +1468,8 @@ export class SessionStore {
       ...(row.prompt_id ? { promptId: row.prompt_id } : {}),
       ...(row.status ? { status: row.status } : {}),
       ...(row.error_code ? { errorCode: row.error_code } : {}),
+      ...(row.request_id ? { requestId: row.request_id } : {}),
+      ...(row.request_kind ? { requestKind: row.request_kind as ServiceEvent["requestKind"] } : {}),
     }));
     return { events, cursor: events.at(-1)?.cursor ?? after, more, latestCursor, expired: false, invalid: false };
   }
@@ -1414,15 +1524,56 @@ export class SessionStore {
     }
     const rows = await this.db.all<{
       id: string; session_id: string; prompt_id: string | null; payload: string; status: OpenRequest["status"];
-      resolved_by: string | null; resolution: string | null; created_at: string; resolved_at: string | null;
-    }>(`SELECT id, session_id, prompt_id, payload, status, resolved_by, resolution, created_at, resolved_at
+      resolved_by: string | null; resolution: string | null; created_at: string; resolved_at: string | null; escalated_at: string | null;
+    }>(`SELECT id, session_id, prompt_id, payload, status, resolved_by, resolution, created_at, resolved_at, escalated_at
        FROM requests WHERE ${clauses.join(" AND ")} ORDER BY created_at, rowid`, ...params);
     return rows.map((row) => ({
       id: row.id, sessionId: row.session_id, promptId: row.prompt_id,
       request: JSON.parse(row.payload) as AgentRequest, status: row.status, resolvedBy: row.resolved_by,
       resolution: row.resolution ? JSON.parse(row.resolution) as RequestDecision : null,
-      createdAt: row.created_at, resolvedAt: row.resolved_at,
+      createdAt: row.created_at, resolvedAt: row.resolved_at, escalatedAt: row.escalated_at ?? null,
     }));
+  }
+
+  /**
+   * E6: give an open request to the owner (docs/elicitation.md, section 3.4): the event `request.escalated` (it sets
+   * `escalated_at` and writes the feed row). Null: the request is not open, or it escalated before.
+   */
+  escalateRequest(
+    sessionId: string,
+    requestId: string,
+    input: { actor: string; by: "parent" | "timer"; note?: string; via?: string | null },
+  ): Promise<{ events: SessionEvent[]; kind: AgentRequest["kind"] } | null> {
+    return this.db.tx(async (tx) => {
+      const row = await tx.get<{ kind: AgentRequest["kind"]; prompt_id: string | null }>(
+        "SELECT kind, prompt_id FROM requests WHERE session_id = ? AND id = ? AND status = 'open' AND escalated_at IS NULL", sessionId, requestId,
+      );
+      if (!row) return null;
+      const data = { requestId, kind: row.kind, by: input.by, ...(input.note ? { note: redact(input.note) } : {}), ...(input.via ? { via: input.via } : {}) };
+      const events = await this.appendIn(tx, sessionId, [{ type: "request.escalated", actor: input.actor, promptId: row.prompt_id, data }]);
+      return { events, kind: row.kind };
+    });
+  }
+
+  /** E6: the earliest due time of the escalate timer (ISO 8601), or null. The control plane sets its timer to it. */
+  async nextEscalation(): Promise<string | null> {
+    const row = await this.db.get<{ at: string | null }>(
+      `SELECT MIN(r.escalate_at) AS at FROM requests r JOIN session_questions q ON q.session_id = r.session_id
+       WHERE r.status = 'open' AND r.escalated_at IS NULL AND r.escalate_at IS NOT NULL AND q.route = 'parent'`,
+    );
+    return row?.at ?? null;
+  }
+
+  /** E6: the open requests of `parent` sessions whose escalate time is at or before `now`, the oldest first. */
+  async dueEscalations(now: string): Promise<{ sessionId: string; requestId: string; ownerUserId: string; via: string | null }[]> {
+    const rows = await this.db.all<{ session_id: string; id: string; owner_user_id: string; via: string | null }>(
+      `SELECT r.session_id, r.id, s.owner_user_id, s.via FROM requests r
+         JOIN session_questions q ON q.session_id = r.session_id JOIN sessions s ON s.id = r.session_id
+       WHERE r.status = 'open' AND r.escalated_at IS NULL AND r.escalate_at IS NOT NULL AND r.escalate_at <= ? AND q.route = 'parent'
+       ORDER BY r.escalate_at, r.rowid`,
+      now,
+    );
+    return rows.map((row) => ({ sessionId: row.session_id, requestId: row.id, ownerUserId: row.owner_user_id, via: row.via ?? null }));
   }
 
   /** Stored answers for the still-processing prompt; a new harness process must not receive them. */

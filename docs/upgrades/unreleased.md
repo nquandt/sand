@@ -2,7 +2,7 @@
 version: unreleased
 from: 0.32.0
 deploy: same-flags
-image-recipe: 36
+image-recipe: 37
 database: additive
 rollback: yes
 cli: any
@@ -34,17 +34,33 @@ key went to the approvals of the person. No known caller sends `policy.repositor
 agent owner was already refused), thus none changes; an operator adds such a repository to `gitRepositories` before a
 run needs it. A person's own sessions and a service session with no run policy keep the approvals.
 
+Elicitation E6 (docs/elicitation.md, section 3.4) changes no existing caller: a service or an agent host keeps the
+answers and approvals of its own sessions (a session from before the deploy counts as `parent` when it has a `via`,
+else as `human`), and a person's session is `human` as before. New: a person's CLI (`sand new --prompt`, and `sand
+send` when it makes the session) sends `questions.route: "parent"`, which escalates an open request to the owner after
+30 minutes (the event `request.escalated`; the Teams notice comes with E7). A service may answer, approve, escalate
+and change the approval mode only while the route is `parent`: once the person sets `human`, the service gets
+`403 not_parent_route`. The feed rows of E4 (`request.*`) come only with `GET /v1/events?include=requests`; without
+it a page is as before.
+
 ## The deploy
 
-The usual command. The changed bridge inputs produce base image recipe 36.
+The usual command. The changed bridge inputs (the E2 request contract and the E6 harness settings with the route
+`off`) produce base image recipe 37. A sandbox on an older image keeps the `ask` tool of omp with the route `off`
+(its bridge does not ask for the harness settings) until it gets the new image.
 
 ## After the deploy
 
-The control plane adds the nullable `requests.delivered_at` column at startup. No operator action is needed.
+The control plane adds, at startup, the nullable columns `requests.delivered_at`, `requests.escalate_at`,
+`requests.escalated_at`, `service_events.request_id` and `service_events.request_kind`, and the table
+`session_questions`. No operator action is needed. The escalate timer starts with the control plane (the due times
+are in the database).
 
 ## Checks
 
 - `GET /v1/version` gives the new version.
+- E6: `PATCH /v1/sessions/<id>` with `{"questions": {"route": "off"}}` on a test session gives `questions.route: "off"`
+  in the answer; a new omp start in its sandbox has no `ask` tool.
 - R-7 (when the host has the mode `app`): `POST /v1/sessions` of the host with `x-sand-on-behalf-of`, `x-via:
   service:<origin>` and a `policy` with `git` and `repositories` gets `201` with `viaChain` when the person granted the
   origin and has a model login; `403 grant_required` without the grant.
@@ -52,6 +68,10 @@ The control plane adds the nullable `requests.delivered_at` column at startup. N
 ## Rollback
 
 A deploy of 0.32.0 is possible.
+
+E6 and E4: the new table and columns stay; 0.32.0 does not read them. After a rollback a service may again answer
+the requests of its sessions in every route, the escalate timer stops, and the route `off` is ignored at the next
+start of omp (an older bridge asks for no settings; a newer bridge gets 404 and starts omp with its `ask` tool).
 
 R-7: the column `sessions.via_chain` (added at the start) stays; 0.32.0 does not read it and refuses
 `x-sand-on-behalf-of` from a host: the person-owned sessions of a host stop (their bridges are refused). Stop such

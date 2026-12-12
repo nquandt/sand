@@ -62,7 +62,7 @@ import { isSettled, type LocalCommand } from "../contract/backend.ts";
 import { reposOfWorkspaces, type RepoRef } from "../contract/repo.ts";
 import { CLONE_PRELUDE, cloneSteps, isCommitRef, repoFolder } from "../contract/repo-spec.ts";
 import { cloneTargets, repoOptions } from "./repo-options.ts";
-import { RequestDecision as RequestDecisionSchema, type ApprovalMode, type Session } from "../contract/session.ts";
+import { QuestionRoute, RequestDecision as RequestDecisionSchema, type ApprovalMode, type QuestionsInput, type Session } from "../contract/session.ts";
 import { callerLabels, matchesLabels, parseLabelFilter, patchLabels, RESERVED_LABEL_PREFIX } from "../contract/session.ts";
 import { claudePermissionModeForApproval } from "../adapters/claude/convert.ts";
 import {
@@ -149,6 +149,10 @@ export async function main(argv: string[]): Promise<number> {
         "through-input": { type: "boolean", default: false },
         "message": { type: "string" },
         "json-file": { type: "string" },
+        // E6: the question route of the chat session (docs/elicitation.md, section 3.4) and the note of sand escalate.
+        questions: { type: "string" },
+        "escalate-after": { type: "string" },
+        note: { type: "string" },
         steer: { type: "boolean", default: false },
         from: { type: "string", multiple: true },
         repo: { type: "string", multiple: true },
@@ -215,6 +219,10 @@ export async function main(argv: string[]): Promise<number> {
     return 2;
   }
   const approvalMode: ApprovalMode = values.approval === "ask" ? "ask" : "auto";
+  if (values.questions !== undefined && !QuestionRoute.options.includes(values.questions as QuestionRoute)) {
+    console.error('sand: invalid: --questions must be "parent", "human" or "off"');
+    return 2;
+  }
   // --prompt-file: the prompt is the text of the file. It is the same as --prompt from that point.
   if (values["prompt-file"] !== undefined) {
     if (values.prompt !== undefined) {
@@ -975,8 +983,22 @@ export async function main(argv: string[]): Promise<number> {
       return null;
     }
   };
-  /** Find or create the chat session used by both the web UI and the CLI. */
-  const ensureChatSession = async (record: SandboxRecord, client: ControlClient): Promise<ChatSession> => {
+  /**
+   * E6: the `questions` of the chat session: --questions and --escalate-after, else `fallback` (a prompt of this CLI with
+   * no terminal session: `parent`). Null: no setting (the control plane keeps the route, or gives a new session `human`).
+   */
+  const questionsInput = (fallback?: QuestionRoute): QuestionsInput | null => {
+    const route = (values.questions as QuestionRoute | undefined) ?? fallback;
+    const escalate = seconds(values["escalate-after"], "--escalate-after");
+    if (escalate !== null && route !== "parent") throw new SandError("invalid", '--escalate-after needs the question route "parent"');
+    return route ? { route, ...(escalate !== null ? { escalateAfterSeconds: Math.max(1, escalate) } : {}) } : null;
+  };
+  /**
+   * Find or create the chat session used by both the web UI and the CLI. `questions` (E6): the route of a new session;
+   * `questions.existing`: also set it on a session that exists (an explicit --questions, or the session of a new sandbox).
+   */
+  const ensureChatSession = async (record: SandboxRecord, client: ControlClient, questions?: { route?: QuestionRoute; existing: boolean }): Promise<ChatSession> => {
+    const wanted = questionsInput(questions?.route);
     const repos = sandboxRepos(record);
     if (repos.length > 0) await client.putSandbox(record.id, { repos }).catch((error) => warn("the control plane did not get the repositories of the sandbox", error));
     const providers = await linkGateway(record);
@@ -997,8 +1019,10 @@ export async function main(argv: string[]): Promise<number> {
     };
     if (existing) {
       if (values.approval !== undefined) await client.sessionApi().setApprovalMode(existing.id, approvalMode);
+      const changeRoute = wanted && (values.questions !== undefined || values["escalate-after"] !== undefined || questions?.existing);
+      const session = changeRoute ? await client.setSessionQuestions(existing.id, wanted) : existing;
       const bridge = await ensureBridge(existing.id, existing.harness);
-      return { session: existing, sessionId: existing.id, created: false, bridge };
+      return { session, sessionId: existing.id, created: false, bridge };
     }
     const harnessName = values.harness ?? record.spec.harness ?? "omp";
     const harness = getHarness(harnessName);
@@ -1014,6 +1038,7 @@ export async function main(argv: string[]): Promise<number> {
       ...(model ? { model } : {}),
       ...(repos.length > 0 ? { repos } : {}),
       approvalMode,
+      ...(wanted ? { questions: wanted } : {}),
     });
     const bridge = await ensureBridge(session.id, harnessName);
     return { session, sessionId: session.id, created: true, bridge };
@@ -1245,7 +1270,7 @@ export async function main(argv: string[]): Promise<number> {
       for (const env of values.env ?? []) args.push("--env", env);
       for (const entry of values.mcp ?? []) args.push("--mcp", entry);
       if (values["no-profile"]) args.push("--no-profile");
-      for (const key of ["backend", "image", "approval", "profile"] as const) {
+      for (const key of ["backend", "image", "approval", "profile", "questions"] as const) {
         if (values[key] !== undefined) args.push(`--${key}`, values[key]!);
       }
       const harness = values.harness ?? (command === "agent" ? "omp" : undefined);
@@ -1264,7 +1289,8 @@ export async function main(argv: string[]): Promise<number> {
   try {
     switch (command) {
       case "requests":
-      case "answer": {
+      case "answer":
+      case "escalate": {
         const record = engine.get(need());
         const { session: useSession } = routeOf(record);
         if (!control || !useSession) throw new SandError("invalid", `sand ${command} needs a control-plane chat session`);
@@ -1286,6 +1312,21 @@ export async function main(argv: string[]): Promise<number> {
             for (const line of lines.slice(0, request.status === "open" ? undefined : -1)) console.log(line);
             if (request.status === "resolved") console.log(`Answer: ${JSON.stringify(request.resolution)}`);
           }
+          return 0;
+        }
+        if (command === "escalate") {
+          if (positionals.length !== 3) throw new SandError("invalid", 'use "sand escalate <name> <request ID> [--note <text>]"');
+          const requestId = positionals[2]!;
+          const open = (await api.listRequests(chat.id, "open")).find((request) => request.id === requestId);
+          if (!open) {
+            console.error(`sand: request ${requestId} is not open`);
+            return 1;
+          }
+          await control.escalateRequest(chat.id, requestId, values.note);
+          // One line that the parent can put in its own thread (docs/elicitation.md, section 3.4).
+          const title = open.request.title.length > 60 ? `${open.request.title.slice(0, 59)}…` : open.request.title;
+          if (values.json) printJson({ escalated: requestId });
+          else console.log(`Escalated "${title}" of sandbox ${record.name} to the owner; the answer resumes the task.`);
           return 0;
         }
 
@@ -1330,7 +1371,8 @@ export async function main(argv: string[]): Promise<number> {
         const { session: useSession } = routeOf(record);
         if (useSession && control) {
           if (values.model) parseModel(values.model);
-          const chat = await ensureChatSession(record, control);
+          // E6: a session that sand send makes is `parent` (this CLI waits; it escalates after 30 minutes).
+          const chat = await ensureChatSession(record, control, { route: "parent", existing: false });
           const queued = await queueSessionPrompt(record, control, chat, prompt, delivery);
           if (!values.json) {
             console.log(`session ${queued.ref.sessionId} prompt ${queued.ref.promptId} queued.`);
@@ -1624,7 +1666,8 @@ export async function main(argv: string[]): Promise<number> {
           const current = engine.get(record.id);
           const { harness, session: useSession } = routeOf(current);
           if (useSession && control) {
-            const chat = await ensureChatSession(current, control);
+            // E6: the session of a new sandbox with --prompt is `parent` (the caller of the CLI waits for the answer).
+            const chat = await ensureChatSession(current, control, { route: "parent", existing: true });
             const queued = await queueSessionPrompt(current, control, chat, values.prompt);
             if (!values.json) {
               console.log(`${record.name}  running  ${record.id}`);

@@ -287,6 +287,18 @@ export class Bridge implements AdapterSink {
     return plan;
   }
 
+  /**
+   * E6: `GET /bridge/v1/sessions/{id}/harness`: the settings of the session that the harness gets at its start (the
+   * question route; docs/elicitation.md, section 3.4). Null: an older control plane (404), which has no such setting.
+   * Other failures throw; the adapter then starts the harness as before E6.
+   */
+  async getHarnessSettings(): Promise<{ questions?: { route?: string } } | null> {
+    const response = await this.fetch(new Request(this.url("harness"), { headers: this.headers() }));
+    if (response.status === 404) return null;
+    if (response.status !== 200) throw new Error(`the harness settings gave ${response.status}`);
+    return (await response.json()) as { questions?: { route?: string } };
+  }
+
   /** `GET /bridge/v1/sessions/{id}/files?key=`: write one file of the session file store to `dest`. False: no such file. */
   async getFile(key: string, dest: string): Promise<boolean> {
     const response = await this.fetch(new Request(`${this.url("files")}?key=${encodeURIComponent(key)}`, { headers: this.headers() }));

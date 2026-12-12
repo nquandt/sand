@@ -12,7 +12,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Bridge } from "../src/bridge/bridge.ts";
-import { OmpChatAdapter } from "../src/bridge/omp.ts";
+import { OmpChatAdapter, QUESTIONS_OFF_FILE, QUESTIONS_OFF_NOTICE, QUESTIONS_OFF_OVERLAY, QUESTIONS_OFF_PROMPT } from "../src/bridge/omp.ts";
 import { Spool } from "../src/bridge/spool.ts";
 import { EntraVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -134,7 +134,10 @@ async function rig(): Promise<Rig> {
       retryMs: [50, 200],
       ...(repos ? { repos } : {}),
     });
-    const adapter = new OmpChatAdapter(bridge, { command: FAKE_OMP, cwd: folder, env: { ...process.env, SAND_FAKE_OMP_LOG: log }, process: spool.process + 1, draftMs: 20, log: () => {} });
+    const adapter = new OmpChatAdapter(bridge, {
+      command: FAKE_OMP, cwd: folder, env: { ...process.env, SAND_FAKE_OMP_LOG: log }, process: spool.process + 1, draftMs: 20, log: () => {},
+      harnessSettings: () => bridge.getHarnessSettings(), stateDir: folder,
+    });
     bridge.adapter = adapter;
     await adapter.start({ resume: spool.native });
     spool.process = adapter.processNumber;
@@ -255,6 +258,36 @@ describe("sand-bridge with the OMP adapter", () => {
     await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the answered question turn");
     expect(readFileSync(r.log, "utf8")).toContain('"id":"question_1","value":"Blue"');
   });
+
+  test("E6: the route off starts omp with the overlay and the appended prompt; a question that still comes is canceled", async () => {
+    const r = await rig();
+    const off = await r.call("PATCH", `/v1/sessions/${r.id}`, { questions: { route: "off" } });
+    expect([off.status, off.body.session.questions.route]).toEqual([200, "off"]);
+    const first = await r.start();
+    const overlay = join(r.folder, QUESTIONS_OFF_FILE);
+    const argvs = () => ompLog(r).filter((line) => line.argv).map((line) => line.argv as string[]);
+    const argv = argvs()[0]!;
+    expect(argv.slice(argv.indexOf("--config"), argv.indexOf("--config") + 4)).toEqual(["--config", overlay, "--append-system-prompt", QUESTIONS_OFF_PROMPT]);
+    expect(readFileSync(overlay, "utf8")).toBe(QUESTIONS_OFF_OVERLAY);
+
+    await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "ask a question" });
+    await until(async () => (await r.events()).some((event) => event.type === "turn.completed"), "the turn with the canceled question");
+    expect(ompLog(r)).toContainEqual({ type: "extension_ui_response", id: "question_1", cancelled: true });
+    const events = await r.events();
+    expect(events.some((event) => event.type === "request.opened")).toBe(false);
+    expect(events.some((event) => event.type === "notice" && recordOf(event.data).message === QUESTIONS_OFF_NOTICE)).toBe(true);
+    expect(await r.sessions.listRequests(r.id)).toEqual([]);
+
+    // A change of the route reaches omp at the next start: without the overlay.
+    expect((await r.call("PATCH", `/v1/sessions/${r.id}`, { questions: { route: "human" } })).status).toBe(200);
+    first.bridge.stop();
+    await first.adapter.stop();
+    await first.running;
+    await r.start();
+    expect(argvs()).toHaveLength(2);
+    expect(argvs()[1]).not.toContain("--config");
+    expect(argvs()[1]).not.toContain("--append-system-prompt");
+  }, 20_000);
 
   test("switching to auto approves a waiting tool card", async () => {
     const r = await rig();
