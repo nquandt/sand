@@ -52,6 +52,7 @@ const options = {
   // The audiences that no sandbox gets a token for (SAND_TOKEN_AUDIENCE_DENY, docs/agent-identity.md).
   "token-audience-deny": { type: "string" },
   gateway: { type: "string" },
+  "notify-teams": { type: "boolean", default: false },
   "mcp-servers": { type: "string" },
   "no-release": { type: "boolean", default: false },
   "no-web": { type: "boolean", default: false },
@@ -88,6 +89,7 @@ const fields = {
   mcpServers: "mcp-servers", noRelease: "no-release", noWeb: "no-web", appsOnly: "apps-only",
   baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", stageImage: "stage-image", diskIdentity: "disk-identity",
   dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space", buildkitMirror: "buildkit-mirror",
+  notifyTeams: "notify-teams",
   gitRepositories: "git-repositories", tokenAudienceDeny: "token-audience-deny", feeds: "feeds",
 } as const;
 

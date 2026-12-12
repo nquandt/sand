@@ -135,6 +135,9 @@ param gateways string = ''
 @description('The Key Vault secrets of the sharedKey gateways: [{ name: "gateway-key-<name>", env: "SAND_GATEWAY_KEY_<NAME>" }]. The operator puts each secret in the vault before the deploy.')
 param gatewayKeys array = []
 
+@description('Use the pre-created Key Vault secret notify-teams-url as the deployment-wide Teams Workflows channel.')
+param notifyTeams bool = false
+
 @description('JSON object for SAND_MCP_SERVERS (the admin catalog of MCP servers). Empty: the default gateways only.')
 param mcpServers string = ''
 
@@ -429,6 +432,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
         useRelay
           ? [{ name: 'relay-token', keyVaultUrl: '${vault.properties.vaultUri}secrets/relay-token', identity: identity.id }]
           : [],
+        notifyTeams ? [{ name: 'notify-teams-url', keyVaultUrl: '${vault.properties.vaultUri}secrets/notify-teams-url', identity: identity.id }] : [],
         gatewaySecretRefs
       )
     }
@@ -467,6 +471,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
             empty(feeds) ? [] : [{ name: 'SAND_FEEDS', value: feeds }, { name: 'SAND_KEY_VAULT_URL', value: vault.properties.vaultUri }],
             empty(serviceCallers) ? [] : [{ name: 'SAND_SERVICES', value: serviceCallers }],
             empty(gateways) ? [] : [{ name: 'SAND_GATEWAYS', value: gateways }],
+            notifyTeams ? [{ name: 'SAND_NOTIFY_TEAMS_URL', secretRef: 'notify-teams-url' }] : [],
             empty(mcpServers) ? [] : [{ name: 'SAND_MCP_SERVERS', value: mcpServers }],
             gatewaySecretEnv,
             empty(personClients) ? [] : [{ name: 'SAND_PERSON_CLIENTS', value: personClients }],

@@ -112,6 +112,9 @@ The credentials mode of a Docker sandbox has no option: it follows the control p
 | `SAND_GATEWAYS` | The MCP gateways. Use a JSON array. | Optional | Empty; no gateway. | [MCP servers](mcp.md#gateways-for-the-operator) |
 | `SAND_GATEWAY_KEY_<NAME>` | The key of a `sharedKey` gateway. secret: from the Key Vault (`gateway-key-<name>`). | Required for each `sharedKey` gateway. | None. | [MCP servers](mcp.md#gateways-for-the-operator) |
 | `SAND_MCP_SERVERS` | The admin catalog of MCP servers for every sandbox. Use a JSON object. | Optional | Each gateway with `default: true`. | [MCP servers](mcp.md#gateways-for-the-operator) |
+| `SAND_NOTIFY_TEAMS_URL` | Sets the deployment-wide Teams Workflows channel. secret: Key Vault `notify-teams-url`; enabled with profile `notifyTeams: true` or `--notify-teams`. | Optional | Unset; no shared channel. | [Elicitation](elicitation.md#36-notifications-teams-first) |
+| `SAND_NOTIFY_HOSTS` | Allows Teams Workflows webhook hosts as a comma-separated DNS hostname list. | Optional | `logic.azure.com,powerplatform.com` | [Elicitation](elicitation.md#36-notifications-teams-first) |
+| `SAND_NOTIFY_DELAY_SECONDS` | Sets the delay before a human-route request notification. | Optional | `120` | [Elicitation](elicitation.md#36-notifications-teams-first) |
 | `SAND_PERSON_CLIENTS` | Lists app IDs that may request a person's token. | Required when `SAND_SERVICES` is non-empty; otherwise optional. | Unset; all apps are accepted when services are off. | [Service callers](service-callers.md) |
 | `SAND_SERVICE_IMAGES` | Limits images that service callers can select. Use a JSON array. | Optional | Only the default image. | [Service callers](service-callers.md) |
 | `SAND_SERVICE_GRANT_DAYS` | Sets the life of a service grant in days. | Optional | `90` | [Service callers](service-callers.md) |
@@ -221,6 +224,7 @@ A profile holds no credentials. `githubAppKey` is a Key Vault key identifier, no
 | `personClients` | `--person-clients` | Unset. | `SAND_PERSON_CLIENTS` |
 | `gateway` / `gateways` | `--gateway` | No gateway. A gateway object `{ url, auth, ... }` of a gateway that runs already (for example a Switchboard deployed from its own repository), or `"none"`. `"bundled"` was removed in 0.19.0 and stops the deploy. | `SAND_GATEWAYS`, `SAND_GATEWAY_KEY_<NAME>` |
 | `mcpServers` | `--mcp-servers` | Unset. | `SAND_MCP_SERVERS` |
+| `notifyTeams` | `--notify-teams` | `false`; with `true`, create Key Vault secret `notify-teams-url` before deploy. | `SAND_NOTIFY_TEAMS_URL` (secret reference) |
 | `webOrigins` | `--web-origins` | Unset; no cross-origin access. | `SAND_WEB_ORIGINS` |
 | `tokenAudienceDeny` | `--token-audience-deny` | Unset; no deployment-wide deny. A JSON array of 1 to 50 audiences. | `SAND_TOKEN_AUDIENCE_DENY` |
 | `noRelease` | `--no-release` | `false` | — |

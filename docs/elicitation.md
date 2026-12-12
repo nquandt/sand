@@ -1,7 +1,8 @@
 # Elicitation: questions, answers, suspend and notifications (design)
 
-Status: E1, E2, E3, E4 and E6 are built; E5, E7 and E8 remain planned. The owner approved the features. This page is
-the design and the slice plan; section 4.1 lists where the build of E4 and E6 differs from it.
+Status: E1, E2, E3, E4, E6 and E7 are built; E5 and E8 remain planned. E7's automated tests are built; the dev-tenant
+manual check needs an operator-owned Workflows webhook. The owner approved the features. This page is the design and the
+slice plan; section 4.1 lists where the build of E4 and E6 differs from it.
 
 Marks: **[code]** means read in the code of `origin/main` (`7c0ac09`, version 0.31.0), not run. **[omp]** means read
 in the bundled JavaScript of omp 18.22.2 (`/usr/local/bin/omp`, the version of the spike recording), not run.
@@ -398,7 +399,7 @@ The continuation turn ends the original prompt: `sand wait` and `sand result` re
 
 ### 3.6 Notifications, Teams first
 
-**Inside Sand.** The control plane sends the notifications itself (module `src/control/notify/`). There is no shared
+**Inside Sand.** The control plane sends the notifications itself (`src/control/notify.ts`). There is no shared
 notification service; each product notifies for its own work.
 
 ```ts
@@ -422,20 +423,38 @@ Only the Teams channel is built. Slack, Discord and ntfy later add an implementa
 
 **Configuration.**
 
-- **For each owner:** `PUT /v1/notify/teams` with `{url, events?, text?}`, `GET /v1/notify` (`configured`, the host,
-  the events, `text`; never the URL), `DELETE /v1/notify/teams`, `POST /v1/notify/teams/test`. A person only: a
-  service, a host and a sandbox get 403. The URL of a Teams Workflows webhook ("When a Teams webhook request is
-  received") carries its signature in the query, thus it is a secret: it is sealed in the table `credentials` with the
-  provider `notify:teams`, bound to the person, as a gateway key (`service.ts:3015-3023`). CLI: `sand notify`,
-  `sand notify teams set` (the URL on standard input, as `sand gateway login`), `sand notify teams test`,
-  `sand notify teams off`. Web: Settings → Notifications.
-- **Default of the deployment:** `SAND_NOTIFY_TEAMS_URL` (Key Vault secret `notify-teams-url`), for example a team
-  channel. It is shared, thus it gets no question text: sandbox name, kind, time and link only. A person's own URL
-  wins.
-- **The URL check:** `https://`, no user or password, at most 2048 characters, a host that ends with an entry of
-  `SAND_NOTIFY_HOSTS` (default `.logic.azure.com` and `.powerplatform.com` [not verified: the hosts of Workflows
-  URLs in our tenant]). Office 365 connector webhooks were retired in May 2026 (Microsoft Learn, "Create an Incoming
-  Webhook"), thus only Workflows URLs are expected.
+- **For each owner:** `PUT /v1/notify/teams` with `{url, events?, text?}`, `GET /v1/notify` (configured, host, events,
+  text and URL presence as `set`/`not set`; never the URL), `DELETE /v1/notify/teams`, `POST /v1/notify/teams/test`.
+  A person only: a service, a host and a sandbox get 403. The webhook signature is in the query, so the URL is sealed
+  in `credentials` with provider `notify:teams` and a user-bound context. CLI: `sand notify`, `sand notify teams set`
+  (reads the URL from standard input), `sand notify teams test`, `sand notify teams off`. Web: Settings → Notifications.
+- **Deployment default:** Set profile `notifyTeams: true` or pass `--notify-teams`, and create the Key Vault secret
+  `notify-teams-url` before deploying. Sand references it as `SAND_NOTIFY_TEAMS_URL`; the URL stays in Key Vault. This
+  shared channel receives no question text. A person's own URL wins. Personal routes include question text by default;
+  `text: false` disables it.
+- **The URL check:** `https://`, no user or password, at most 2048 characters, and a host equal to or below an entry of
+  `SAND_NOTIFY_HOSTS` (default `.logic.azure.com` and `.powerplatform.com`; the hosts of Workflows URLs in this tenant
+  remain to be verified). Office 365 connector webhooks were retired in May 2026 (Microsoft Learn, [Create an Incoming
+  Webhook](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook)); only Workflows URLs are expected.
+
+**Set up and verify a Workflows webhook.** In Microsoft Teams, open the target team's channel menu (`...`) → **Workflows**.
+Choose the **Send webhook alerts to a channel** template, select the channel, save it, and copy the generated webhook
+URL. Microsoft documents this workflow at [Create an Incoming Webhook](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook).
+Keep the URL private; the signature in its query is a credential. On a trusted terminal, read it without echo and pipe
+it to Sand (the command does not print it):
+
+```sh
+read -rsp 'Teams Workflows webhook URL: ' webhook; printf '\n'
+printf '%s\n' "$webhook" | sand notify teams set
+unset webhook
+sand notify
+sand notify teams test
+```
+
+The test card should appear in that channel. To test the delayed trigger too, leave a question open in a session routed
+to `human` for `SAND_NOTIFY_DELAY_SECONDS` (default 120 seconds); confirm the card has an **Answer in Sand** link and
+that it opens the session. `sand notify` reports only `set`/`not set`, the hostname and preferences. `sand notify teams
+off` removes the personal route; the deployment-wide route, if configured, remains available.
 
 **When it fires** (`events`, default all but `turn_done`):
 
@@ -449,12 +468,14 @@ Only the Teams channel is built. Slack, Discord and ntfy later add an implementa
 
 No notification for a session of an agent owner: Agent Plane notifies for its agents.
 
-**Delivery.** A durable outbox table `notifications (id, owner, session_id, request_id, kind, due_at, attempts,
-sent_at, last_status, dedupe_key UNIQUE)`. The writer sweeps it every 15 seconds (one SQLite writer, thus no double
-send after a restart or a handoff). One POST with a 10-second timeout, no redirect. 429 and 5xx: try again after 30 s,
-2 min, 10 min, at most 5 times; Teams limits a webhook to 4 requests in a second. Another 4xx: no retry; `GET
-/v1/notify` shows the last error. At most one notification for each request and kind, and at most 30 for each owner
-in an hour. A request that closes before `due_at` drops its row.
+**Delivery.** A durable outbox table `notifications` stores one deduplicated row per request/trigger (or prompt/trigger),
+with `due_at`, attempts, sent time, last status and completion time, but no URL or rendered message. The writer sweeps
+every 15 seconds and once on startup; pending work and retry times survive a restart. One POST with a 10-second
+timeout and no redirect. 429 and 5xx: retry after 30 s, 2 min, then 10 min, with at most 5 retries; honor
+`Retry-After`. Network errors retry with the same backoff. Other 4xx: no retry; `GET /v1/notify` shows the last status.
+The sweep sends at most four requests total per cycle and at most 30 attempts per owner in an hour. A request that
+closes before its delay is due creates no outbox row. A crash after Teams accepts a POST but before Sand records its
+result can cause that POST to be repeated: the outbox is deduplicated, but HTTP delivery cannot be exactly-once.
 
 **The message** is an Adaptive Card in the Workflows format, at most 28 KB:
 
@@ -531,7 +552,7 @@ Each slice ships alone, in this order. Each runs the tests of its files, then th
 | E4 | Feed events | `request.opened`, `request.answered`, `request.canceled`, `request.escalated`, `session.parked`, fields `requestId`, `requestKind`, opt-in `include=requests` | Store: rows for a `via` session only; no text in a row; without `include` the page is as today | built — `src/contract/service.ts:168,180`; `src/control/sessions/store.ts:1158,1449`; `src/control/sessions/api.ts:994`; `src/control/sessions/schema.ts:203`; `test/service-callers.test.ts:1221`. `session.parked` is a reserved type: E8 writes it |
 | E5 | The HTML form as one request | `AgentRequest.form`, `fields` on the answer; the converter parse (`HTMLRewriter`), the plan for all fields, the mismatch and invalid-text guards | A new rpc-ui recording of omp 18.22.2 (radio, checkbox with "Other", text, textarea, cancel) in `docs/research`; converter tests on it; a mismatch opens a field request | planned — the form contract is present; converter parsing and replay are not |
 | E6 | Routing | `questions` setting and defaults; who may answer; escalate route, event, audit; the durable escalate timer; `off` (bridge harness route, overlay, appended prompt, the `ask` approval conflict); `--questions`, `sand escalate` | API: the answer matrix of 3.7; the timer survives a restart; bridge argv with `off`; a recording shows no `ask` tool with the overlay | built — `src/contract/session.ts:95,104,813`; `src/control/sessions/api.ts:192,214,537,576,589,1608,2038`; `src/control/sessions/store.ts:150,589,1542,1559,1568`; `src/control/sessions/schema.ts:158,194`; `src/bridge/omp.ts:26,158,310`; `src/bridge/bridge.ts:295`; `src/cli/main.ts:979,1282`; `test/session-limits.test.ts:401,437,472`; `test/service-callers.test.ts:1254`; `test/bridge.test.ts:262`; `docs/research/recording-omp-questions-off.md` |
-| E7 | Teams notifications | Config routes, CLI and web setting; sealed URL; outbox and sweep; Teams renderer; triggers; audit | Renderer: at most 28 KB, no URL, a permission notice has no arguments; outbox with a fake HTTP server: retry on 429, no retry on 400, one send for each request, resume after a restart; manual: one real Workflows webhook in the dev tenant | planned |
+| E7 | Teams notifications | Config routes, CLI and web setting; sealed URL; outbox and sweep; Teams renderer; triggers; audit | Renderer: at most 28 KB, no webhook URL, a permission notice has no arguments; fake HTTP server: 429 retry honoring `Retry-After`, no retry on 400, dedupe and restart resume; manual: one real Workflows webhook in the dev tenant | built; dev-tenant manual check pending |
 | E8a | Park on demand | Bridge feature `park`, the checkpoint with linked running tools, `turn.parked`, the parked state, keep-alive and recovery skip, stop of the sandbox, the answer wakes it, `prompt.resume`; an owner route `POST /v1/sessions/<id>/park` to test it | Converter and bridge: `park` keeps the requests; store: the prompt stays `processing`; API with a fake backend: answer → wake → continuation text; an old bridge is never parked; manual on Azure: ask → park → answer → result | planned |
 | E8b | Automatic park | The `parkAfterSeconds` timer with the conditions of 3.5 | API with a fake clock: a running subagent, a background job, an open approval or a terminal blocks the park | planned |
 

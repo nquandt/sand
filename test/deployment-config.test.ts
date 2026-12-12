@@ -26,6 +26,13 @@ test("profile overlays old defaults and only explicit flags overlay the profile"
   expect(values["entra-scope"]).toBe("sand.use");
 });
 
+test("the deployment-wide Teams channel is opt-in and profiles can enable its Key Vault reference", () => {
+  expect(parseDeploymentArgs([], profile()).values["notify-teams"]).toBe(false);
+  expect(parseDeploymentArgs([], profile({ notifyTeams: true })).values["notify-teams"]).toBe(true);
+  expect(parseDeploymentArgs(["--notify-teams"], profile()).values["notify-teams"]).toBe(true);
+  expect(() => parseDeploymentArgs([], profile({ notifyTeams: "yes" }))).toThrow();
+});
+
 test("the base image step is off by default; the profile or the flag turns it on", () => {
   expect(parseDeploymentArgs([], profile()).values["base-image"]).toBe(false);
   expect(parseDeploymentArgs([], profile({ baseImage: true })).values["base-image"]).toBe(true);

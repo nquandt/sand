@@ -4,7 +4,7 @@ import type {
   AdminUser, AgentRequest, ApprovalMode, Backend, BridgeStart, Item, StartedLogin, ModelChoices, PromptFailure, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, NewSessionInput, QueuedPrompt, RequestDecision, SearchHit,
   SessionSnapshot, SessionSummary, StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers, Usage,
 } from "@sand/client-core/types.ts";
-import { ApiError, type ServiceGrant, type ServiceList } from "@sand/client-core/api.ts";
+import { ApiError, type ServiceGrant, type ServiceList, type NotifyEvent, type TeamsNotifySettings } from "@sand/client-core/api.ts";
 import type { ActivityEvent, ActivityPage } from "@sand/client-core/activity.ts";
 import { ACCOUNT, BACKENDS, buildSessions, ENVIRONMENTS, HARNESSES, PROJECTS, REPOSITORIES, type MockSession } from "./data.ts";
 import { LIVE_ANSWER, LIVE_REASONING, LIVE_TEST_OUTPUT, TEST_OUTPUT } from "./content.ts";
@@ -55,6 +55,11 @@ export class MockApi implements SandApi {
   private rt = new Map<string, Runtime>();
   private listListeners = new Set<() => void>();
   private n = 0;
+  private notifyState: TeamsNotifySettings = {
+    configured: false, url: "not set", host: null,
+    events: ["needs_input", "permission", "escalated", "turn_failed"], text: false,
+    defaultChannel: false, lastError: null,
+  };
   private serviceList: ServiceList = {
     services: [{
       appId: "11111111-2222-4333-8444-555555555555",
@@ -274,6 +279,39 @@ export class MockApi implements SandApi {
   listHarnesses() { return delay(HARNESSES.filter((h) => h.id !== "claude").map(({ id, label }) => ({ id, label }))); }
   getAccount() { return delay(ACCOUNT); }
   async signOut() { await delay(null, 300); }
+
+  getNotifySettings(): Promise<TeamsNotifySettings> {
+    return delay({ ...this.notifyState, events: [...this.notifyState.events] });
+  }
+  async putTeamsNotify(input: { url?: string; events?: NotifyEvent[]; text?: boolean }): Promise<TeamsNotifySettings> {
+    if (!input.url && !this.notifyState.configured) throw new ApiError(400, "invalid_notify_config", '"url" must be a string');
+    let host = this.notifyState.host;
+    if (input.url) {
+      try { host = new URL(input.url).hostname; } catch { host = null; }
+    }
+    this.notifyState = {
+      ...this.notifyState,
+      configured: true,
+      url: "set",
+      host,
+      events: input.events === undefined ? [...this.notifyState.events] : [...input.events],
+      text: input.text === undefined ? this.notifyState.text : input.text,
+      lastError: null,
+    };
+    return this.getNotifySettings();
+  }
+  async testTeamsNotify(): Promise<{ status: number }> {
+    if (!this.notifyState.configured) throw new ApiError(409, "notify_not_configured", "set a personal Teams webhook before testing it");
+    return delay({ status: 202 });
+  }
+  async deleteTeamsNotify(): Promise<TeamsNotifySettings> {
+    this.notifyState = {
+      configured: false, url: "not set", host: null,
+      events: ["needs_input", "permission", "escalated", "turn_failed"], text: false,
+      defaultChannel: false, lastError: null,
+    };
+    return this.getNotifySettings();
+  }
 
   // ---- the logins, the users, the release (mock: a login completes after two polls)
 

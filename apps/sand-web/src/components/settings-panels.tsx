@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, ExternalLink, KeyRound, RefreshCw, Smartphone } from "lucide-react";
 import { api } from "@/api.ts";
-import type { ServiceList } from "@sand/client-core/api.ts";
+import type { NotifyEvent, ServiceList, TeamsNotifySettings } from "@sand/client-core/api.ts";
 import type { AdminUser, LoginPrompt, ProviderLogin, ReleaseDownload, ReleaseInfo } from "@sand/client-core/types.ts";
 import { ServicesPanelContent } from "@/components/service-grants.tsx";
 import { isAppleMobile, isInstalledApp, useInstallPrompt } from "@/lib/install.ts";
@@ -392,4 +392,133 @@ export function ServicesPanel() {
   };
 
   return <ServicesPanelContent list={list} error={error} loading={!list && !error} now={now} busyId={busyId} onGrant={(appId) => void grant(appId)} onRevoke={(appId, label) => void revoke(appId, label)} />;
+}
+
+const NOTIFY_EVENT_OPTIONS: { kind: NotifyEvent; label: string }[] = [
+  { kind: "needs_input", label: "Questions and choices" },
+  { kind: "permission", label: "Tool permission requests" },
+  { kind: "escalated", label: "Escalated requests" },
+  { kind: "turn_failed", label: "Failed turns" },
+  { kind: "turn_done", label: "Completed turns (opt-in)" },
+];
+
+/** Personal Teams Workflows destination. The webhook value is write-only and cleared after saving. */
+export function TeamsNotificationsPanel() {
+  const [settings, setSettings] = useState<TeamsNotifySettings>();
+  const [url, setUrl] = useState("");
+  const [events, setEvents] = useState<NotifyEvent[]>([]);
+  const [text, setText] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const live = useRef(true);
+
+  const load = useCallback(async () => {
+    try {
+      const current = await api.getNotifySettings();
+      if (live.current) {
+        setSettings(current);
+        setEvents(current.events);
+        setText(current.text);
+        setError(null);
+      }
+    } catch (e) {
+      if (live.current) setError(message(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    live.current = true;
+    void load();
+    return () => { live.current = false; };
+  }, [load]);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const current = await api.putTeamsNotify({ ...(url.trim() ? { url: url.trim() } : {}), events, text });
+      setSettings(current);
+      setUrl("");
+      setNotice("Teams notification settings saved.");
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.testTeamsNotify();
+      setNotice(`Test message sent (HTTP ${result.status}).`);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const current = await api.deleteTeamsNotify();
+      setSettings(current);
+      setEvents(current.events);
+      setText(current.text);
+      setUrl("");
+      setNotice("Personal Teams webhook removed.");
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleEvent = (kind: NotifyEvent, checked: boolean) => {
+    setEvents((current) => checked ? [...new Set([...current, kind])] : current.filter((entry) => entry !== kind));
+  };
+
+  return (
+    <div className="space-y-3">
+      {!settings && !error && <p className="text-[12px] text-muted-foreground">Loading Teams settings…</p>}
+      {settings && <p className="text-[12px] text-muted-foreground">
+        {settings.configured ? `Personal webhook saved (${settings.host ?? "host hidden"}).` : "No personal webhook is set."}
+        {settings.defaultChannel ? " The deployment channel is active and receives no question text; your personal webhook overrides it." : ""}
+      </p>}
+      <label className="block space-y-1 text-[12px]">
+        <span className="font-medium">Teams Workflows webhook URL</span>
+        <input type="password" autoComplete="new-password" value={url} onChange={(event) => setUrl(event.currentTarget.value)}
+          placeholder={settings?.configured ? "Saved; leave blank to keep it" : "Paste a Workflows URL"}
+          aria-label="Teams Workflows webhook URL" className="w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-xs" />
+      </label>
+      <fieldset className="space-y-1.5">
+        <legend className="text-[12px] font-medium">Notify me about</legend>
+        {NOTIFY_EVENT_OPTIONS.map(({ kind, label }) => (
+          <label key={kind} className="flex items-center gap-2 text-[12px]">
+            <input type="checkbox" checked={events.includes(kind)} onChange={(event) => toggleEvent(kind, event.currentTarget.checked)} />
+            {label}
+          </label>
+        ))}
+      </fieldset>
+      <label className="flex items-start gap-2 text-[12px]">
+        <input type="checkbox" checked={text} onChange={(event) => setText(event.currentTarget.checked)} />
+        <span>Include question text in my personal messages. Permission notices name the tool only, never its arguments.</span>
+      </label>
+      {settings?.lastError && <p className="text-[11px] text-warn">Last delivery status: {settings.lastError}</p>}
+      {error && <p role="alert" className="text-[12px] text-danger">{error}</p>}
+      {notice && <p role="status" className="text-[12px] text-muted-foreground">{notice}</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy || (!url.trim() && !settings?.configured)} onClick={() => void save()}>Save</Button>
+        <Button size="sm" disabled={busy || !settings?.configured} onClick={() => void test()}>Send test</Button>
+        {settings?.configured && <Button size="sm" disabled={busy} onClick={() => void remove()}>Remove personal webhook</Button>}
+      </div>
+    </div>
+  );
 }

@@ -303,6 +303,30 @@ export interface ActivityEntry {
 /** The store keeps at most this many rows for each sandbox; an add removes the oldest rows. */
 export const MAX_ACTIVITY_ROWS = 2000;
 
+export type NotificationKind = "needs_input" | "permission" | "escalated" | "turn_failed" | "turn_done";
+
+/** Durable Teams delivery work. The webhook and rendered message are deliberately absent. */
+export interface NotificationOutboxEntry {
+  id: string;
+  owner: string;
+  sessionId: string;
+  requestId: string | null;
+  promptId: string | null;
+  kind: NotificationKind;
+  dueAt: string;
+  attempts: number;
+  sentAt: string | null;
+  lastAttemptAt: string | null;
+  lastStatus: string | null;
+  finishedAt: string | null;
+  dedupeKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type NewNotification = Pick<NotificationOutboxEntry, "id" | "owner" | "sessionId" | "requestId" | "promptId" | "kind" | "dueAt" | "dedupeKey" | "createdAt" | "updatedAt">;
+export type NotificationAttempt = Pick<NotificationOutboxEntry, "id" | "attempts" | "dueAt" | "sentAt" | "lastAttemptAt" | "lastStatus" | "finishedAt" | "updatedAt">;
+
 export interface Store {
   /** Write all data to the disk and release the store. The service calls this before it stops. */
   close?(): Promise<void> | void;
@@ -354,9 +378,15 @@ export interface Store {
   addActivity(entry: ActivityInput): Promise<number>;
   /** The rows of a sandbox with a sequence number above `after`, the oldest first, at most `limit`. */
   listActivity(userId: string, sandboxId: string, after: number, limit: number): Promise<ActivityEntry[]>;
-
+  /** Append a service audit record and return entries newest first for operator views. */
   audit(entry: AuditEntry): Promise<void>;
   listAudit(limit: number): Promise<AuditEntry[]>;
+
+  enqueueNotification(entry: NewNotification): Promise<boolean>;
+  dueNotifications(now: string, limit: number): Promise<NotificationOutboxEntry[]>;
+  updateNotificationAttempt(entry: NotificationAttempt): Promise<void>;
+  notificationAttempts(owner: string, since: string): Promise<{ count: number; oldestAt: string | null }>;
+  lastNotificationError(owner: string): Promise<string | null>;
 
   addUsage(entry: UsageEntry): Promise<void>;
   /** The usage of one user from the time `since`, the newest day first. */
@@ -435,6 +465,14 @@ CREATE TABLE IF NOT EXISTS connection_grants (
 );
 CREATE INDEX IF NOT EXISTS connection_grants_source ON connection_grants (user_id, source_sandbox_id);
 CREATE INDEX IF NOT EXISTS connection_grants_audience ON connection_grants (user_id, audience_id);
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT, prompt_id TEXT,
+  kind TEXT NOT NULL, due_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at TEXT,
+  last_attempt_at TEXT, last_status TEXT, finished_at TEXT, dedupe_key TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notifications_due ON notifications (finished_at, due_at, created_at);
+CREATE INDEX IF NOT EXISTS notifications_owner_attempt ON notifications (owner, last_attempt_at);
 `;
 
 /** A row of `connection_grants`. */
@@ -799,7 +837,51 @@ export class SqliteStore implements Store {
       .all(now, limit)
       .map(toCredential);
   }
+  async enqueueNotification(entry: NewNotification): Promise<boolean> {
+    const result = (await this.source.write()).query(
+      "INSERT OR IGNORE INTO notifications (id, owner, session_id, request_id, prompt_id, kind, due_at, attempts, " +
+        "sent_at, last_attempt_at, last_status, finished_at, dedupe_key, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?, ?)",
+    ).run(entry.id, entry.owner, entry.sessionId, entry.requestId, entry.promptId, entry.kind, entry.dueAt, entry.dedupeKey, entry.createdAt, entry.updatedAt);
+    return result.changes > 0;
+  }
 
+  async dueNotifications(now: string, limit: number): Promise<NotificationOutboxEntry[]> {
+    const rows = this.source.read().query<{
+      id: string; owner: string; session_id: string; request_id: string | null; prompt_id: string | null; kind: string;
+      due_at: string; attempts: number; sent_at: string | null; last_attempt_at: string | null; last_status: string | null;
+      finished_at: string | null; dedupe_key: string; created_at: string; updated_at: string;
+    }, [string, number]>(
+      "SELECT * FROM notifications WHERE finished_at IS NULL AND due_at <= ? ORDER BY due_at, created_at LIMIT ?",
+    ).all(now, limit);
+    return rows.map((row) => ({
+      id: row.id, owner: row.owner, sessionId: row.session_id, requestId: row.request_id, promptId: row.prompt_id,
+      kind: row.kind as NotificationKind, dueAt: row.due_at, attempts: Number(row.attempts), sentAt: row.sent_at,
+      lastAttemptAt: row.last_attempt_at, lastStatus: row.last_status, finishedAt: row.finished_at,
+      dedupeKey: row.dedupe_key, createdAt: row.created_at, updatedAt: row.updated_at,
+    }));
+  }
+
+  async updateNotificationAttempt(entry: NotificationAttempt): Promise<void> {
+    (await this.source.write()).query(
+      "UPDATE notifications SET attempts = ?, due_at = ?, sent_at = ?, last_attempt_at = ?, last_status = ?, " +
+        "finished_at = ?, updated_at = ? WHERE id = ?",
+    ).run(entry.attempts, entry.dueAt, entry.sentAt, entry.lastAttemptAt, entry.lastStatus, entry.finishedAt, entry.updatedAt, entry.id);
+  }
+
+  async notificationAttempts(owner: string, since: string): Promise<{ count: number; oldestAt: string | null }> {
+    const row = this.source.read().query<{ count: number; oldest_at: string | null }, [string, string]>(
+      "SELECT COUNT(*) AS count, MIN(last_attempt_at) AS oldest_at FROM notifications WHERE owner = ? AND last_attempt_at >= ?",
+    ).get(owner, since)!;
+    return { count: Number(row.count), oldestAt: row.oldest_at };
+  }
+
+  async lastNotificationError(owner: string): Promise<string | null> {
+    const row = this.source.read().query<{ last_status: string }, [string]>(
+      "SELECT last_status FROM notifications WHERE owner = ? AND last_status IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+    ).get(owner);
+    return row && !row.last_status.startsWith("2") ? row.last_status : null;
+  }
   async putSandboxToken(t: SandboxToken): Promise<void> {
     (await this.source.write())
       .query(

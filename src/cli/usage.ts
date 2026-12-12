@@ -150,6 +150,9 @@ Usage:
   sand gateway login|logout <name>         Store or remove your key for a personKey gateway (the
                                            key on standard input, or a prompt). It stays in the
                                            control plane, sealed; it never goes into a sandbox.
+  sand notify [--json]                     Show the safe status of your Teams notification route.
+  sand notify teams set|test|off           Set the webhook from standard input, send a test,
+                                           or remove your personal webhook. The URL is never shown.
   sand profile [list|show [<name>]]        List the profiles, or show one.
   sand profile use <name> | --off          Set or clear the default profile of sand new.
   sand profile set|unset <name> <key> [<value>]
