@@ -63,6 +63,19 @@ export interface PromptWaitAnswer {
   result?: { text: string | null; model: string | null; usage: { input: number; output: number; cost: number | null } | null; error: string | null };
 }
 
+export type NotifyEvent = "needs_input" | "permission" | "escalated" | "turn_failed" | "turn_done";
+
+/** Safe view of the Teams configuration. `url` reports presence only; never the webhook value. */
+export interface TeamsNotifySettings {
+  configured: boolean;
+  url: "set" | "not set";
+  host: string | null;
+  events: NotifyEvent[];
+  text: boolean;
+  defaultChannel: boolean;
+  lastError: string | null;
+}
+
 export interface SandApi {
   listSessions(filter?: SessionFilter): Promise<SessionSummary[]>;
   /** Called when a row of the list changes (the thin `/v1/stream` of section 9). */
@@ -134,6 +147,10 @@ export interface SandApi {
   grantService(appId: string): Promise<ServiceGrant>;
   /** Revoke permission, including grants for services no longer configured. */
   revokeService(appId: string): Promise<void>;
+  getNotifySettings(): Promise<TeamsNotifySettings>;
+  putTeamsNotify(input: { url?: string; events?: NotifyEvent[]; text?: boolean }): Promise<TeamsNotifySettings>;
+  testTeamsNotify(): Promise<{ status: number }>;
+  deleteTeamsNotify(): Promise<TeamsNotifySettings>;
   signOut(): Promise<void>;
   listLogins(): Promise<ProviderLogin[]>;
   /**

@@ -7,7 +7,7 @@ import { api, apiMode } from "@/api.ts";
 import { useAsync } from "@sand/ui-session/lib/hooks.ts";
 import { SettingsPageFrame, SettingsSection, SettingsSignOutButton } from "@sand/ui-session/components/settings-page.tsx";
 import { Badge } from "@sand/ui-session/components/ui/badge.tsx";
-import { InstallCliPanel, InstallAppPanel, LoginsPanel, ServicesPanel, UsersPanel } from "@/components/settings-panels.tsx";
+import { InstallCliPanel, InstallAppPanel, LoginsPanel, ServicesPanel, TeamsNotificationsPanel, UsersPanel } from "@/components/settings-panels.tsx";
 export function SettingsPage() {
   const account = useAsync(() => api.getAccount(), []);
   const backends = useAsync(() => api.listBackends(), []);
@@ -36,6 +36,7 @@ export function SettingsPage() {
     >
       <SettingsSection title="Logins" hint="The model providers and the Git hosts. The control plane keeps the logins. No login goes into a sandbox."><LoginsPanel /></SettingsSection>
       <SettingsSection title="Services" hint="Review which services may act for you. Revoke access to stop a service acting for you at once."><ServicesPanel /></SettingsSection>
+      <SettingsSection title="Notifications" hint="Teams notifications use a personal Workflows webhook sealed by the control plane. The deployment channel, if configured, never receives question text."><TeamsNotificationsPanel /></SettingsSection>
       {account?.admin && <SettingsSection title="Users" hint="The people that can use this control plane. Only an administrator sees this list."><UsersPanel /></SettingsSection>}
       <SettingsSection title="Backends" hint="The backends that you can use. A session shows its backend in the list.">
         <ul className="divide-y divide-border rounded-md border border-border">

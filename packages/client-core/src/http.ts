@@ -8,7 +8,7 @@ import type {
   Account, AdminUser, Backend, BridgeStart, StartedLogin, NewSessionInput, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, OpenRequest, SearchHit, SessionSnapshot, SessionSummary,
   StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers,
 } from "./types.ts";
-import { ApiError, type PromptReceipt, type PromptWaitAnswer, type RepositoryList, type SandApi, type SessionFilter, type ServiceGrant, type ServiceList } from "./api.ts";
+import { ApiError, type PromptReceipt, type PromptWaitAnswer, type RepositoryList, type SandApi, type SessionFilter, type ServiceGrant, type ServiceList, type TeamsNotifySettings, type NotifyEvent } from "./api.ts";
 import { readSse } from "./sse.ts";
 import { ALWAYS_ACTIVE, whenActive, type ActivityGate } from "./page-activity.ts";
 import type { ActivityPage } from "./activity.ts";
@@ -519,6 +519,22 @@ export class HttpApi implements SandApi {
 
   async revokeService(appId: string): Promise<void> {
     await this.json("DELETE", `/v1/services/${encodeURIComponent(appId)}/grant`);
+  }
+
+  async getNotifySettings(): Promise<TeamsNotifySettings> {
+    return this.json<TeamsNotifySettings>("GET", "/v1/notify");
+  }
+
+  async putTeamsNotify(input: { url?: string; events?: NotifyEvent[]; text?: boolean }): Promise<TeamsNotifySettings> {
+    return this.json<TeamsNotifySettings>("PUT", "/v1/notify/teams", input);
+  }
+
+  async testTeamsNotify(): Promise<{ status: number }> {
+    return this.json("POST", "/v1/notify/teams/test", {});
+  }
+
+  async deleteTeamsNotify(): Promise<TeamsNotifySettings> {
+    return this.json<TeamsNotifySettings>("DELETE", "/v1/notify/teams");
   }
 
 

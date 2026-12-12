@@ -19,6 +19,7 @@ import { listen } from "./listen.ts";
 import type { ProviderAdapter } from "./provider.ts";
 import { OmpProvider } from "./providers/omp.ts";
 import { AesSealer, type Sealer } from "./seal.ts";
+import { parseNotifyHosts } from "./notify.ts";
 import { BlobReleases, DirReleases } from "./release.ts";
 import { BlobSessionFiles, DirSessionFiles } from "./session-files.ts";
 import { ControlPlane, type ServiceOptions } from "./service.ts";
@@ -192,6 +193,16 @@ const AUTO_RETIRE_INTERVAL_MS = 15 * 60 * 1000;
 const DOCKER_SWEEP_MS = 60 * 1000;
 /** The time between two renewals of the egress tickets (each renews what ends within 2 hours). */
 const EGRESS_RENEW_INTERVAL_MS = 60 * 1000;
+
+/** SAND_NOTIFY_DELAY_SECONDS: the wait before a human-route notification. Not set: 120 seconds. */
+function notifyDelaySeconds(value: string | undefined): number | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const seconds = Number(value);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error("SAND_NOTIFY_DELAY_SECONDS must be a non-negative integer");
+  return seconds;
+}
+
+const NOTIFY_SWEEP_MS = 15_000;
 
 /** SAND_AUTO_RETIRE_HOURS: a number of hours, 0 or more. Not set: the default of the service. */
 export function autoRetireHours(value: string | undefined): number | undefined {
@@ -442,6 +453,9 @@ export async function serve(
     vnetConnection: process.env.SAND_AZURE_VNET_CONNECTION || undefined,
     cloudLocation: process.env.SAND_AZURE_REGION,
     publicUrl: process.env.SAND_PUBLIC_URL || undefined,
+    notifyTeamsUrl: process.env.SAND_NOTIFY_TEAMS_URL || undefined,
+    notifyHosts: parseNotifyHosts(process.env.SAND_NOTIFY_HOSTS),
+    notifyDelaySeconds: notifyDelaySeconds(process.env.SAND_NOTIFY_DELAY_SECONDS),
     autoRetireHours: autoRetireHours(process.env.SAND_AUTO_RETIRE_HOURS),
     minClient: process.env.SAND_MIN_CLIENT || undefined,
     releases: process.env.SAND_RELEASE_DIR
@@ -499,6 +513,13 @@ export async function serve(
     maxContextWindow: parseMaxContextWindow(process.env.SAND_MAX_CONTEXT_WINDOW),
     defaultModels: (process.env.SAND_DEFAULT_MODEL ?? "").split(",").map((entry) => entry.trim()).filter(Boolean),
   });
+
+  const notifyTimer = setInterval(() => {
+    if (handoff && handoff.role !== "writer") return;
+    void service.sweepNotifications();
+  }, NOTIFY_SWEEP_MS);
+  notifyTimer.unref?.();
+  if (!handoff || handoff.role === "writer") void service.sweepNotifications();
 
   const timer = setInterval(() => {
     const memory = process.memoryUsage();
@@ -564,6 +585,7 @@ export async function serve(
       clearInterval(timer);
       clearInterval(retireTimer);
       clearInterval(dockerTimer);
+      clearInterval(notifyTimer);
       clearInterval(renewTimer);
       service.dockerHosts?.close();
       service.sessions?.stopRecovery();

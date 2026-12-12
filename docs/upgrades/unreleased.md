@@ -56,6 +56,13 @@ The control plane adds, at startup, the nullable columns `requests.delivered_at`
 `session_questions`. No operator action is needed. The escalate timer starts with the control plane (the due times
 are in the database).
 
+The main control-plane store adds the `notifications` outbox table (including its unique dedupe key and retry state); it
+is additive. Personal webhook URLs use the existing sealed `credentials` table with provider `notify:teams`; no URL is
+stored in the clear. No operator action is needed for either change. To enable the deployment-wide channel, create the
+Key Vault secret `notify-teams-url`, then set the profile key `notifyTeams: true` or pass `--notify-teams` on deploy.
+Sand injects it as the `SAND_NOTIFY_TEAMS_URL` secret reference. Its host must pass `SAND_NOTIFY_HOSTS` (default
+`logic.azure.com` and `powerplatform.com`). `SAND_NOTIFY_DELAY_SECONDS` defaults to 120.
+
 ## Checks
 
 - `GET /v1/version` gives the new version.
@@ -65,6 +72,10 @@ are in the database).
   service:<origin>` and a `policy` with `git` and `repositories` gets `201` with `viaChain` when the person granted the
   origin and has a model login; `403 grant_required` without the grant.
 
+- E7: `GET /v1/notify` reports URL presence only (`set`/`not set`) and never the webhook. A real-channel setup and
+  delivery check are in `docs/elicitation.md`, section 3.6. A personal workflow can be configured later with
+  `sand notify teams set` (URL on standard input), then checked with `sand notify teams test`.
+
 ## Rollback
 
 A deploy of 0.32.0 is possible.
@@ -72,6 +83,10 @@ A deploy of 0.32.0 is possible.
 E6 and E4: the new table and columns stay; 0.32.0 does not read them. After a rollback a service may again answer
 the requests of its sessions in every route, the escalate timer stops, and the route `off` is ignored at the next
 start of omp (an older bridge asks for no settings; a newer bridge gets 404 and starts omp with its `ask` tool).
+
+E7: the additive `notifications` table and the sealed `credentials` row remain; 0.32.0 does not read or send them.
+The deployment environment variable has no effect after rollback. Remove the personal webhook through a newer Sand
+control plane before rollback if the secret should also be deleted.
 
 R-7: the column `sessions.via_chain` (added at the start) stays; 0.32.0 does not read it and refuses
 `x-sand-on-behalf-of` from a host: the person-owned sessions of a host stop (their bridges are refused). Stop such

@@ -36,6 +36,7 @@ import { cleanRepoKey, MAX_REPOS, type RepoRef } from "../../contract/repo.ts";
 import { sumUsageEvents, type UsageEventData, type UsageTotals } from "@sand/client-core/usage.ts";
 import type { Db, Tx } from "./db.ts";
 import { attentionOf, failureNotice, failureNotices, itemText, recoveryOf, redact, statusAfter, TURN_END, type NoticeItem } from "./reducer.ts";
+import type { NotificationKind } from "../store.ts";
 
 /** S7: a policy update that would widen the policy of the sandbox (the API answers 403 `policy_widening`). */
 export class PolicyWideningError extends Error {}
@@ -180,6 +181,21 @@ export interface ListFilter {
   limit?: number;
   /** Only the sessions that this service made (docs/service-callers.md). Not there: all sessions of the person. */
   via?: string;
+}
+
+/** A due notification trigger with only the session/request fields needed to render its card. */
+export interface NotificationCandidate {
+  ownerUserId: string;
+  sessionId: string;
+  sandboxId: string | null;
+  sessionTitle: string;
+  requestId: string | null;
+  promptId: string | null;
+  kind: NotificationKind;
+  at: string;
+  dueAt: string;
+  request?: AgentRequest;
+  note?: string;
 }
 
 /** What a `terminal` session needs to know about a sandbox. */
@@ -1533,6 +1549,84 @@ export class SessionStore {
       resolution: row.resolution ? JSON.parse(row.resolution) as RequestDecision : null,
       createdAt: row.created_at, resolvedAt: row.resolved_at, escalatedAt: row.escalated_at ?? null,
     }));
+  }
+
+  /** E7: durable trigger candidates. The outbox deduplicates these across sweeps and process restarts. */
+  async notificationCandidates(now: string, delaySeconds: number): Promise<NotificationCandidate[]> {
+    const delayMs = Math.max(0, delaySeconds) * 1000;
+    const cutoff = new Date(Date.parse(now) - delayMs).toISOString();
+    const candidates: NotificationCandidate[] = [];
+    const dueRequests = await this.db.all<{
+      owner_user_id: string; session_id: string; current_sandbox_id: string | null; title: string;
+      id: string; prompt_id: string | null; kind: string; payload: string; created_at: string;
+    }>(
+      `SELECT s.owner_user_id, s.id AS session_id, s.current_sandbox_id, s.title, r.id, r.prompt_id, r.kind, r.payload, r.created_at
+         FROM requests r JOIN sessions s ON s.id = r.session_id
+         LEFT JOIN session_questions q ON q.session_id = s.id
+        WHERE r.status = 'open' AND r.created_at <= ? AND s.owner_user_id NOT LIKE 'agent:%'
+          AND COALESCE(q.route, CASE WHEN s.via IS NULL THEN 'human' ELSE 'parent' END) = 'human'
+          AND r.kind IN ('question', 'choice', 'permission', 'plan')
+        ORDER BY r.created_at, r.rowid LIMIT 500`,
+      cutoff,
+    );
+    for (const row of dueRequests) {
+      const request = JSON.parse(row.payload) as AgentRequest;
+      const kind: NotificationKind = row.kind === "permission" || row.kind === "plan" ? "permission" : "needs_input";
+      candidates.push({
+        ownerUserId: row.owner_user_id, sessionId: row.session_id, sandboxId: row.current_sandbox_id,
+        sessionTitle: row.title, requestId: row.id, promptId: row.prompt_id, kind, at: row.created_at,
+        dueAt: new Date(Date.parse(row.created_at) + delayMs).toISOString(), request,
+      });
+    }
+
+    const escalated = await this.db.all<{
+      owner_user_id: string; session_id: string; current_sandbox_id: string | null; title: string;
+      request_id: string; prompt_id: string | null; payload: string; created_at: string; data: string;
+    }>(
+      `SELECT s.owner_user_id, s.id AS session_id, s.current_sandbox_id, s.title, r.id AS request_id,
+              e.prompt_id, r.payload, e.created_at, e.data
+         FROM events e JOIN sessions s ON s.id = e.session_id
+         JOIN requests r ON r.session_id = s.id AND r.id = json_extract(e.data, '$.requestId')
+        WHERE e.type = 'request.escalated' AND s.owner_user_id NOT LIKE 'agent:%'
+        ORDER BY e.created_at, e.seq LIMIT 500`,
+    );
+    for (const row of escalated) {
+      const data = JSON.parse(row.data) as { note?: string };
+      candidates.push({
+        ownerUserId: row.owner_user_id, sessionId: row.session_id, sandboxId: row.current_sandbox_id,
+        sessionTitle: row.title, requestId: row.request_id, promptId: row.prompt_id, kind: "escalated",
+        at: row.created_at, dueAt: row.created_at, request: JSON.parse(row.payload) as AgentRequest,
+        ...(data.note ? { note: data.note } : {}),
+      });
+    }
+
+    const turns = await this.db.all<{
+      owner_user_id: string; session_id: string; current_sandbox_id: string | null; title: string;
+      prompt_id: string; type: string; created_at: string;
+    }>(
+      `SELECT s.owner_user_id, s.id AS session_id, s.current_sandbox_id, s.title,
+              e.prompt_id, e.type, e.created_at
+         FROM events e JOIN sessions s ON s.id = e.session_id
+         JOIN session_participants p ON p.session_id = s.id AND p.role = 'owner'
+        WHERE e.type IN ('turn.failed', 'turn.completed') AND e.prompt_id IS NOT NULL
+          AND e.created_at <= ? AND p.last_read_seq < e.seq AND s.owner_user_id NOT LIKE 'agent:%'
+          AND ((e.type = 'turn.failed' AND s.attention = 'error') OR (e.type = 'turn.completed' AND s.attention = 'review'))
+          AND NOT EXISTS (
+            SELECT 1 FROM events newer WHERE newer.session_id = e.session_id AND newer.prompt_id = e.prompt_id
+              AND newer.seq > e.seq AND newer.type IN ('turn.failed', 'turn.completed', 'turn.canceled')
+          )
+        ORDER BY e.created_at, e.seq LIMIT 500`,
+      cutoff,
+    );
+    for (const row of turns) {
+      const kind: NotificationKind = row.type === "turn.failed" ? "turn_failed" : "turn_done";
+      candidates.push({
+        ownerUserId: row.owner_user_id, sessionId: row.session_id, sandboxId: row.current_sandbox_id,
+        sessionTitle: row.title, requestId: null, promptId: row.prompt_id, kind, at: row.created_at,
+        dueAt: new Date(Date.parse(row.created_at) + delayMs).toISOString(),
+      });
+    }
+    return candidates;
   }
 
   /**

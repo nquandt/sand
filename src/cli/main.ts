@@ -41,6 +41,7 @@ import { describeServers, syncMcp, writeSelection, type SyncResult } from "../cl
 import { mergeLayers, missingSecrets, type McpLayerEntry } from "../client/mcp-servers.ts";
 import { parseMcpFlags, profileCommand, profileEntries } from "./profiles.ts";
 import { gatewayCommand } from "./gateways.ts";
+import { notifyCommand } from "./notify.ts";
 import {
   chooseModel,
   configPath,
@@ -494,6 +495,17 @@ export async function main(argv: string[]): Promise<number> {
     try {
       if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
       return await gatewayCommand(control, positionals.slice(1), { json: values.json, readKey: readSecretLine });
+    } catch (error) {
+      if (!(error instanceof SandError)) throw error;
+      console.error(`sand: ${error.code}: ${error.message}`);
+      return error.code === "invalid" ? 2 : 1;
+    }
+  }
+
+  if (command === "notify") {
+    try {
+      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      return await notifyCommand(control.sessionApi(), positionals.slice(1), { json: values.json, readUrl: readSecretLine });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
       console.error(`sand: ${error.code}: ${error.message}`);

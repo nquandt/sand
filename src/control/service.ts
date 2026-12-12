@@ -52,6 +52,7 @@ import {
 } from "../contract/service.ts";
 import { LoginExpired, type LoginResult, type ProviderAdapter } from "./provider.ts";
 import type { Sealer } from "./seal.ts";
+import { NotifyConfigurationError, NotifyDeliveryError, TeamsNotifications, type NotifyFetch } from "./notify.ts";
 import { EGRESS_RENEW_MS, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
 import { relayGrantToken } from "./relay-token.ts";
 import type { KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
@@ -236,6 +237,12 @@ export interface ServiceOptions {
   cloudLocation?: string;
   /** The address of this service as a sandbox sees it. Not there: the service uses the address of the request. */
   publicUrl?: string;
+  /** Deployment-wide Teams Workflow channel (SAND_NOTIFY_TEAMS_URL), kept only in process configuration. */
+  notifyTeamsUrl?: string;
+  notifyHosts?: string[];
+  notifyDelaySeconds?: number;
+  /** The outbound request function of the Teams sender. Tests use an in-process HTTP server. */
+  notifyFetch?: NotifyFetch;
   /**
    * The hours with no activity after which the control plane retires the compute of a cloud sandbox and keeps the
    * work (docs/session-state.md, section 5). 0: no automatic retirement. Not there: 48.
@@ -661,6 +668,7 @@ export class ControlPlane {
   private readonly sessionLimits: ServiceOptions["sessionLimits"];
   private readonly webOrigins: ReadonlySet<string>;
   private readonly sessionLink: Link | undefined;
+  private readonly notifications: TeamsNotifications;
 
   get sessions(): SessionApi | undefined {
     return this.sessionApi;
@@ -770,6 +778,16 @@ export class ControlPlane {
     this.defaultModels = options.defaultModels ?? [];
     this.maxContextWindow = options.maxContextWindow === undefined ? DEFAULT_MAX_CONTEXT_WINDOW : options.maxContextWindow;
     this.now = options.now ?? (() => new Date());
+    this.notifications = new TeamsNotifications({
+      store: this.store,
+      sealer: this.sealer,
+      ...(options.notifyTeamsUrl ? { defaultUrl: options.notifyTeamsUrl } : {}),
+      ...(options.notifyHosts ? { allowedHosts: options.notifyHosts } : {}),
+      ...(options.notifyDelaySeconds === undefined ? {} : { delaySeconds: options.notifyDelaySeconds }),
+      publicUrl: () => this.publicUrl ?? this.lastOrigin,
+      now: () => this.now(),
+      ...(options.notifyFetch ? { fetch: options.notifyFetch } : {}),
+    });
     this.gitList = options.gitRepositories ?? null;
     this.gitRefusals = new RefusalLog(() => this.now());
     this.tokenRefusals = new RefusalLog(() => this.now());
@@ -829,11 +847,22 @@ export class ControlPlane {
   }
 
   /** The usage writes that are in progress. A test waits for them. */
+
   private readonly usageWrites = new Set<Promise<void>>();
 
   /** Wait until each usage record is in the store. */
   async flushUsage(): Promise<void> {
     await Promise.all([...this.usageWrites]);
+  }
+  /** Sweep due Teams outbox work. The startup and 15-second writer loop call this. */
+  async sweepNotifications(): Promise<void> {
+    if (!this.sessionStore) return;
+    try {
+      await this.notifications.sweep(this.sessionStore);
+    } catch {
+      // Do not log request data or a webhook URL from an outbound failure.
+      console.error("Teams notification sweep failed");
+    }
   }
 
   /** A failure here must not break the model request, thus it only makes a log line. */
@@ -1144,6 +1173,7 @@ export class ControlPlane {
       this.publicUrl ??
       `${request.headers.get("x-forwarded-proto") ?? url.protocol.slice(0, -1)}://${request.headers.get("host") ?? url.host}`;
     this.lastOrigin = origin;
+    if (area === "notify") return this.notificationsRequest(request, url, this.userOnly(caller));
 
     if (caller.kind === "service") return this.serviceRequest(request, url, parts, caller, origin);
 
@@ -1420,6 +1450,36 @@ export class ControlPlane {
       }
     }
 
+    throw new HttpError(404, "not_found", "no such path");
+  }
+
+  private async notificationsRequest(request: Request, url: URL, user: User): Promise<Response> {
+    const method = request.method;
+    if (method === "GET" && url.pathname === "/v1/notify") return json(await this.notifications.settings(user.id));
+    if (method === "PUT" && url.pathname === "/v1/notify/teams") {
+      const input = await body(request);
+      if (input.url !== undefined && typeof input.url !== "string") throw new HttpError(400, "invalid_notify_config", '"url" must be a string');
+      try {
+        return json(await this.notifications.set(user.id, {
+          ...(typeof input.url === "string" ? { url: input.url } : {}), events: input.events, text: input.text,
+        }));
+      } catch (error) {
+        if (error instanceof NotifyConfigurationError) throw new HttpError(400, "invalid_notify_config", error.message);
+        throw error;
+      }
+    }
+    if (method === "DELETE" && url.pathname === "/v1/notify/teams") {
+      return json(await this.notifications.remove(user.id));
+    }
+    if (method === "POST" && url.pathname === "/v1/notify/teams/test") {
+      try {
+        return json(await this.notifications.sendTest(user.id));
+      } catch (error) {
+        if (error instanceof NotifyDeliveryError) throw new HttpError(502, "notify_failed", error.message);
+        if (error instanceof NotifyConfigurationError) throw new HttpError(409, "notify_not_configured", error.message);
+        throw error;
+      }
+    }
     throw new HttpError(404, "not_found", "no such path");
   }
 

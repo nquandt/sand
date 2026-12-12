@@ -1212,6 +1212,7 @@ const outputs = await deployment({
   gateways: gateways.length ? JSON.stringify(gateways) : "",
   gatewayKeys: gatewayKeySecrets(gateways),
   mcpServers: values["mcp-servers"] ?? "",
+  notifyTeams: values["notify-teams"]!,
   platformStatusKey: platformStatus.platformStatusKey,
   platformDashboardIds: platformStatus.platformDashboardIds,
   dockerRelay,
