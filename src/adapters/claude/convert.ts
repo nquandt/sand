@@ -17,19 +17,8 @@
  *   for text and thinking, the task ID for a subagent and a background job.
  */
 import type {
-  AdapterEvent, AgentRequest, ApprovalMode, Capability, Item, NativeHandle, RequestDecision, SessionConfigState, ToolDetail,
+  AdapterEvent, AgentRequest, ApprovalMode, Item, NativeHandle, RequestDecision, SessionConfigState, ToolDetail,
 } from "../../contract/session.ts";
-
-/**
- * The capabilities of the Claude Code adapter (spike 0.2, table 9, row 11).
- * Not declared, because no recording shows them: `prompt.queue`, `prompt.image`, `compaction`, `plan.approval`.
- * The converter maps compaction and ExitPlanMode, but these maps are [not verified].
- */
-export const CLAUDE_CAPABILITIES: readonly Capability[] = [
-  "prompt.steer", "session.resume", "session.configure",
-  "permission", "question", "todo", "subagent", "subagent.events",
-  "usage.tokens", "usage.context", "background_jobs",
-];
 
 /** The permission modes of Claude Code. The ACP adapter shows the same list (spike 0.2). */
 export const CLAUDE_MODES: readonly string[] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
@@ -67,11 +56,6 @@ export interface ClaudeModelInfo {
   displayName?: string;
   resolvedModel?: string;
   supportedEffortLevels?: string[];
-}
-
-/** Makes the user message that the bridge gives to `query()` (or writes to stdin for stream-json). A steer uses the priority `next`. */
-export function claudeUserMessage(text: string, priority?: "next"): Obj {
-  return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, ...(priority ? { priority } : {}) };
 }
 
 /**
