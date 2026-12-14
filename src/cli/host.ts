@@ -12,7 +12,7 @@ import { syncMcp } from "../client/mcp-sync.ts";
 import { SandError, type SandboxRecord } from "../contract/types.ts";
 import type { Engine } from "../engine/engine.ts";
 import { VERSION } from "../version.ts";
-import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, readComputer, writeComputer } from "../host/agent.ts";
+import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, readComputer, watchParent, writeComputer } from "../host/agent.ts";
 import { HostOps, imageList } from "../host/ops.ts";
 import { waitForRecord } from "../host/record.ts";
 import { endpointOfKey, loadHostIroh, signRegistration, type HostIroh } from "../host/protocol.ts";
@@ -304,6 +304,7 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
     stopping = true;
     log(reason);
     clearInterval(timer);
+    parent?.cancel();
     await endpoint.close().catch(() => {});
   };
   let revoking = false;
@@ -336,6 +337,8 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
       } else if (result.kind === "failed") log(`the heartbeat failed: ${result.reason}`);
     });
   }, HEARTBEAT_MS);
+  // Windows: `schtasks /End` ends conhost.exe, not the agent (src/host/agent.ts, watchParent).
+  const parent = platform === "windows" ? watchParent(process.ppid, () => void stop("the parent process (conhost.exe) ended; the agent stops")) : null;
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => void stop(`stopped by ${signal}`));
   log(`the agent of "${computer.name}" (${computer.id}) runs; endpoint ${endpoint.id().toString()}, sand ${VERSION}`);
   await agent.listen(endpoint);

@@ -287,7 +287,10 @@ again).
 | macOS | A launchd agent `~/Library/LaunchAgents/dev.sand.host.plist`, `RunAtLoad`. | `launchctl bootstrap gui/<uid>`. | `KeepAlive` with `SuccessfulExit` false: only after a failure. |
 | Linux | A unit `~/.config/systemd/user/sand-host.service`, `WantedBy=default.target`. No `After=network-online.target`: a user unit cannot wait for a system target; the agent waits for its relay. | `systemctl --user enable`, then `restart`. | `Restart=on-failure`, 10 seconds; at most 5 starts in 10 minutes (`StartLimitIntervalSec=600`, `StartLimitBurst=5`). |
 
-- `sand host disable` stops and removes the task, the agent or the unit.
+- `sand host disable` stops and removes the task, the agent or the unit. On Windows `schtasks /End` ends
+  `conhost.exe`, not its child, the agent. Thus on Windows the agent checks its parent process each 2 seconds and
+  stops when the parent has ended (`watchParent`, `test/host-agent.test.ts`). Without this check, the agent ran on
+  after `sand host disable`, and `schtasks /Run` started a second agent with the same key.
 - After a revoke the agent removes its service itself (section 4.5).
 - On macOS and Linux, the plist and the unit get the `PATH` of the person at `sand host enable`: launchd and
   systemd give a short `PATH`, and the agent needs the `docker` program. In `ExecStart=` a `$` becomes `$$`
