@@ -309,9 +309,14 @@ again).
    request:
    - writes the record of the sandbox (state `creating`, the location is the name of the computer) and the row of
      `computer_sandboxes`;
-   - dials `create`. The agent makes the sandbox, connects it (the token and the settings), writes the
-     instructions, clones the repositories, gives the record its `sand-link` endpoint (`PUT /v1/sandboxes/<id>`),
-     and answers;
+   - dials `create`. The agent makes the sandbox, connects it (the token and the settings), waits until the pkarr
+     relay of n0 (`https://dns.iroh.link/pkarr`) has the address record of the `sand-link` endpoint (at most 20 s),
+     writes the instructions, clones the repositories, gives the record its `sand-link` endpoint
+     (`PUT /v1/sandboxes/<id>`), and answers. The wait is necessary: `sand-link-start` gives the endpoint ID before
+     `sand-link` publishes its record, and a dial before the record fails with "No addressing information
+     available". The resolver of the control plane then keeps the negative answer, thus the next dials fail too.
+     The check is an HTTPS request, not a DNS query, thus it puts no negative answer into a DNS cache. `agent` does
+     the same wait (`src/host/record.ts`, `test/host-record.test.ts`);
    - starts the chat bridge through `sand-link`, as `startBridge` does for a sandbox of `sand agent`. The first
      prompt starts when the bridge connects.
    A failure shows in the transcript, and the session becomes failed. After a failure with no answer (the time-out

@@ -3284,6 +3284,8 @@ export class ControlPlane {
     await this.store.putSandbox({
       userId: user.id, sandboxId: input.sandboxId, name: input.name, backend: "docker", location: computer.name, endpoint: null,
       state: "creating", command: null, cloud: null, identity: null, credentialsOutside: false, createdAt: now, updatedAt: now,
+      // The labels of the request, as for a new cloud sandbox: the list and the groups of the web app read them here.
+      ...(input.labels && Object.keys(input.labels).length > 0 ? { labels: input.labels } : {}),
     });
     this.states = undefined;
     // The selection of the person is the approval of the repositories outside the list of the deployment, as for a

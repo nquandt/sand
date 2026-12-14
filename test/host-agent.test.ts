@@ -33,6 +33,8 @@ describe("the local agent", () => {
   let engine: Engine;
   let reports: { id: string; state: string; endpoint?: string | null }[];
   let connected: string[];
+  /** The steps of connect, the wait for the address record, and the report, in order. */
+  let order: string[];
   let revoked: number;
   let lines: string[];
   let agent: HostAgent;
@@ -47,6 +49,7 @@ describe("the local agent", () => {
     engine = new Engine({ catalog: new Catalog(":memory:"), backends: [new FakeBackend({ kind: "docker" })] });
     reports = [];
     connected = [];
+    order = [];
     revoked = 0;
     lines = [];
     execs = [];
@@ -70,8 +73,12 @@ describe("the local agent", () => {
       docker: async () => "ok",
       connect: async (record) => {
         connected.push(record.id);
+        order.push("connect");
         await onConnect();
         return "ce".repeat(32);
+      },
+      published: async (endpoint) => {
+        order.push(`published ${endpoint.slice(0, 4)}`);
       },
       checkRepository: async (repo): Promise<RepositoryCheck> => ({
         repo, key: `github.com/${repo}`, host: "github.com", login: "ok", reachable: true, cloneUrl: `https://github.com/${repo}.git`,
@@ -79,6 +86,7 @@ describe("the local agent", () => {
       log: (line) => lines.push(line),
       report: async (record, endpoint) => {
         reports.push({ id: record.id, state: record.state, ...(endpoint !== undefined ? { endpoint } : {}) });
+        order.push(`report ${record.state}`);
       },
     });
     agent = new HostAgent({
@@ -155,6 +163,8 @@ describe("the local agent", () => {
     expect(await send("start", { sandboxId: id(1) })).toMatchObject({ ok: true, result: { state: "running" } });
     expect(await send("agent", { sandboxId: id(1) })).toMatchObject({ ok: true, result: { state: "running", endpoint: "ce".repeat(32) } });
     expect(reports.map((entry) => entry.state)).toEqual(["running", "stopped", "running", "running"]);
+    // The control plane gets an endpoint only after the pkarr relay has its address record (src/host/record.ts).
+    expect(order).toEqual(["connect", "published cece", "report running", "report stopped", "report running", "connect", "published cece", "report running"]);
 
     // A sandbox of "sand new" on the same computer is not found for the agent.
     const own = await engine.create({ name: "mine", backend: "docker", image: "sand-base:latest" });

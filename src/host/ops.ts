@@ -30,6 +30,11 @@ export interface HostOpsOptions {
    * Give the `sand-link` endpoint (null: the image has no `sand-link`).
    */
   connect(record: SandboxRecord): Promise<string | null>;
+  /**
+   * Wait until the address record of a new `sand-link` endpoint is published (src/host/record.ts). The control plane
+   * gets the endpoint only after it: an earlier dial fails, and its resolver keeps the negative answer.
+   */
+  published?(endpoint: string): Promise<void>;
   /** Tell the control plane the state of a sandbox (`PUT /v1/sandboxes/<id>`), with the endpoint when it is known. */
   report(record: SandboxRecord, endpoint?: string | null): Promise<void>;
   /** Where the Git proxy clones a repository (`GET /v1/repositories/check`), as for `sand new --repo`. */
@@ -164,6 +169,8 @@ export class HostOps {
       if (record.state !== "running") throw new HostError("bad_state", `the new sandbox ${record.id} is ${record.state}`);
       const endpoint = await this.options.connect(record);
       check();
+      if (endpoint) await this.options.published?.(endpoint);
+      check();
       if (args.instructions) {
         await writeInstructions(
           { putFile: (path, data, mode) => this.options.engine.putFile(record.id, path, data, mode), getFile: (path) => this.options.engine.getFile(record.id, path) },
@@ -231,6 +238,7 @@ export class HostOps {
   private async connect(record: SandboxRecord): Promise<SandboxResult> {
     if (record.state !== "running") throw new HostError("bad_state", `the sandbox ${record.id} is ${record.state}; start it first`);
     const endpoint = await this.options.connect(record);
+    if (endpoint) await this.options.published?.(endpoint);
     await this.options.report(record, endpoint);
     return { sandboxId: record.id, state: record.state, endpoint };
   }

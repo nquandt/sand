@@ -14,6 +14,7 @@ import type { Engine } from "../engine/engine.ts";
 import { VERSION } from "../version.ts";
 import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, readComputer, writeComputer } from "../host/agent.ts";
 import { HostOps, imageList } from "../host/ops.ts";
+import { waitForRecord } from "../host/record.ts";
 import { endpointOfKey, loadHostIroh, signRegistration, type HostIroh } from "../host/protocol.ts";
 import { agentArgv, installService, removeService, retireService, serviceInstalled, servicePlan, type ServicePlatform } from "../host/service.ts";
 import { defaultLocalCredentials } from "./usage.ts";
@@ -280,6 +281,9 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
         log(`the MCP settings of ${record.id} were not written: ${error instanceof Error ? error.message : String(error)}`));
       if (record.spec.harness === "omp") await engine.exec(record.id, { argv: ["sh", "-c", OMP_SETUP_DONE], cwd: "/tmp" });
       return ensureLink(engine, record.id, await linkOf());
+    },
+    published: async (endpoint: string) => {
+      if (!(await waitForRecord(endpoint))) log(`the pkarr relay of n0 has no address record of ${endpoint} after 20 s; the control plane may not reach the sandbox`);
     },
     report: async (record: SandboxRecord, endpoint?: string | null) => {
       // The control plane takes only the state, the endpoint (one time) and the credentials from the agent.
