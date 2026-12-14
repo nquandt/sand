@@ -201,7 +201,10 @@ dials `create`.
 1. `sand host enable [--name <name>] [--image <image>,<image>]` needs the sign-in of the person (`sand signin`), a
    running Docker engine, and the iroh library for the platform. The address of the control plane must be `https`
    (`http` only to this computer: `localhost`, `127.0.0.0/8`, `[::1]`). macOS with Intel is refused with the reason
-   (section 3.1).
+   (section 3.1). Note: the chat bridge in a sandbox uses the address of the control plane as it is. In a container,
+   `localhost` and `127.0.0.1` are the container, thus with a control plane on this computer the bridge of the
+   sandbox cannot connect. For a test, give the control plane an address that the containers reach (on Docker
+   Desktop: `host.docker.internal`).
 2. It makes the key, gets a challenge (`POST /v1/computers/challenge`: sealed by the control plane, good for 5
    minutes, for this person only), and signs the text `sand/host/1 register\n<challenge>\n<endpoint>` with the key
    (Ed25519: the endpoint ID is the public key). Then it calls `POST /v1/computers` with the Entra token of the
