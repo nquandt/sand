@@ -380,6 +380,7 @@ type ComputerSandboxInput = {
   repos?: RepoSpec[];
   instructions?: string;
   labels?: Record<string, string>;
+  image?: string;
 };
 
 type Caller =
@@ -3293,6 +3294,7 @@ export class ControlPlane {
         sandboxId: input.sandboxId,
         name: input.name,
         harness: input.harness,
+        ...(input.image ? { image: input.image } : {}),
         ...(input.repos?.length ? { repos: input.repos } : {}),
         ...(input.instructions ? { instructions: input.instructions } : {}),
         ...(input.labels && Object.keys(input.labels).length > 0 ? { labels: input.labels } : {}),
