@@ -414,11 +414,13 @@ export interface SandboxHost {
     repos?: RepoSpec[];
     instructions?: string;
     labels?: Record<string, string>;
+    /** An image of the list of the agent; the agent checks it. */
+    image?: string;
   }): Promise<{ endpoint: string | null }>;
 }
 
 /** The new sandbox of a session: known before the sandbox exists. `computer`: on a computer of the local agent. */
-type SandboxPlan = { sandboxId: string; name: string; from?: string; labels?: Record<string, string>; feeds?: { names: string[]; defaults: boolean }; computer?: string };
+type SandboxPlan = { sandboxId: string; name: string; from?: string; labels?: Record<string, string>; feeds?: { names: string[]; defaults: boolean }; computer?: string; image?: string };
 
 /** The answer about the bridge after a start. */
 export type BridgeStart = { state: "started" | "running" | "connected" } | { state: "failed"; message: string };
@@ -1135,7 +1137,7 @@ export class SessionApi {
         if (body.backend !== "docker") throw new SessionApiError(400, "invalid", `a sandbox on a computer is on the backend "docker", not "${body.backend}"`);
         // The agent does a fixed list of steps (docs/host-agent.md, section 3.3): the repositories, the instructions and
         // the labels are typed data for it. No MCP servers, policy, feeds or start from another sandbox.
-        const { name: _name, computer: _computer, labels: _labels, ...other } = body.sandbox.new;
+        const { name: _name, computer: _computer, labels: _labels, image: _image, ...other } = body.sandbox.new;
         const extra = [
           ...Object.keys(other).filter((key) => (other as Record<string, unknown>)[key] !== undefined),
           ...(body.mcp !== undefined ? ["mcp"] : []),
@@ -1145,6 +1147,7 @@ export class SessionApi {
         const problem = await host.computerProblem(computer);
         if (problem) throw new SessionApiError(400, "invalid", problem);
       } else {
+        if (body.sandbox.new.image !== undefined) throw new SessionApiError(400, "invalid", '"image" is only for a new sandbox on a computer ("computer")');
         if (!host?.cloudBackend) throw new SessionApiError(501, "not_implemented", "this control plane makes no cloud sandboxes");
         if (body.backend !== host.cloudBackend) throw new SessionApiError(400, "invalid", `this control plane makes sandboxes on the backend "${host.cloudBackend}", not "${body.backend}"`);
       }
@@ -1256,6 +1259,7 @@ export class SessionApi {
         ...(labels ? { labels } : {}),
         ...(feeds !== undefined || defaultFeeds !== undefined ? { feeds: { names: feeds ?? [], defaults: defaultFeeds ?? true } } : {}),
         ...(body.sandbox.new.computer ? { computer: body.sandbox.new.computer } : {}),
+        ...(body.sandbox.new.computer && body.sandbox.new.image ? { image: body.sandbox.new.image } : {}),
       };
       if (plan.feeds) {
         try {
@@ -1396,6 +1400,7 @@ export class SessionApi {
           ...(repos.length > 0 ? { repos } : {}),
           ...(layer.instructions ? { instructions: layer.instructions } : {}),
           ...(plan.labels ? { labels: plan.labels } : {}),
+          ...(plan.image ? { image: plan.image } : {}),
         });
         if (!made.endpoint) throw new Error("the sandbox has no link to the control plane");
         const bridge = await this.startBridge(user, session);

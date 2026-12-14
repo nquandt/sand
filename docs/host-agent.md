@@ -299,7 +299,9 @@ again).
 1. The New session page lists the online computers of `GET /v1/computers` in "Where": "New Docker sandbox on
    <name>".
 2. The page sends `POST /v1/sessions` with `backend: "docker"` and
-   `sandbox: { new: { name?, computer: "<id>", labels? } }`. `repos` and `instructions` are as for a new cloud
+   `sandbox: { new: { name?, computer: "<id>", labels?, image? } }`. `image` must be an image of the list of the
+   agent (section 3.3); no `image`: the first image of the list (`sand-base:latest`). The agent refuses an image that is
+   not in its list, and the session becomes failed. The web app sends no image. `repos` and `instructions` are as for a new cloud
    sandbox: the control plane does the same checks (the Git host, the login, the list of the deployment), makes the
    selection grants of the repositories, and gives the repositories, the instructions and the labels to the agent as
    typed fields of `create`. `mcp`, `policy`, `from` and `feeds` are refused with a computer (`400`; section 10).
