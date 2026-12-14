@@ -341,5 +341,11 @@ plane dials the agent, and the agent calls with the token.
 - The control of a sandbox that `sand new` made. Only the sandboxes of the agent are in its list.
 - The clone of repositories, MCP servers, instructions, a policy and labels for a new sandbox on a computer.
 - The local agent on macOS with Intel (no build of the iroh library).
+- A control plane on Windows for the sandboxes of the agent. On Windows a `sand-link bridge` that runs for some time
+  finds the address of a new endpoint for the first dials only. Then each dial fails with "No addressing information
+  available", also when the pkarr relay of n0 has the record. A `sand-link bridge` on Linux finds each address, and
+  a new `sand-link` process on Windows finds it too. The probable cause is the DNS resolver of iroh on Windows: it
+  reads the DNS servers of each adapter, also `fec0:0:0:ffff::1` to `::3`, which do not answer. Run a local control
+  plane on Linux (a container or WSL).
 - An own relay. All iroh tools use the public relays of n0 for now.
 - A test of iroh through a company network that blocks UDP (`docs/ui-architecture.md`, section 10, "not verified").
