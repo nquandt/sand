@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+- Fix: session routes decode path parameters once. Request IDs with encoded characters work; invalid path encoding returns 400.
+
 
 ## 0.36.1
 - Security fix (session policy, docs/git.md, "The policy of a session"): the policy and the record of the pull requests now see a call through the meta-tool `call_tool` of an MCP gateway. `call_tool({ name, arguments })` calls the tool `name`, but the policy examined only the name `call_tool`. Thus a session with a policy could, through `call_tool`, merge or complete a pull request, open a pull request that is not a draft under `pullRequest: "draft"`, open one under `pullRequest: "none"`, and use a Git write tool (`push_files` and the others) outside the Git level and the branch prefix. The exposure exists since the policy exists, for each deployment whose gateway gives `call_tool`. Now the policy of the call is the policy of the tool that it names; a `call_tool` that names no tool, names `call_tool` again, or has arguments that are not an object is refused when the session has a policy. A session with no policy does not change. The same fix makes the pull request of such a call appear in `pullRequests` of the session and as `pull_request.opened` (before, the record stayed empty). New: `effectiveCall` in `src/control/session-policy.ts`. Tests: `test/session-policy-call-tool.test.ts`.

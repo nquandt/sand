@@ -72,6 +72,14 @@ export class SessionApiError extends Error {
   }
 }
 
+function decodePathParameter(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new SessionApiError(400, "invalid", "a path parameter has invalid encoding");
+  }
+}
+
 /** Normalize form fields into the value lists the adapter consumes, and reject decisions that do not fit. */
 function normalizeRequestAnswer(request: AgentRequest, decision: RequestDecision): { decision: RequestDecision } | { reason: string } {
   const approval = request.kind === "permission" || request.kind === "plan";
@@ -823,11 +831,13 @@ export class SessionApi {
   /** The paths under `/v1` for a person. Null: not a session path. */
   async client(request: Request, url: URL, parts: string[], user: SessionUser, host?: SandboxHost): Promise<Response | null> {
     const method = request.method;
-    const [, area, id, action, sub, extra] = parts;
+    const [, area, rawId, action, rawSub, extra] = parts;
     if (user.via && area !== "sessions") throw new SessionApiError(403, "forbidden", "a service cannot use this path");
-    if (area === "search" && method === "GET" && !id) return this.search(url, user);
-    if (area === "stream" && method === "GET" && !id) return this.listStream(user, labelFilter(url));
+    if (area === "search" && method === "GET" && !rawId) return this.search(url, user);
+    if (area === "stream" && method === "GET" && !rawId) return this.listStream(user, labelFilter(url));
     if (area !== "sessions") return null;
+    const id = rawId === undefined ? undefined : decodePathParameter(rawId);
+    const sub = rawSub === undefined ? undefined : decodePathParameter(rawSub);
 
     if (!id) {
       if (method === "GET") return this.list(url, user);
@@ -2299,8 +2309,9 @@ export class SessionApi {
 
   /** The paths under `/bridge/v1`. The caller is a sandbox; the session must be the session of that sandbox. */
   async bridge(request: Request, parts: string[], sandboxId: string, userId: string): Promise<Response> {
-    const [, version, area, id, action] = parts;
-    if (version !== "v1" || area !== "sessions" || !id || parts.length !== 5) throw new SessionApiError(404, "not_found", "no such path");
+    const [, version, area, rawId, action] = parts;
+    if (version !== "v1" || area !== "sessions" || !rawId || parts.length !== 5) throw new SessionApiError(404, "not_found", "no such path");
+    const id = decodePathParameter(rawId);
     const session = await this.store.sessionById(id);
     // The owner is part of the binding: a sandbox ID alone does not give the session of another person.
     if (!session || session.currentSandboxId !== sandboxId || session.ownerUserId !== userId) throw new SessionApiError(404, "not_found", "no such session for this sandbox");
