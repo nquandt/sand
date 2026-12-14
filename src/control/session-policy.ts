@@ -7,7 +7,7 @@
  * - The Git proxy (`gitRefusal`, `outsidePrefix`): `none` refuses clone, fetch and push; `read` refuses a push;
  *   `push-branch` refuses a ref update outside `refs/heads/<branchPrefix>`. S7: `repositories` refuses every other
  *   repository, after the repository list of the deployment and with no approval request (`proxyDecision`).
- * - The MCP calls through `/relay/<name>` (gateways and service relays, `mcpRefusal`): Sand has no pull-request path of
+ * - The MCP calls through `/relay/<name>` (gateways and service relays, `mcpRefusal`, `pullRequestTool`): Sand has no pull-request path of
  *   its own, so it refuses the `tools/call` of the pull-request and content-write tools of the GitHub and Azure DevOps
  *   MCP servers that the policy does not allow. The relay also sends the policy as `x-sand-policy`, so that a gateway
  *   (Switchboard) can apply its own rules.
@@ -41,12 +41,105 @@ export function prefixMessage(refused: RefUpdate[], prefix: string): string {
   return `${refs}: this sandbox pushes only branches under "${prefix}" (the policy of its session is git "push-branch"). Push a branch such as ${prefix}<name>.`;
 }
 
-/** The tools of a pull request that change it, by the name without the gateway prefix (`<upstream>__`). */
-const MERGE_TOOL = /(^|_)(merge|complete)_(pull_request|pr)(_|$)/;
-const PR_WRITE_TOOL = /(^|_)(create|update)_(pull_request|pr)(_|$)|(^|_)ready_for_review(_|$)/;
-const PR_CREATE_TOOL = /(^|_)create_(pull_request|pr)(_|$)/;
+/**
+ * What a pull-request tool does: `read` and `review` (comments, reviews, reviewers, votes) do not change the pull
+ * request; `create`, `update` and `ready` do; `merge` merges or completes it (also auto-complete); `delegate` has
+ * another agent (Copilot) open one, so Sand cannot see or force its draft flag; `write` is a tool whose name says pull
+ * request that Sand does not know: it fails closed.
+ */
+export type PullRequestToolKind = "read" | "review" | "create" | "update" | "ready" | "merge" | "delegate" | "write";
+
+/** A pull-request tool call. `draftKey`: the argument that the tool reads for the draft flag (create and update only). */
+export interface PullRequestTool {
+  kind: PullRequestToolKind;
+  draftKey?: "draft" | "isDraft";
+}
+
+/** The `action` of the Azure DevOps `repo_pull_request_write` (`@azure-devops/mcp` 2.11.1 and the remote server). */
+function adoPullRequestWrite(args: Record<string, unknown>): PullRequestTool {
+  switch (args.action) {
+    case "create":
+      return { kind: "create", draftKey: "isDraft" };
+    case "update":
+      return args.autoComplete === true ? { kind: "merge" } : { kind: "update", draftKey: "isDraft" };
+    case "update_reviewers":
+    case "vote":
+      return { kind: "review" };
+    default:
+      return { kind: "write" };
+  }
+}
+
+/** The older Azure DevOps update tool: auto-complete is a completion. */
+function adoUpdatePullRequest(args: Record<string, unknown>): PullRequestTool {
+  return args.autoComplete === true ? { kind: "merge" } : { kind: "update", draftKey: "isDraft" };
+}
+
+/**
+ * The known pull-request tools, by the name without the gateway prefix. Checked against the tool lists of
+ * github/github-mcp-server (README, v2.3.0) and `@azure-devops/mcp` 2.11.1 (dist/tools/repositories.js), and the
+ * Switchboard presets (github, azure-devops, azure-devops-local).
+ */
+const KNOWN_PULL_REQUEST_TOOLS: Record<string, PullRequestTool | ((args: Record<string, unknown>) => PullRequestTool)> = {
+  // GitHub remote MCP server.
+  create_pull_request: { kind: "create", draftKey: "draft" },
+  update_pull_request: { kind: "update", draftKey: "draft" },
+  update_pull_request_branch: { kind: "update" },
+  merge_pull_request: { kind: "merge" },
+  pull_request_read: { kind: "read" },
+  list_pull_requests: { kind: "read" },
+  search_pull_requests: { kind: "read" },
+  pull_request_review_write: { kind: "review" },
+  add_comment_to_pending_review: { kind: "review" },
+  add_reply_to_pull_request_comment: { kind: "review" },
+  request_copilot_review: { kind: "review" },
+  create_pull_request_with_copilot: { kind: "delegate" },
+  assign_copilot_to_issue: { kind: "delegate" },
+  assign_copilot_to_issue_with_intent: { kind: "delegate" },
+  // Azure DevOps MCP server (the sidecar and the remote server).
+  repo_pull_request: { kind: "read" },
+  repo_pull_request_org: { kind: "read" },
+  repo_pull_request_thread: { kind: "read" },
+  repo_pull_request_thread_write: { kind: "review" },
+  repo_pull_request_write: adoPullRequestWrite,
+  // Older Azure DevOps MCP names.
+  repo_create_pull_request: { kind: "create", draftKey: "isDraft" },
+  repo_update_pull_request: adoUpdatePullRequest,
+};
+
+/** A name that says pull request: `pull_request`, `pullrequest`, `pr`, `prs`, or `ready_for_review`. */
+const PULL_REQUEST_NAME = /(^|_)(pull_?requests?|prs?)(_|$)|(^|_)ready_for_review(_|$)/;
+const MERGE_WORD = /(^|_)(merge|complete|auto_?complete)(_|$)/;
+const READ_NAME = /^(get|list|search|read)_|_(get|list|read)$/;
+
+/**
+ * The pull-request tool of a call, or null when the tool is not a pull-request tool. The one list for the policy
+ * (`toolRefusal`) and for the record of the pull requests of a session. An unknown name that says pull request is
+ * `write` unless its name is a merge, create, update or read name.
+ */
+export function pullRequestTool(name: string, args: Record<string, unknown>): PullRequestTool | null {
+  const tool = bareToolName(name);
+  const known = Object.hasOwn(KNOWN_PULL_REQUEST_TOOLS, tool) ? KNOWN_PULL_REQUEST_TOOLS[tool] : undefined;
+  if (known) return typeof known === "function" ? known(args) : known;
+  if (!PULL_REQUEST_NAME.test(tool)) return null;
+  if (MERGE_WORD.test(tool)) return { kind: "merge" };
+  if (/(^|_)ready_for_review(_|$)/.test(tool)) return { kind: "ready" };
+  if (/(^|_)create(_|$)/.test(tool)) return { kind: "create" };
+  if (/(^|_)update(_|$)/.test(tool)) return { kind: "update" };
+  if (READ_NAME.test(tool)) return { kind: "read" };
+  return { kind: "write" };
+}
+
+/** The draft flag of a call: the key of the tool, or for an unknown tool `draft` or `isDraft` (false wins). */
+function draftFlag(pr: PullRequestTool, args: Record<string, unknown>): boolean | undefined {
+  if (pr.draftKey) return typeof args[pr.draftKey] === "boolean" ? (args[pr.draftKey] as boolean) : undefined;
+  if (args.draft === false || args.isDraft === false) return false;
+  if (args.draft === true || args.isDraft === true) return true;
+  return undefined;
+}
+
 /** Tools that write repository content or branches through an API, around the Git proxy. */
-const GIT_WRITE_TOOL = /(^|_)(push_files|create_or_update_file|delete_file|create_branch)$/;
+const GIT_WRITE_TOOL = /(^|_)(push_files|create_or_update_file|delete_file|create_branch|file_write)$/;
 
 /** The name of a tool without the prefix of a gateway (`github__create_pull_request` → `create_pull_request`). */
 export function bareToolName(name: string): string {
@@ -54,23 +147,33 @@ export function bareToolName(name: string): string {
   return (at >= 0 ? name.slice(at + 2) : name).toLowerCase();
 }
 
+/** Why the pull-request policy refuses this call, or null. */
+function pullRequestRefusal(policy: SessionPolicy["pullRequest"], name: string, pr: PullRequestTool, args: Record<string, unknown>): string | null {
+  if (pr.kind === "read" || pr.kind === "review") return null;
+  if (pr.kind === "merge") return `sand: ${name} is refused: a session with a pull-request policy cannot merge or complete a pull request.`;
+  if (policy === "open") return null;
+  if (policy === "none") return `sand: ${name} is refused: the policy of this session is pullRequest "none".`;
+  // draft
+  if (pr.kind === "delegate" || pr.kind === "write") {
+    return `sand: ${name} is refused: the policy of this session is pullRequest "draft", and Sand cannot keep a pull request of this tool a draft.`;
+  }
+  const draft = draftFlag(pr, args);
+  if (pr.kind === "create" && draft !== true) {
+    return `sand: ${name} is refused: the policy of this session is pullRequest "draft". Call it again with "${pr.draftKey ?? "draft"}": true.`;
+  }
+  if (pr.kind === "ready" || draft === false) {
+    return `sand: ${name} is refused: the policy of this session is pullRequest "draft"; a pull request stays a draft.`;
+  }
+  return null;
+}
+
 /** Why the policy refuses this tool call, or null. `args`: the arguments of the call. */
 export function toolRefusal(policy: SessionPolicy, name: string, args: Record<string, unknown>): string | null {
   const tool = bareToolName(name);
   if (policy.pullRequest !== undefined) {
-    if (MERGE_TOOL.test(tool)) return `sand: ${name} is refused: a session with a pull-request policy cannot merge or complete a pull request.`;
-    if (PR_WRITE_TOOL.test(tool)) {
-      if (policy.pullRequest === "none") return `sand: ${name} is refused: the policy of this session is pullRequest "none".`;
-      if (policy.pullRequest === "draft") {
-        const draft = args.draft ?? args.isDraft;
-        if (PR_CREATE_TOOL.test(tool) && draft !== true) {
-          return `sand: ${name} is refused: the policy of this session is pullRequest "draft". Call it again with "draft": true.`;
-        }
-        if (/ready_for_review/.test(tool) || draft === false) {
-          return `sand: ${name} is refused: the policy of this session is pullRequest "draft"; a pull request stays a draft.`;
-        }
-      }
-    }
+    const pr = pullRequestTool(name, args);
+    const reason = pr ? pullRequestRefusal(policy.pullRequest, name, pr, args) : null;
+    if (reason) return reason;
   }
   if (policy.git !== undefined && GIT_WRITE_TOOL.test(tool)) {
     if (policy.git !== "push-branch") return `sand: ${name} is refused: the policy of this session is git "${policy.git}".`;
