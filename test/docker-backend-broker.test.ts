@@ -94,7 +94,7 @@ describe("docker backend: the broker settings", () => {
 const dir = mkdtempSync(join(tmpdir(), "sand-docker-broker-plan-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function fakeDocker(recipe: string): { backend: DockerBackend; calls: () => string[][] } {
+function fakeDocker(recipe: string, options: { broker?: boolean; pidsLimit?: number } = {}): { backend: DockerBackend; calls: () => string[][] } {
   const log = join(dir, `calls-${recipe}-${Math.random().toString(36).slice(2)}`);
   const fake = join(dir, `docker-${Math.random().toString(36).slice(2)}`);
   writeFileSync(
@@ -115,7 +115,7 @@ exit 0
   );
   chmodSync(fake, 0o755);
   return {
-    backend: new DockerBackend({ docker: fake, broker: true, engineSocket: "/run/docker.sock" }),
+    backend: new DockerBackend({ docker: fake, broker: true, engineSocket: "/run/docker.sock", ...options }),
     calls: () =>
       readFileSync(log, "utf8")
         .split("\n")
@@ -123,6 +123,38 @@ exit 0
         .map((line) => line.split("\x1f").slice(0, -1)),
   };
 }
+
+describe("docker backend: the sandboxes of the local agent", () => {
+  test.skipIf(process.platform === "win32")("pidsLimit: the sandbox container gets --pids-limit; with the broker off, no broker and no network", async () => {
+    const { backend, calls } = fakeDocker("17", { broker: false, pidsLimit: 4096 });
+    await backend.create({ sandboxId: "sbx_7", generation: 1, spec: { name: "agent", backend: "docker", image: "sand-base:17", limits: { cpus: 2, memoryMb: 4096 } } });
+    const runs = calls().filter((args) => args[0] === "run");
+    expect(runs).toHaveLength(1);
+    const run = runs[0]!;
+    const value = (flag: string) => run[run.indexOf(flag) + 1];
+    expect([value("--pids-limit"), value("--cpus"), value("--memory")]).toEqual(["4096", "2", "4096m"]);
+    expect(run.join(" ")).not.toContain("DOCKER_HOST");
+    expect(calls().some((args) => args[0] === "network")).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("objectsOf: the volumes and the containers of an ID, with their labels", async () => {
+    const fake = join(dir, `docker-objects-${Math.random().toString(36).slice(2)}`);
+    writeFileSync(fake, `#!/bin/sh
+case "$1 $2" in
+  "volume inspect") case "$*" in *sand-sbx_8-workspace*) echo '{"sand.sandbox":"sbx_8"}' ;; *) exit 1 ;; esac ;;
+  "ps --all") echo c0ffee ;;
+  "inspect --type") echo '{"Id":"c0ffee","Name":"/sand-box-sbx_8-g1","State":{"Running":false,"Paused":false},"Config":{"Labels":{"sand.sandbox":"sbx_8","sand.computer":"cmp_1"}}}' ;;
+esac
+exit 0
+`);
+    chmodSync(fake, 0o755);
+    const backend = new DockerBackend({ docker: fake, broker: false });
+    expect(await backend.objectsOf("sbx_8")).toEqual([
+      { name: "sand-sbx_8-workspace", labels: { "sand.sandbox": "sbx_8" } },
+      { name: "sand-box-sbx_8-g1", labels: { "sand.sandbox": "sbx_8", "sand.computer": "cmp_1" } },
+    ]);
+  });
+});
 
 describe("docker backend: create with the broker", () => {
   test.skipIf(process.platform === "win32")("an image of recipe 17: the network, the broker, then the sandbox with DOCKER_HOST", async () => {

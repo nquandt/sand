@@ -41,14 +41,8 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-/** The park stops and the answer wakes the sandbox in the background (no promise to await): poll the condition, as the other bridge tests do. */
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  const end = performance.now() + ms;
-  while (!(await check())) {
-    if (performance.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
+/** A message of a bridge to the control plane (the tests match its type and fields). */
+type Posted = { type: string; promptId?: string; event?: { type: string } };
 
 /** A session API with a fake cloud backend ("azure"): the host records the stops and starts of the sandbox. */
 async function rig(options: { via?: string; computer?: string } = {}) {
@@ -76,6 +70,10 @@ async function rig(options: { via?: string; computer?: string } = {}) {
   });
   const stops: string[] = [];
   const starts: string[] = [];
+  // The park stops the sandbox in the background: a test waits on this hook, not on a clock.
+  const stopWaiters: { count: number; wake: () => void }[] = [];
+  const stopped = (count = 1): Promise<void> =>
+    stops.length >= count ? Promise.resolve() : new Promise((wake) => stopWaiters.push({ count, wake }));
   /** What a start of the sandbox does (the prepare starts the bridge). */
   let onStart: () => Promise<void> = async () => {};
   const host: SandboxHost = {
@@ -92,13 +90,30 @@ async function rig(options: { via?: string; computer?: string } = {}) {
     stopSandbox: async (id) => {
       stops.push(id);
       sandbox.state = "stopped";
+      for (const waiter of stopWaiters.filter((entry) => stops.length >= entry.count)) {
+        stopWaiters.splice(stopWaiters.indexOf(waiter), 1);
+        waiter.wake();
+      }
     },
   };
+  // The messages of each bridge: a test waits for the next one that matches, after the control plane took it.
+  const postWatchers: { match: (message: Posted) => boolean; wake: () => void }[] = [];
+  const posted = (match: (message: Posted) => boolean): Promise<void> => new Promise((wake) => postWatchers.push({ match, wake }));
   const fetch = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     try {
-      if (parts[0] === "bridge") return await api.bridge(request, parts, SANDBOX, OWNER);
+      if (parts[0] === "bridge") {
+        const sent = request.method === "POST" ? ((await request.clone().json()) as { messages?: Posted[] }).messages ?? [] : [];
+        const response = await api.bridge(request, parts, SANDBOX, OWNER);
+        if (response.status === 200) {
+          for (const watcher of postWatchers.filter((entry) => sent.some(entry.match))) {
+            postWatchers.splice(postWatchers.indexOf(watcher), 1);
+            watcher.wake();
+          }
+        }
+        return response;
+      }
       return (await api.client(request, url, parts, { id: OWNER, tenant: "t" }, host)) ?? Response.json({ error: { code: "not_found" } }, { status: 404 });
     } catch (error) {
       if (error instanceof SessionApiError) return Response.json({ error: { code: error.code, message: error.message } }, { status: error.status });
@@ -124,14 +139,18 @@ async function rig(options: { via?: string; computer?: string } = {}) {
     const bridge = new FakeBridge(fetch, session.id, "token");
     bridge.manual = true;
     await connect(bridge, park);
+    const reached = bridge.handled((command) => command.type === "prompt.start");
     const sent = await call("POST", `/v1/sessions/${session.id}/prompts`, { clientRequestId: crypto.randomUUID(), content: "migrate the tables" });
     const promptId = sent.body.prompt!.id;
-    await until(() => bridge.activePrompt === promptId, "the prompt reaches the bridge");
+    await reached;
+    expect(bridge.activePrompt).toBe(promptId);
     await bridge.emit([{ type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId }, ...events], promptId);
     return { bridge, promptId };
   };
   return {
-    store, api, id: session.id, call, connect, waiting, stops, starts, audits, sandbox, fetch, dir, bridges,
+    store, api, id: session.id, call, connect, waiting, stops, starts, audits, sandbox, fetch, dir, bridges, stopped, posted,
+    /** Resolves when the control plane took the end of the turn of a prompt. */
+    completed: (promptId: string) => posted((message) => message.event?.type === "turn.completed" && message.promptId === promptId),
     setOnStart: (run: () => Promise<void>) => (onStart = run),
   };
 }
@@ -154,6 +173,7 @@ test("sand-bridge with omp: park checkpoints while the ask call runs, stops omp;
   });
   // The sandbox disk: the spool stays between the stop and the start, as on a stopped Azure sandbox.
   const start = async () => {
+    const connected = r.posted((message) => message.type === "hello");
     const spool = Spool.open(join(folder, "spool"));
     let adapter!: OmpChatAdapter;
     const bridge = new Bridge({
@@ -174,19 +194,22 @@ test("sand-bridge with omp: park checkpoints while the ask call runs, stops omp;
     await adapter.start({ resume: spool.native });
     spool.process = adapter.processNumber;
     runs.push({ bridge, adapter, running: bridge.run() });
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.bridge === true, "the bridge connects", 8000);
+    await connected;
+    expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.bridge).toBe(true);
   };
   await start();
+  const asked = r.posted((message) => message.event?.type === "request.opened");
   const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: "prompt-0001", content: "ask a question" });
   const promptId = sent.body.prompt!.id;
-  await until(async () => (await r.store.openRequests(r.id)).length === 1, "the question", 8000);
+  await asked;
+  expect(await r.store.openRequests(r.id)).toHaveLength(1);
   const request = (await r.store.openRequests(r.id))[0]!.request;
 
   const parked = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
   expect(parked).toMatchObject({ status: 200, body: { parked: true, promptId, requestIds: [request.id], checkpointId: null } });
   // The checkpoint ran before the stop of omp, while the linked `ask` call ran.
   expect(checkpoints).toEqual([{ omp: true, running: [request.toolCallItemId!] }]);
-  await until(() => r.stops.length === 1, "the sandbox stops", 8000);
+  await r.stopped();
   await runs[0]!.running;
   expect(runs[0]!.adapter.running()).toBe(false);
   const types = (await r.store.eventsAfter(r.id, 0)).map((event) => event.type);
@@ -199,8 +222,10 @@ test("sand-bridge with omp: park checkpoints while the ask call runs, stops omp;
   expect((await r.store.item(r.id, request.toolCallItemId!))?.item).toMatchObject({ status: "running" });
 
   r.setOnStart(start);
+  const continued = r.completed(promptId);
   await r.call("POST", `/v1/sessions/${r.id}/requests/${request.id}`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["Blue"]] } });
-  await until(async () => (await r.store.prompt(r.id, promptId))?.status === "completed", "the continuation", 8000);
+  await continued;
+  expect((await r.store.prompt(r.id, promptId))?.status).toBe("completed");
   const prompts = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { prompt?: string; argv?: string[] });
   expect(prompts.filter((line) => line.argv)).toHaveLength(2);
   // The new omp resumed the native session, and got the continuation with the answer, not the first text again.
@@ -299,7 +324,7 @@ test("park → answer → wake → continuation: the prompt stays processing whi
   const parked = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
   expect(parked).toMatchObject({ status: 200, body: { parked: true, promptId, requestIds: ["q1"] } });
   expect(bridge.commands.filter((command) => command.type === "park")).toMatchObject([{ requestIds: ["q1"] }]);
-  await until(() => r.stops.length === 1, "the sandbox stops");
+  await r.stopped();
   expect(bridge.commands).toContainEqual(expect.objectContaining({ type: "shutdown", reason: "park" }));
 
   // The parked state: the prompt stays processing, the request stays open, the session is paused with attention input.
@@ -327,9 +352,11 @@ test("park → answer → wake → continuation: the prompt stays processing whi
     next.manual = false;
     resumed = await r.connect(next, true);
   });
+  const continued = r.completed(promptId);
   const answer = await r.call("POST", `/v1/sessions/${r.id}/requests/q1`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["postgres"]] } });
   expect(answer.body).toMatchObject({ resolved: "q1", delivered: false, parked: true });
-  await until(async () => (await r.store.prompt(r.id, promptId))?.status === "completed", "the continuation completes the prompt");
+  await continued;
+  expect((await r.store.prompt(r.id, promptId))?.status).toBe("completed");
   expect(r.starts).toEqual([SANDBOX]);
   const continuations = resumed!.commands.filter((command) => command.type === "prompt.resume");
   expect(continuations).toHaveLength(1);
@@ -349,15 +376,17 @@ test("a sandbox on a computer of the local agent parks: the stop goes to the age
   const { bridge, promptId } = await r.waiting();
   const parked = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
   expect(parked).toMatchObject({ status: 200, body: { parked: true, promptId } });
-  await until(() => r.stops.length === 1, "the sandbox stops");
+  await r.stopped();
   r.setOnStart(async () => {
     const next = FakeBridge.restart(bridge, r.fetch, "token");
     next.processNumber++;
     next.manual = false;
     await r.connect(next, true);
   });
+  const continued = r.completed(promptId);
   await r.call("POST", `/v1/sessions/${r.id}/requests/q1`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["postgres"]] } });
-  await until(async () => (await r.store.prompt(r.id, promptId))?.status === "completed", "the continuation completes the prompt");
+  await continued;
+  expect((await r.store.prompt(r.id, promptId))?.status).toBe("completed");
   expect(r.starts).toEqual([SANDBOX]);
 });
 
@@ -367,13 +396,15 @@ test("a failed park: the turn goes on, and an answer that came during the try re
   const gate = Promise.withResolvers<void>();
   bridge.parkGate = gate.promise;
   bridge.parkRefusal = "the checkpoint failed";
+  const reached = bridge.received((command) => command.type === "park");
+  const delivered = bridge.received((command) => command.type === "request.resolve");
   const parking = r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
-  await until(() => bridge.commands.some((command) => command.type === "park"), "the park reaches the bridge");
+  await reached;
   const answer = await r.call("POST", `/v1/sessions/${r.id}/requests/q1`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["sqlite"]] } });
   expect(answer.body).toMatchObject({ resolved: "q1", delivered: false, parked: true });
   gate.resolve();
   expect(await parking).toMatchObject({ status: 409, body: { error: { code: "park_failed", message: expect.stringContaining("the checkpoint failed") } } });
-  await until(() => bridge.commands.some((command) => command.type === "request.resolve"), "the answer reaches the harness");
+  await delivered;
   expect(bridge.commands.filter((command) => command.type === "request.resolve")).toMatchObject([{ requestId: "q1", resolution: { type: "answer", values: [["sqlite"]] } }]);
   expect(r.stops).toEqual([]);
   expect(await r.store.parkOf(r.id)).toBeNull();
@@ -425,7 +456,7 @@ test("an interrupt of a parked prompt ends the prompt and the park; it does not 
   const r = await rig();
   const { promptId } = await r.waiting();
   expect((await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" })).status).toBe(200);
-  await until(() => r.stops.length === 1, "the sandbox stops");
+  await r.stopped();
   const interrupted = await r.call("POST", `/v1/sessions/${r.id}/interrupt`, { clientRequestId: "stop-0001" });
   expect(interrupted.body).toMatchObject({ interrupted: true, reason: "parked" });
   expect((await r.store.prompt(r.id, promptId))?.status).toBe("canceled");

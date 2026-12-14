@@ -122,6 +122,7 @@ export class FakeBridge {
       if (frame.event === "heartbeat") return;
       const message = frame.data as BridgeDown;
       this.commands.push(message);
+      this.notify("received", message);
       if (message.type === "superseded") {
         this.superseded = true;
         this.disconnect();
@@ -136,12 +137,31 @@ export class FakeBridge {
         this.answer(message.requestId, message.resolution);
         void this.post([{ type: "command.result", commandId: message.commandId, ok: true }]);
       } else {
-        this.work = this.work.then(() => this.handle(message)).catch((error) => console.error("fake bridge:", error));
+        this.work = this.work.then(() => this.handle(message)).then(() => this.notify("handled", message)).catch((error) => console.error("fake bridge:", error));
       }
     }, signal);
     await this.welcome;
     await this.post([{ type: "hello", harness: "fake", process: this.processNumber, capabilities: this.capabilities, resumeFromBridgeSeq: this.acked, ...this.helloExtra } as BridgeUp]);
     if (this.spool.length) await this.post(this.spool.map((entry) => ({ type: "event", ...entry })));
+  }
+
+  private readonly watchers: { when: "received" | "handled"; match: (message: BridgeDown) => boolean; wake: () => void }[] = [];
+
+  /** Resolves when the next command that matches arrives. Call it before the action that sends the command. */
+  received(match: (message: BridgeDown) => boolean): Promise<void> {
+    return new Promise((wake) => this.watchers.push({ when: "received", match, wake }));
+  }
+
+  /** Resolves when the bridge has done the next command that matches (its result is posted). Call it before the action. */
+  handled(match: (message: BridgeDown) => boolean): Promise<void> {
+    return new Promise((wake) => this.watchers.push({ when: "handled", match, wake }));
+  }
+
+  private notify(when: "received" | "handled", message: BridgeDown): void {
+    for (const watcher of this.watchers.filter((entry) => entry.when === when && entry.match(message))) {
+      this.watchers.splice(this.watchers.indexOf(watcher), 1);
+      watcher.wake();
+    }
   }
 
   private readonly answers = new Map<string, { value?: unknown; wake?: (value: unknown) => void }>();

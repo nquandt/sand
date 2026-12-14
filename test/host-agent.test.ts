@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { FakeBackend } from "../src/backends/fake.ts";
 import { Catalog } from "../src/engine/catalog.ts";
 import { Engine } from "../src/engine/engine.ts";
-import { agentKey, CLOSE_MS, forgetComputer, heartbeat, HostAgent, hostDir, MAX_CONNECTIONS, PARENT_CHECK_MS, privateAclCommand, processRuns, readComputer, REQUEST_MS, watchParent, windowsUser, writeComputer, type HostTimer } from "../src/host/agent.ts";
+import { agentKey, CLOSE_MS, forgetComputer, heartbeat, HostAgent, onHeartbeat, type HeartbeatResult, hostDir, MAX_CONNECTIONS, PARENT_CHECK_MS, privateAclCommand, processRuns, readComputer, REQUEST_MS, watchParent, windowsUser, writeComputer, type HostTimer } from "../src/host/agent.ts";
 import { HOST_LIMITS, HostOps, imageList } from "../src/host/ops.ts";
 import type { RepositoryCheck } from "../src/contract/repo-spec.ts";
 import { INSTRUCTIONS_PATHS } from "../src/control/instructions.ts";
@@ -44,6 +44,12 @@ describe("the local agent", () => {
   let execs: { id: string; argv: string[] }[];
   /** Exit code of the clone steps. */
   let cloneExit: number;
+  /** What the check of a repository waits for (a test holds a create there). */
+  let onCheck: () => Promise<void>;
+  /** The Docker objects of each sandbox ID that exist before the create. */
+  let objects: Record<string, Array<{ name: string; labels: Record<string, string> }>>;
+  /** Why the agent does no operation now (null: it works). */
+  let blocked: string | null;
 
   beforeEach(() => {
     engine = new Engine({ catalog: new Catalog(":memory:"), backends: [new FakeBackend({ kind: "docker" })] });
@@ -55,6 +61,9 @@ describe("the local agent", () => {
     execs = [];
     cloneExit = 0;
     onConnect = async () => {};
+    onCheck = async () => {};
+    objects = {};
+    blocked = null;
     const exec = engine.exec.bind(engine);
     engine.exec = async (nameOrId: string, request: ExecRequest) => {
       if (request.argv[0] === "sh" && request.argv[3] === "sh") {
@@ -80,9 +89,11 @@ describe("the local agent", () => {
       published: async (endpoint) => {
         order.push(`published ${endpoint.slice(0, 4)}`);
       },
-      checkRepository: async (repo): Promise<RepositoryCheck> => ({
-        repo, key: `github.com/${repo}`, host: "github.com", login: "ok", reachable: true, cloneUrl: `https://github.com/${repo}.git`,
-      } as unknown as RepositoryCheck),
+      checkRepository: async (repo): Promise<RepositoryCheck> => {
+        await onCheck();
+        return { repo, key: `github.com/${repo}`, host: "github.com", login: "ok", reachable: true, cloneUrl: `https://github.com/${repo}.git` } as unknown as RepositoryCheck;
+      },
+      objectsOf: async (sandboxId) => objects[sandboxId] ?? [],
       log: (line) => lines.push(line),
       report: async (record, endpoint) => {
         reports.push({ id: record.id, state: record.state, ...(endpoint !== undefined ? { endpoint } : {}) });
@@ -94,6 +105,7 @@ describe("the local agent", () => {
       computerId: () => COMPUTER,
       controlEndpoint: () => CONTROL,
       revoked: () => void (revoked += 1),
+      blocked: () => blocked,
       log: (line) => lines.push(line),
     });
   });
@@ -184,6 +196,50 @@ describe("the local agent", () => {
     expect(refusal(await send("create", { sandboxId: id(1), name: "b", harness: "omp" }))).toBe("conflict");
     for (let n = 2; n <= MAX_SANDBOXES; n += 1) expect(await send("create", { sandboxId: id(n), name: `s${n}`, harness: "omp" })).toMatchObject({ ok: true });
     expect(refusal(await send("create", { sandboxId: id(99), name: "over", harness: "omp" }))).toBe("conflict");
+  });
+
+  test("the limit of 10 counts the creates that run now: two creates at the same time do not both pass", async () => {
+    for (let n = 1; n < MAX_SANDBOXES; n += 1) expect(await send("create", { sandboxId: id(n), name: `s${n}`, harness: "omp" })).toMatchObject({ ok: true });
+    // The tenth create waits in the check of its repository: it has no container yet.
+    const gate = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    onCheck = () => {
+      held.resolve();
+      return gate.promise;
+    };
+    const tenth = send("create", { sandboxId: id(10), name: "s10", harness: "omp", repos: [{ repo: "acme/app" }] });
+    await held.promise;
+    onCheck = async () => {};
+    expect(await send("create", { sandboxId: id(11), name: "s11", harness: "omp" })).toMatchObject({ ok: false, error: { code: "conflict", message: expect.stringContaining(`${MAX_SANDBOXES} sandboxes`) } });
+    gate.resolve();
+    expect(await tenth).toMatchObject({ ok: true });
+    expect(ops.own()).toHaveLength(MAX_SANDBOXES);
+  });
+
+  test("an ID with Docker objects that the agent did not make (a sandbox of sand new with another SAND_HOME) is refused", async () => {
+    objects[id(1)] = [{ name: `sand-${id(1)}-workspace`, labels: { "sand.sandbox": id(1) } }];
+    expect(await send("create", { sandboxId: id(1), name: "a", harness: "omp" })).toMatchObject({
+      ok: false, error: { code: "conflict", message: expect.stringContaining(`sand-${id(1)}-workspace`) },
+    });
+    expect(engine.list()).toEqual([]);
+    // An object of a different computer is not of this agent either.
+    objects[id(2)] = [{ name: "sand-x-g1", labels: { [COMPUTER_LABEL]: "cmp_ffffffffffffffffffff" } }];
+    expect(refusal(await send("create", { sandboxId: id(2), name: "b", harness: "omp" }))).toBe("conflict");
+    // The objects of this agent (a create of this ID that failed before) do not stop it.
+    objects[id(3)] = [{ name: `sand-${id(3)}-workspace`, labels: { [COMPUTER_LABEL]: COMPUTER } }];
+    expect(await send("create", { sandboxId: id(3), name: "c", harness: "omp" })).toMatchObject({ ok: true });
+  });
+
+  test("a blocked agent (a 401 with no code of sand at the heartbeat) does no operation, but still takes revoked", async () => {
+    blocked = "the control plane did not take the token of this computer at the last heartbeat (status 401)";
+    for (const [op, args] of [["create", { sandboxId: id(1), name: "a", harness: "omp" }], ["ping", {}], ["stop", { sandboxId: id(1) }]] as const) {
+      expect(await send(op, args)).toMatchObject({ ok: false, error: { code: "unavailable", message: expect.stringContaining("status 401") } });
+    }
+    expect(engine.list()).toEqual([]);
+    const answer = await agent.handle(encodeRequest(COMPUTER, "revoked", {}));
+    expect(answer.revoked).toBe(true);
+    blocked = null;
+    expect(await send("ping", {})).toMatchObject({ ok: true });
   });
 
   test("a request for a different computer is refused before any work", async () => {
@@ -463,11 +519,55 @@ describe("the files and the heartbeat of the agent", () => {
     expect(await heartbeat("https://control.test", "cpt_x", facts, answer(200, { controlEndpoint: CONTROL }))).toEqual({ kind: "ok", controlEndpoint: CONTROL });
     expect(seen[0]!.url).toBe("https://control.test/v1/computers/self/hello");
     expect(seen[0]!.headers.get("authorization")).toBe("Bearer cpt_x");
-    expect(await heartbeat("https://control.test", "cpt_x", facts, answer(401, {}))).toEqual({ kind: "revoked" });
+    // Only the error code of sand is a revoke or an unknown computer.
+    expect(await heartbeat("https://control.test", "cpt_x", facts, answer(401, { error: { code: "computer_revoked", message: "x" } }))).toEqual({ kind: "revoked" });
+    expect(await heartbeat("https://control.test", "cpt_x", facts, answer(401, { error: { code: "computer_unknown", message: "x" } }))).toEqual({ kind: "unknown" });
+    expect(await heartbeat("https://control.test", "cpt_x", facts, answer(401, {}))).toEqual({ kind: "unauthorized", reason: "status 401 with no error code of sand" });
+    expect(await heartbeat("https://control.test", "cpt_x", facts, answer(401, { error: { code: "unauthenticated" } }))).toEqual({ kind: "unauthorized", reason: "status 401 (unauthenticated)" });
+    // A proxy in front of the control plane: a 401 with an HTML page.
+    const proxy = (async () => new Response("<html>401 Authorization Required</html>", { status: 401 })) as unknown as typeof fetch;
+    expect(await heartbeat("https://control.test", "cpt_x", facts, proxy)).toEqual({ kind: "unauthorized", reason: "status 401 with no error code of sand" });
     expect(await heartbeat("https://control.test", "cpt_x", facts, answer(503, {}))).toEqual({ kind: "failed", reason: "status 503" });
     const down = (async () => {
       throw new Error("no network");
     }) as unknown as typeof fetch;
     expect(await heartbeat("https://control.test", "cpt_x", facts, down)).toEqual({ kind: "failed", reason: "no network" });
+  });
+
+  test("after a heartbeat: only a revoke deletes; a 401 of a proxy blocks until a good heartbeat; an unknown computer keeps its files", async () => {
+    writeComputer(home, { id: COMPUTER, name: "laptop", control: "https://control.test", controlEndpoint: CONTROL, images: ["sand-base:latest"] }, "cpt_secret");
+    agentKey(home);
+    const steps: string[] = [];
+    let blocked = null as string | null;
+    const parts = {
+      revoke: async () => {
+        steps.push("revoke");
+        forgetComputer(home);
+      },
+      unknown: async () => void steps.push("unknown"),
+      block: (reason: string | null) => {
+        blocked = reason;
+        steps.push(`block ${reason === null ? "off" : "on"}`);
+      },
+      endpoint: (value: string) => void steps.push(`endpoint ${value.slice(0, 4)}`),
+      log: () => {},
+    };
+    const after = (result: HeartbeatResult) => onHeartbeat(result, { controlEndpoint: CONTROL }, parts);
+
+    await after({ kind: "unauthorized", reason: "status 401 with no error code of sand" });
+    expect(blocked).toContain("status 401");
+    await after({ kind: "failed", reason: "no network" });
+    expect(blocked).not.toBeNull();
+    await after({ kind: "unknown" });
+    // No revoke yet: the key, the record and the token stay.
+    expect(readComputer(home)).not.toBeNull();
+    expect(existsSync(join(hostDir(home), "key"))).toBe(true);
+    await after({ kind: "ok", controlEndpoint: "dd".repeat(32) });
+    expect(blocked).toBeNull();
+    expect(steps).toEqual(["block on", "unknown", "block off", "endpoint dddd"]);
+
+    await after({ kind: "revoked" });
+    expect(steps.at(-1)).toBe("revoke");
+    expect(readComputer(home)).toBeNull();
   });
 });

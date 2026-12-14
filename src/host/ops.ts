@@ -39,6 +39,11 @@ export interface HostOpsOptions {
   report(record: SandboxRecord, endpoint?: string | null): Promise<void>;
   /** Where the Git proxy clones a repository (`GET /v1/repositories/check`), as for `sand new --repo`. */
   checkRepository(repo: string): Promise<RepositoryCheck>;
+  /**
+   * The Docker objects (volumes, containers) that exist for a sandbox ID, with their labels. The Docker backend uses a
+   * volume that exists, thus the agent refuses an ID with an object that it did not make (section 3.3).
+   */
+  objectsOf?(sandboxId: string): Promise<Array<{ name: string; labels: Record<string, string> }>>;
   log?(line: string): void;
 }
 
@@ -47,6 +52,13 @@ export interface HostOpsOptions {
  * sandbox with no `limits`; a control plane must not use all the CPU and memory of the computer.
  */
 export const HOST_LIMITS: Required<Pick<ResourceLimits, "cpus" | "memoryMb">> = { cpus: 2, memoryMb: 4096 };
+
+/**
+ * The most processes and threads in a sandbox container of the agent (`docker run --pids-limit`; the Docker backend of
+ * `sand host run` sets it). It stops a fork bomb. 4096 is more than a parallel build uses (a compiler with one thread
+ * for each CPU, a test runner with its workers, a language server); the Docker broker gives each of its containers 2048.
+ */
+export const HOST_PIDS = 4096;
 
 /** The egress of a sandbox of the agent (docs/host-agent.md, section 8): why it is "open". */
 export const HOST_EGRESS = { mode: "open", allowHosts: [] } as const;
@@ -136,7 +148,9 @@ export class HostOps {
       chat = false;
     }
     if (!chat) throw new HostError("refused", `the harness "${args.harness}" has no chat session`);
-    if (this.own().length >= MAX_SANDBOXES) throw new HostError("conflict", `this computer has ${MAX_SANDBOXES} sandboxes of the local agent; delete one first`);
+    // The creates that run now count too: two creates at the same time must not both pass the limit.
+    const counted = new Set([...this.own().map((record) => record.id), ...this.creating.keys()]);
+    if (counted.size >= MAX_SANDBOXES) throw new HostError("conflict", `this computer has ${MAX_SANDBOXES} sandboxes of the local agent; delete one first`);
     if (this.creating.has(args.sandboxId) || this.options.engine.list().some((record) => record.id === args.sandboxId)) {
       throw new HostError("conflict", `a sandbox with the ID ${args.sandboxId} exists`);
     }
@@ -144,6 +158,12 @@ export class HostOps {
     this.creating.set(args.sandboxId, state);
     let made = false;
     try {
+      // A volume or a container of this ID that the agent did not make (for example of a sandbox of `sand new` with a
+      // different SAND_HOME): the new sandbox would mount its workspace. Refuse the ID.
+      const foreign = ((await this.options.objectsOf?.(args.sandboxId)) ?? []).filter((item) => item.labels[COMPUTER_LABEL] !== this.options.computerId);
+      if (foreign.length > 0) {
+        throw new HostError("conflict", `the Docker engine has ${foreign.map((item) => item.name).join(", ")} for the ID ${args.sandboxId}, not of this agent; the agent does not use them`);
+      }
       // The repositories first: a repository that the person cannot clone fails before the container.
       const clones = args.repos?.length ? await cloneTargets(args.repos, (repo) => this.options.checkRepository(repo)) : [];
       const check = () => {

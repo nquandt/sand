@@ -19,6 +19,10 @@ export const MAX_SANDBOXES = 10;
 export const COMPUTER_TOKEN_PREFIX = "cpt_";
 /** The label on the spec of each sandbox that an agent made: the ID of the computer. */
 export const COMPUTER_LABEL = "sand.computer";
+/** The error code of a 401 of the control plane for the token of a revoked computer (docs/host-agent.md, section 4.5). */
+export const COMPUTER_REVOKED = "computer_revoked";
+/** The error code of a 401 of the control plane for a token of no computer that it knows (for example after a restore). */
+export const COMPUTER_UNKNOWN = "computer_unknown";
 
 export const COMPUTER_ID = /^cmp_[0-9a-f]{20}$/;
 export const SANDBOX_ID = /^sbx_[0-9a-f]{20}$/;

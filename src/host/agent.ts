@@ -9,6 +9,8 @@ import { userInfo } from "node:os";
 import {
   bytesOf,
   COMPUTER_ID,
+  COMPUTER_REVOKED,
+  COMPUTER_UNKNOWN,
   decodeRequest,
   encodeReply,
   ENDPOINT_ID,
@@ -35,6 +37,13 @@ export interface ComputerFile {
   /** The endpoint ID of the host endpoint of the control plane: the agent accepts only this ID. */
   controlEndpoint: string;
   images: string[];
+  /**
+   * When the person accepted the network reach of the sandboxes of the agent (ISO 8601; docs/host-agent.md, section
+   * 8.1), at `sand host enable`. The agent does not run without it.
+   */
+  networkReachAccepted?: string;
+  /** True: the sandboxes of the agent get the Docker broker (`sand host enable --docker`; section 3.3). */
+  docker?: boolean;
 }
 
 /**
@@ -140,6 +149,11 @@ export interface HostAgentOptions {
   controlEndpoint(): string;
   /** After the answer to `revoked`: stop the sandboxes of the agent, delete the token, and stop. */
   revoked(): void | Promise<void>;
+  /**
+   * Why the agent does no operation now (the control plane did not take the token at the last heartbeat, for a reason
+   * that is not a revoke). Null: the agent works. `revoked` is still done: only the host endpoint can dial it.
+   */
+  blocked?(): string | null;
   log(line: string): void;
   timer?: HostTimer;
 }
@@ -183,6 +197,8 @@ export class HostAgent {
       op = request.op;
       // The endpoint ID of the agent is public: the request must be for the registration of this computer.
       if (request.computer !== this.options.computerId()) throw new HostError("refused", `the request is for the computer ${request.computer}, not for this computer`);
+      const blocked = op === "revoked" ? null : (this.options.blocked?.() ?? null);
+      if (blocked) throw new HostError("unavailable", blocked);
       const result = await this.options.ops.run(request.op, request.args as never);
       if (op !== "ping") this.options.log(`${[op, describe(request.args)].filter(Boolean).join(" ")}: ok`);
       return { reply: encodeReply({ v: 1, ok: true, result }), revoked: op === "revoked" };
@@ -298,11 +314,20 @@ export function watchParent(pid: number, gone: () => void, parts: { runs?: (pid:
 /** The time between two heartbeats. */
 export const HEARTBEAT_MS = 60_000;
 
-export type HeartbeatResult = { kind: "ok"; controlEndpoint: string | null } | { kind: "revoked" } | { kind: "failed"; reason: string };
+export type HeartbeatResult =
+  | { kind: "ok"; controlEndpoint: string | null }
+  /** The control plane says that it revoked this computer (a 401 with the code `computer_revoked`). */
+  | { kind: "revoked" }
+  /** The control plane does not know the token (a 401 with the code `computer_unknown`). */
+  | { kind: "unknown" }
+  /** A 401 with no code of sand (for example from a proxy in front of the control plane). */
+  | { kind: "unauthorized"; reason: string }
+  | { kind: "failed"; reason: string };
 
 /**
- * One heartbeat: `POST /v1/computers/self/hello`. 401: the computer is revoked (or the token is not valid any more).
- * Another failure (no network, a restart of the control plane) is not fatal.
+ * One heartbeat: `POST /v1/computers/self/hello`. Only a 401 with the error code of sand is a revoke or an unknown
+ * computer (docs/host-agent.md, section 4.5); a different 401 can come from a proxy, and is not fatal. Another
+ * failure (no network, a restart of the control plane) is not fatal.
  */
 export async function heartbeat(
   control: string,
@@ -316,11 +341,59 @@ export async function heartbeat(
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-sand-client": `sand/${facts.version}` },
       body: JSON.stringify(facts),
     });
-    if (response.status === 401) return { kind: "revoked" };
+    if (response.status === 401) {
+      const text = await response.text().catch(() => "");
+      let code: unknown;
+      try {
+        code = (JSON.parse(text) as { error?: { code?: unknown } }).error?.code;
+      } catch {
+        code = undefined;
+      }
+      if (code === COMPUTER_REVOKED) return { kind: "revoked" };
+      if (code === COMPUTER_UNKNOWN) return { kind: "unknown" };
+      return { kind: "unauthorized", reason: `status 401${typeof code === "string" ? ` (${code})` : " with no error code of sand"}` };
+    }
     if (!response.ok) return { kind: "failed", reason: `status ${response.status}` };
     const body = (await response.json()) as { controlEndpoint?: unknown };
     return { kind: "ok", controlEndpoint: typeof body.controlEndpoint === "string" && ENDPOINT_ID.test(body.controlEndpoint) ? body.controlEndpoint : null };
   } catch (error) {
     return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** What the agent does after a heartbeat (src/cli/host.ts gives the real steps; a test gives fakes). */
+export interface HeartbeatSteps {
+  /** The control plane revoked this computer: the steps of a revoke (section 4.5). */
+  revoke(): Promise<void>;
+  /** The control plane does not know this computer: stop the sandboxes, keep the files, stop the agent. */
+  unknown(): Promise<void>;
+  /** Do no operation until the next good heartbeat (null: work again). */
+  block(reason: string | null): void;
+  /** A new host endpoint of the control plane. */
+  endpoint(id: string): void;
+  log(line: string): void;
+}
+
+/**
+ * The action for one heartbeat. Only the error code of sand starts the steps that delete or stop: a 401 of a proxy
+ * blocks the operations until a heartbeat succeeds again, and deletes nothing.
+ */
+export async function onHeartbeat(result: HeartbeatResult, current: { controlEndpoint: string }, steps: HeartbeatSteps): Promise<void> {
+  switch (result.kind) {
+    case "revoked":
+      return steps.revoke();
+    case "unknown":
+      return steps.unknown();
+    case "unauthorized":
+      steps.log(`the control plane did not take the token (${result.reason}); no operation until the next heartbeat succeeds. The files stay.`);
+      steps.block(`the control plane did not take the token of this computer at the last heartbeat (${result.reason})`);
+      return;
+    case "failed":
+      steps.log(`the heartbeat failed: ${result.reason}`);
+      return;
+    case "ok":
+      steps.block(null);
+      if (result.controlEndpoint && result.controlEndpoint !== current.controlEndpoint) steps.endpoint(result.controlEndpoint);
+      return;
   }
 }
