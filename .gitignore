@@ -7,13 +7,17 @@ dist/
 *.sqlite-shm
 *.sqlite-wal
 .sand/
+*.log
+!spikes/*/results/*.log
 
 # Local secrets and deployment files: never commit them.
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.pfx
+*.p12
 poc.json
 *profile*.json
-identities.json
+identities*.json

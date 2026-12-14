@@ -53,14 +53,6 @@ export function decideGitAccess(input: { list: GitRepositories | null; key: stri
 const NOT_POSSIBLE = "sand: Access is not possible from this sandbox. Tell the user.";
 const DO_NOT_GO_AROUND = "sand: Do not try another way to get this repository. Do other work.";
 
-/** The answer of the proxy to a refused request: Git prints each line as `remote: <line>`, then its own 403 line. */
-export function refusalResponse(decision: Extract<GitDecision, { allow: false }>): Response {
-  return new Response(`${decision.lines.join("\n")}\n`, {
-    status: 403,
-    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-sand-code": decision.code },
-  });
-}
-
 /** One `git.refused` record for each sandbox (or person), key and access in this time. */
 export const REFUSAL_AUDIT_MS = 3_600_000;
 const MAX_REFUSALS = 5000;

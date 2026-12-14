@@ -145,6 +145,9 @@ test("all deployment modes refuse missing, empty, malformed, wildcard, and non-U
     expect(() => parseDeploymentArgs([], JSON.stringify({ allowedUsers: value }))).toThrow();
   }
   expect(() => parseDeploymentArgs(["--allowed-users", "not json"])).toThrow();
+  // Windows PowerShell 5.1 takes the inner quotes out: the message says what to do.
+  expect(() => parseDeploymentArgs(["--allowed-users", `[${other}]`])).toThrow("--config profile");
+  expect(() => parseDeploymentArgs(["--admin-users", `[${other}]`], profile())).toThrow("adminUsers / --admin-users is not JSON");
   expect(() => parseDeploymentArgs(["--apps-only"])).toThrow();
   expect(() => parseDeploymentArgs(["--allowed-users", "[]"], profile())).toThrow();
 });
@@ -535,4 +538,9 @@ test("tarExtractCall unpacks an archive with the tar in PATH", async () => {
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }
+});
+
+test("the registry is lower case: a GitHub owner name can have capitals, a registry name cannot", () => {
+  expect(parseDeploymentArgs(["--registry", "ghcr.io/Contoso"], profile()).values.registry).toBe("ghcr.io/contoso");
+  expect(parseDeploymentArgs([], profile({ registry: "ghcr.io/Contoso" })).values.registry).toBe("ghcr.io/contoso");
 });

@@ -257,7 +257,7 @@ The directory is `/workspace`.
 
 The Sand app is in `apps/sand-web` (React, built with Vite). It uses `packages/client-core` for the API client and `packages/ui-session` for session views and the shared app skeleton. The control plane serves it under `/app/`; `/` redirects to `/app/` with the query.
 
-Both web apps share `@sand/ui-session`: the responsive `AppFrame`, `AppSettingsFrame`, loading/empty/error states, session-chat UI, repository picker, theme and app-update controls. Each app owns its routes, API adapter and PWA manifest. No app has a service worker.
+The Sand web app uses the shared `@sand/ui-session`: the responsive `AppFrame`, `AppSettingsFrame`, loading/empty/error states, session-chat UI, repository picker, theme and app-update controls. The app owns its routes, API adapter and PWA manifest. It has no service worker.
 
 `@sand/ui-session/components/app-frame.tsx` provides the same frame to each web app: a navigation rail at widths of at least 1024 px, a session-list pane beside an open session on desktop, and no global rail on phones. Phone pages use the shared `PageHeader` for titles and back navigation; the frame and pages preserve safe-area padding. Each app supplies its own navigation items and routes.
 
@@ -276,10 +276,10 @@ In standalone mode on iOS, the shared frame places content below the status-bar/
 - The CLI accepts `sand new --approval auto|ask` with a control-plane OMP harness; without `--prompt` it creates the initial chat, and with `--prompt` it starts the first turn. `sand session mode <name> auto|ask` changes the existing chat session of a sandbox; `sand agent --approval auto|ask` selects the native startup mode for a terminal session.
 - The terminal uses xterm.js, a key bar and a text box. Enter sends on a computer; on a phone, Enter makes a new line and **Send** sends the text.
 - Settings at `/settings` has **Logins**, **Users** (administrators), **Services**, **Computers**, **The sand CLI**, and **The app**. Service grants are managed in **Settings → Services**. **Settings → Computers** lists the computers of the local agent as Online or Offline, with **Revoke**; a revoke stops the agent of the computer and its sandboxes at once. A computer whose agent has another release shows **Run sand update** (run `sand update`, then `sand host enable`, on that computer).
-- Both web apps have a new-build bar, and app settings show version/build details. **Reload app** clears caches without signing the person out. The shared controls are `packages/ui-session/src/components/web-update-bar.tsx` and `packages/ui-session/src/components/app-settings.tsx`.
+- The web app has a new-build bar, and app settings show version/build details. **Reload app** clears caches without signing the person out. The shared controls are `packages/ui-session/src/components/web-update-bar.tsx` and `packages/ui-session/src/components/app-settings.tsx`.
 - Sand's manifest lets a person install the app as a PWA. `index.html` is `no-cache`; hashed assets are `immutable`.
 
-Both web apps keep `icon.svg` for SVG tab icons and ship `favicon-32.png`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, and `icon-maskable-512.png` in `public/`; each manifest lists the SVG, both any-purpose PNG sizes, and the maskable PNG. To rerender from the existing SVG artwork, use sand-web's existing Playwright dependency: `bun x playwright install chromium` once if its browser is missing, then `bun apps/sand-web/scripts/render-app-icons.mjs` (also writes `.screens/icons.png`).
+The web app keeps `icon.svg` for SVG tab icons and ships `favicon-32.png`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, and `icon-maskable-512.png` in `apps/sand-web/public/`; the manifest lists the SVG, both any-purpose PNG sizes, and the maskable PNG. To rerender from the existing SVG artwork, use sand-web's existing Playwright dependency: `bun x playwright install chromium` once if its browser is missing, then `bun apps/sand-web/scripts/render-app-icons.mjs` (also writes `.screens/icons.png`).
 
 
 The web app signs in with Entra (authorization code with PKCE). It keeps the tokens in `localStorage`.

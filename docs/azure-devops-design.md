@@ -18,8 +18,8 @@ sandbox holds no Git token, and Git in the sandbox goes through the Git proxy of
 
 - `@sand/repo-key` (shared with orchestra) already gives one key for all ADO URL forms:
   `dev.azure.com/<org>/<project>/<repo>`. Sessions and orchestra projects can already store ADO repositories.
-- The Git proxy, the gitconfig of the sandbox and the login vault take a list of `GitHost`s. Today the list has only
-  GitHub.
+- The Git proxy, the gitconfig of the sandbox and the login vault take a list of `GitHost`s. The list has GitHub and,
+  with `SAND_AZURE_DEVOPS_ORGS`, Azure DevOps (`AzureDevOpsHost`, slice 1).
 
 ## 1. The login: Entra on-behalf-of, no PAT, no device code
 
@@ -111,7 +111,7 @@ ADO. A setting in `.git/config` of a repository has priority, as today.
 Status: the clone at creation and the check are built (slice R4 of `repositories-design.md`). The ADO picker
 (`listRepositories()` for the organizations) is not: the web app accepts a typed ADO URL or key after the check.
 
-- `cloneHost()` today returns GitHub for every key. It changes to: the host from the key. A key
+- `cloneTarget()` gives the host from the key. A key
   `dev.azure.com/<org>/<project>/<repo>` clones `https://dev.azure.com/<org>/<project>/_git/<repo>` into
   `/workspace/<repo>`.
 - `GET /v1/repositories/check` (the check before a new session) uses the ADO host for an ADO key. It already
