@@ -449,6 +449,12 @@ export interface Store {
   computerOfSandbox(userId: string, sandboxId: string): Promise<string | null>;
   /** The sandboxes of a person that are on a computer: sandbox ID to computer ID. */
   computerSandboxes(userId: string): Promise<Record<string, string>>;
+  /** The sandbox IDs of one computer. */
+  sandboxesOfComputer(computerId: string): Promise<string[]>;
+  /** Forget that a sandbox is on a computer (its record is deleted). */
+  removeComputerSandbox(userId: string, sandboxId: string): Promise<void>;
+  /** The computer that is not revoked with this endpoint ID, of any person. */
+  liveComputerOfEndpoint(endpoint: string): Promise<ComputerRecord | null>;
 }
 
 const SCHEMA = `
@@ -519,6 +525,7 @@ CREATE TABLE IF NOT EXISTS computers (
   created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS computers_user ON computers (user_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS computers_endpoint_live ON computers (endpoint) WHERE revoked_at IS NULL;
 CREATE TABLE IF NOT EXISTS computer_sandboxes (
   user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, computer_id TEXT NOT NULL,
   PRIMARY KEY (user_id, sandbox_id)
@@ -1220,6 +1227,23 @@ export class SqliteStore implements Store {
       .query<{ computer_id: string }, [string, string]>("SELECT computer_id FROM computer_sandboxes WHERE user_id = ? AND sandbox_id = ?")
       .get(userId, sandboxId);
     return row?.computer_id ?? null;
+  }
+
+  async sandboxesOfComputer(computerId: string): Promise<string[]> {
+    return this.source
+      .read()
+      .query<{ sandbox_id: string }, [string]>("SELECT sandbox_id FROM computer_sandboxes WHERE computer_id = ?")
+      .all(computerId)
+      .map((row) => row.sandbox_id);
+  }
+
+  async removeComputerSandbox(userId: string, sandboxId: string): Promise<void> {
+    (await this.source.write()).query("DELETE FROM computer_sandboxes WHERE user_id = ? AND sandbox_id = ?").run(userId, sandboxId);
+  }
+
+  async liveComputerOfEndpoint(endpoint: string): Promise<ComputerRecord | null> {
+    const row = this.source.read().query<ComputerRow, [string]>("SELECT * FROM computers WHERE endpoint = ? AND revoked_at IS NULL").get(endpoint);
+    return row ? toComputer(row) : null;
   }
 
   async computerSandboxes(userId: string): Promise<Record<string, string>> {

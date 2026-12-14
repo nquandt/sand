@@ -4,13 +4,18 @@ import { AesSealer } from "../src/control/seal.ts";
 import { bridgeStartArgv, ControlPlane } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
-import { PING_MS, STATUS_KEEP_MS, type HostDialer } from "../src/control/computers.ts";
-import { HostError, type HostArgs, type HostOp, type HostResult } from "../src/host/protocol.ts";
+import { PING_MS, STATUS_KEEP_MS, type HostDialer, type HostTarget } from "../src/control/computers.ts";
+import { decodeRequest, encodeRequest, endpointOfKey, HostError, signRegistration, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../src/host/protocol.ts";
 import { FakeLink } from "./fake-link.ts";
+import { CLIENT_HEADER, VERSION } from "../src/version.ts";
+
 
 /** The control plane side of the local agent (docs/host-agent.md): computers, their token, the dial, and the web flow. */
 
-const AGENT = "ab".repeat(32);
+/** The iroh key of the agent (an Ed25519 seed), and its endpoint ID. */
+const keyOf = (index: number) => index.toString(16).padStart(64, "0");
+const AGENT_KEY = keyOf(1);
+const AGENT = endpointOfKey(AGENT_KEY);
 const SANDBOX_LINK = "ce".repeat(32);
 
 /** A token is the name of the user. */
@@ -23,6 +28,7 @@ const verifier: UserVerifier = {
 
 interface Call {
   endpoint: string;
+  computer: string;
   op: HostOp;
   args: unknown;
   timeoutMs: number;
@@ -36,10 +42,20 @@ class FakeDialer implements HostDialer {
   answer: (op: HostOp, args: unknown) => Promise<unknown> = async (op, args) =>
     op === "ping" ? { version: "test", platform: "linux", docker: "ok", sandboxes: 0 } : op === "revoked" ? {} : { sandboxId: (args as { sandboxId: string }).sandboxId, state: "running" };
 
-  async call<O extends HostOp>(endpoint: string, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
-    this.calls.push({ endpoint, op, args, timeoutMs });
+  async call<O extends HostOp>(target: HostTarget, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
+    this.calls.push({ endpoint: target.endpoint, computer: target.id, op, args, timeoutMs });
+    for (const waiter of this.waiters.filter((entry) => entry.op === op)) {
+      this.waiters.splice(this.waiters.indexOf(waiter), 1);
+      waiter.wake();
+    }
     if (this.offline) throw new HostError("unavailable", "no connection to the computer: timed out");
     return (await this.answer(op, args)) as HostResult<O>;
+  }
+
+  private waiters: { op: HostOp; wake: () => void }[] = [];
+  /** Resolves at the next dial of `op`. */
+  dialed(op: HostOp): Promise<void> {
+    return new Promise((wake) => this.waiters.push({ op, wake }));
   }
 
   ops(): HostOp[] {
@@ -100,8 +116,13 @@ describe("computers of the local agent", () => {
     return { status: answer.status, body: (await answer.json()) as any };
   };
 
-  const register = async (extra: Record<string, unknown> = {}, bearer = "alice") =>
-    call("POST", "/v1/computers", { name: "laptop", endpoint: AGENT, platform: "windows", version: "0.34.0", ...extra }, bearer);
+  /** `sand host enable`: a challenge for the person, signed with the key of the agent. */
+  const register = async (extra: Record<string, unknown> = {}, bearer = "alice", key = AGENT_KEY) => {
+    const endpoint = (extra.endpoint as string | undefined) ?? endpointOfKey(key);
+    const { challenge } = (await call("POST", "/v1/computers/challenge", {}, bearer)).body;
+    const signature = /^[0-9a-f]{64}$/.test(endpoint) ? signRegistration(key, challenge, endpoint) : "x";
+    return call("POST", "/v1/computers", { name: "laptop", endpoint, platform: "windows", version: VERSION, challenge, signature, ...extra }, bearer);
+  };
 
   const audits = async (action: string) => (await store.listAudit(200)).filter((entry) => entry.action === action);
 
@@ -112,7 +133,7 @@ describe("computers of the local agent", () => {
     expect(made.status).toBe(201);
     expect(made.body.token).toMatch(/^cpt_[A-Za-z0-9_-]{43}$/);
     expect(made.body.controlEndpoint).toBe(dialer.endpoint);
-    expect(made.body.computer).toMatchObject({ name: "laptop", platform: "windows", version: "0.34.0", online: false, revokedAt: null });
+    expect(made.body.computer).toMatchObject({ name: "laptop", platform: "windows", version: VERSION, online: false, revokedAt: null, outdated: false });
     const id = made.body.computer.id as string;
     expect(id).toMatch(/^cmp_[0-9a-f]{20}$/);
     expect(JSON.stringify(await store.getComputer(id))).not.toContain(made.body.token);
@@ -120,7 +141,7 @@ describe("computers of the local agent", () => {
     const list = await call("GET", "/v1/computers");
     expect(list.body.available).toBe(true);
     expect(list.body.computers).toEqual([expect.objectContaining({ id, online: true, docker: "ok", checkedAt: now.toISOString() })]);
-    expect(dialer.calls).toEqual([{ endpoint: AGENT, op: "ping", args: {}, timeoutMs: PING_MS }]);
+    expect(dialer.calls).toEqual([{ endpoint: AGENT, computer: id, op: "ping", args: {}, timeoutMs: PING_MS }]);
     expect((await audits("computer.register"))[0]).toMatchObject({ actor: "user:id-alice", detail: { computerId: id, name: "laptop", platform: "windows" } });
 
     // Another person sees no computer of Alice, and cannot revoke it.
@@ -153,9 +174,9 @@ describe("computers of the local agent", () => {
     // The same endpoint again: revoke the first one first.
     expect((await register()).status).toBe(409);
     for (let index = 1; index < 20; index += 1) {
-      expect((await register({ endpoint: index.toString(16).padStart(64, "0") })).status).toBe(201);
+      expect((await register({}, "alice", keyOf(100 + index))).status).toBe(201);
     }
-    expect((await register({ endpoint: "f".repeat(64) })).status).toBe(409);
+    expect((await register({}, "alice", keyOf(200))).status).toBe(409);
 
     await make(false);
     expect((await register()).status).toBe(501);
@@ -188,7 +209,7 @@ describe("computers of the local agent", () => {
     const revoked = await call("DELETE", `/v1/computers/${computer.id}`);
     expect(revoked.status).toBe(200);
     expect(revoked.body.computer).toMatchObject({ id: computer.id, revokedAt: now.toISOString(), online: false });
-    expect(dialer.calls).toEqual([{ endpoint: AGENT, op: "revoked", args: {}, timeoutMs: PING_MS }]);
+    expect(dialer.calls).toEqual([{ endpoint: AGENT, computer: computer.id, op: "revoked", args: {}, timeoutMs: PING_MS }]);
     expect((await call("POST", "/v1/computers/self/hello", {}, token)).status).toBe(401);
     expect((await call("GET", "/v1/computers")).body.computers).toEqual([]);
     expect((await audits("computer.revoke"))[0]).toMatchObject({ actor: "user:id-alice", detail: { computerId: computer.id, by: "person" } });
@@ -214,6 +235,50 @@ describe("computers of the local agent", () => {
     expect((await call("POST", "/v1/computers/self/hello", {}, token)).status).toBe(401);
   });
 
+  test("nobody can register the endpoint of a computer of a different person", async () => {
+    const alice = await register();
+    expect(alice.status).toBe(201);
+    // Bob names the endpoint of Alice, with a signature of his own key: refused.
+    expect((await register({ endpoint: AGENT }, "bob", keyOf(9))).status).toBe(403);
+    // Bob replays the challenge and the signature of Alice: the challenge names Alice.
+    const { challenge } = (await call("POST", "/v1/computers/challenge", {})).body;
+    const signature = signRegistration(AGENT_KEY, challenge, AGENT);
+    const replay = await call("POST", "/v1/computers", { name: "x", endpoint: AGENT, platform: "linux", version: VERSION, challenge, signature }, "bob");
+    expect(replay.status).toBe(403);
+    expect(replay.body.error.message).toContain("different person");
+    // With the key itself (the same computer), a second live registration is refused for each person.
+    expect((await register({}, "bob")).status).toBe(409);
+    // No challenge, or an old one.
+    expect((await call("POST", "/v1/computers", { name: "x", endpoint: endpointOfKey(keyOf(3)), platform: "linux", version: VERSION }, "bob")).status).toBe(400);
+    const old = (await call("POST", "/v1/computers/challenge", {}, "bob")).body.challenge;
+    now = new Date(now.getTime() + 5 * 60_000 + 1);
+    const late = await call("POST", "/v1/computers", { name: "x", endpoint: endpointOfKey(keyOf(3)), platform: "linux", version: VERSION, challenge: old, signature: signRegistration(keyOf(3), old, endpointOfKey(keyOf(3))) }, "bob");
+    expect(late.status).toBe(400);
+    // After the revoke, the computer can register again.
+    await call("DELETE", `/v1/computers/${alice.body.computer.id}`);
+    expect((await register({}, "bob")).status).toBe(201);
+  });
+
+  test("an agent of an older release: the heartbeat and the revoke pass the version check; the list says outdated", async () => {
+    const { token, computer } = (await register({ version: "0.1.0" })).body;
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json", [CLIENT_HEADER]: "sand/0.1.0" };
+    const hello = await service.fetch(new Request("http://control.test/v1/computers/self/hello", { method: "POST", headers, body: "{}" }));
+    expect(hello.status).toBe(200);
+    expect((await call("GET", "/v1/computers")).body.computers[0]).toMatchObject({ id: computer.id, outdated: true });
+    const made = await call("POST", "/v1/sessions", {
+      harness: "omp", backend: "docker", mode: "chat", clientRequestId: crypto.randomUUID(),
+      sandbox: { new: { name: "fix-login", computer: computer.id } },
+    });
+    expect(made.status).toBe(400);
+    expect(made.body.error.message).toContain("sand update");
+    // Another path of the agent still gets the version check.
+    const link = await service.fetch(new Request("http://control.test/v1/link", { headers }));
+    expect(link.status).toBe(426);
+    await call("DELETE", `/v1/computers/${computer.id}`);
+    const revoked = await service.fetch(new Request("http://control.test/v1/computers/self/hello", { method: "POST", headers, body: "{}" }));
+    expect(revoked.status).toBe(401);
+  });
+
   describe("a new session on a computer", () => {
     let token: string;
     let computerId: string;
@@ -230,6 +295,16 @@ describe("computers of the local agent", () => {
         return { sandboxId, state, endpoint: SANDBOX_LINK };
       };
     });
+
+    /** Resolves with the sandbox ID when the control plane writes a record with this state. */
+    const sandboxState = (state: string) =>
+      new Promise<string>((resolve) => {
+        const put = store.putSandbox.bind(store);
+        store.putSandbox = async (entry) => {
+          await put(entry);
+          if (entry.state === state) resolve(entry.sandboxId);
+        };
+      });
 
     const create = (extra: Record<string, unknown> = {}, sandbox: Record<string, unknown> = {}) =>
       call("POST", "/v1/sessions", {
@@ -314,26 +389,125 @@ describe("computers of the local agent", () => {
       dialer.answer = async () => {
         throw new HostError("refused", 'the image "evil" is not in the list of this computer');
       };
+      const failed = sandboxState("failed");
       const made = await create();
       expect(made.status).toBe(201);
       const sandboxId = made.body.sandbox.sandboxId as string;
-      // The session API fails the session after the dial, with no I/O: each turn of the event loop runs its next steps.
-      for (let turn = 0; turn < 50 && (await store.getSandbox("id-alice", sandboxId))?.state !== "failed"; turn += 1) await new Promise(setImmediate);
-      expect((await store.getSandbox("id-alice", sandboxId))?.state).toBe("failed");
+      expect(await failed).toBe(sandboxId);
       expect((await audits("computer.op"))[0]).toMatchObject({ detail: { op: "create", ok: false, error: "refused" } });
       expect(link.runs).toEqual([]);
     });
 
+    test("labels and instructions go to the agent as typed fields of create", async () => {
+      const started = link.bridgeStarted();
+      const made = await create({ instructions: "Use pnpm." }, { labels: { team: "web" } });
+      expect(made.status).toBe(201);
+      await started;
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      expect(dialer.calls.map(({ op, args }) => [op, args])).toEqual([
+        ["create", { sandboxId, name: "fix-login", harness: "omp", instructions: "Use pnpm.", labels: { team: "web" } }],
+      ]);
+    });
+
+    test("the agent sets only the state, the endpoint and the credentials of the record; the endpoint one time", async () => {
+      const started = link.bridgeStarted();
+      const made = await create();
+      await started;
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      const put = await call("PUT", `/v1/sandboxes/${sandboxId}`, { state: "stopped", name: "other", labels: { a: "b" }, command: "evil" }, token);
+      expect(put.status).toBe(200);
+      expect(await store.getSandbox("id-alice", sandboxId)).toMatchObject({ name: "fix-login", state: "stopped", command: null });
+      // A stolen token cannot send the chat of the session to another endpoint.
+      expect((await call("PUT", `/v1/sandboxes/${sandboxId}`, { endpoint: "ad".repeat(32) }, token)).status).toBe(409);
+      expect((await store.getSandbox("id-alice", sandboxId))?.endpoint).toBe(SANDBOX_LINK);
+    });
+
+    test("a delete removes the link of the sandbox to the computer, and a revoke ends the sandbox tokens of the computer", async () => {
+      const first = link.bridgeStarted();
+      const made = await create();
+      await first;
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      const issued = await call("POST", `/v1/sandboxes/${sandboxId}/token`, {}, token);
+      expect(issued.status).toBe(201);
+      const sandboxToken = issued.body.token as string;
+      expect((await call("PUT", `/v1/sandboxes/${sandboxId}`, { state: "running" }, sandboxToken)).status).toBe(200);
+
+      await call("DELETE", `/v1/computers/${computerId}`);
+      expect((await call("PUT", `/v1/sandboxes/${sandboxId}`, { state: "running" }, sandboxToken)).status).toBe(401);
+    });
+
+    test("after a delete, the token of the computer gets no sandbox token for that sandbox", async () => {
+      const first = link.bridgeStarted();
+      const made = await create();
+      await first;
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      expect((await call("DELETE", `/v1/sandboxes/${sandboxId}`)).status).toBe(200);
+      expect(await store.computerOfSandbox("id-alice", sandboxId)).toBeNull();
+      expect((await call("POST", `/v1/sandboxes/${sandboxId}/token`, {}, token)).status).toBe(403);
+    });
+
+    test("a create that times out: the control plane dials delete, which cancels the create on the computer", async () => {
+      dialer.answer = async (op, args) => {
+        if (op === "create") throw new HostError("unavailable", "the computer did not answer in 300 s");
+        return { sandboxId: (args as { sandboxId: string }).sandboxId, state: "deleted" };
+      };
+      const deleted = dialer.dialed("delete");
+      const made = await create();
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      await deleted;
+      expect((await store.getSandbox("id-alice", sandboxId))?.state).toBe("failed");
+      expect(dialer.calls.map(({ op, args }) => [op, args])).toEqual([
+        ["create", expect.objectContaining({ sandboxId })],
+        ["delete", { sandboxId }],
+      ]);
+    });
+
+    test("a delete while the record is creating: not found on the computer is not a success", async () => {
+      let finish: () => void = () => {};
+      dialer.answer = async (op, args) => {
+        const { sandboxId } = args as { sandboxId: string };
+        if (op === "create") return new Promise((resolve) => (finish = () => resolve({ sandboxId, state: "running", endpoint: null })));
+        throw new HostError("not_found", "this computer has no sandbox");
+      };
+      const dialed = dialer.dialed("create");
+      const made = await create();
+      const sandboxId = made.body.sandbox.sandboxId as string;
+      await dialed;
+      const kept = await call("DELETE", `/v1/sandboxes/${sandboxId}`);
+      expect(kept.status).toBe(502);
+      expect((await store.getSandbox("id-alice", sandboxId))?.state).toBe("creating");
+      finish();
+    });
+
     test("the request is wrong: another backend, extra fields, a computer of another person or a revoked one", async () => {
       expect((await create({ backend: "azure" })).status).toBe(400);
-      expect((await create({ repos: [{ repo: "acme/app" }] })).body.error.message).toContain("repos");
-      expect((await create({}, { labels: { team: "a" } })).body.error.message).toContain("labels");
+      expect((await create({ mcp: { servers: {} } })).body.error.message).toContain("mcp");
+      expect((await create({}, { from: "sbx_00000000000000000000" })).body.error.message).toContain("from");
+      expect((await create({}, { labels: { "sand.computer": "cmp_00000000000000000001" } })).status).toBe(400);
       expect((await create({}, { computer: "cmp_00000000000000000000" })).body.error.message).toContain("no such computer");
-      const bobs = (await register({ endpoint: "cd".repeat(32) }, "bob")).body.computer.id;
+      const bobs = (await register({}, "bob", keyOf(7))).body.computer.id;
       expect((await create({}, { computer: bobs })).status).toBe(400);
       await call("DELETE", `/v1/computers/${computerId}`);
       expect((await create()).body.error.message).toContain("revoked");
       expect(dialer.ops()).toEqual(["revoked"]);
     });
+  });
+});
+
+describe("the frames and the registration proof of sand/host/1", () => {
+  test("a request names the computer; a request with no computer or a wrong one is refused", () => {
+    const id = "cmp_0123456789abcdef0123";
+    expect(decodeRequest(encodeRequest(id, "ping", {}))).toEqual({ computer: id, op: "ping", args: {} });
+    expect(() => decodeRequest(new TextEncoder().encode(JSON.stringify({ v: 1, op: "ping", args: {} })))).toThrow(HostError);
+    expect(() => decodeRequest(new TextEncoder().encode(JSON.stringify({ v: 1, computer: "x", op: "ping", args: {} })))).toThrow(HostError);
+  });
+
+  test("only the key of the endpoint signs its registration", () => {
+    const endpoint = endpointOfKey(AGENT_KEY);
+    const signature = signRegistration(AGENT_KEY, "c1", endpoint);
+    expect(verifyRegistration(endpoint, "c1", signature)).toBe(true);
+    expect(verifyRegistration(endpoint, "c2", signature)).toBe(false);
+    expect(verifyRegistration(endpointOfKey(keyOf(2)), "c1", signature)).toBe(false);
+    expect(verifyRegistration(endpoint, "c1", "x")).toBe(false);
   });
 });

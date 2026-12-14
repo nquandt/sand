@@ -4,9 +4,11 @@
  * the end. The list of operations is fixed here, and each schema is strict: there is no field for a Docker argument,
  * a mount, an environment variable or a command.
  */
-import { createHmac } from "node:crypto";
+import { createHmac, createPrivateKey, createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
 import { z } from "zod";
 import { NAME_PATTERN } from "../contract/types.ts";
+import { checkRepoSpecs, type RepoSpec } from "../contract/repo-spec.ts";
+import { CallerLabels } from "../contract/session.ts";
 
 export const HOST_ALPN = "sand/host/1";
 /** The largest request or reply, in bytes. */
@@ -26,6 +28,17 @@ const IMAGE = /^[a-z0-9][a-z0-9._/:@-]{0,199}$/;
 
 const SandboxArgs = z.object({ sandboxId: z.string().regex(SANDBOX_ID) }).strict();
 const NoArgs = z.object({}).strict();
+/** The largest `instructions` of `create`, in UTF-8 bytes: that of `POST /v1/sessions` (MAX_INSTRUCTIONS_BYTES). */
+export const MAX_HOST_INSTRUCTIONS = 32 * 1024;
+/** The repositories of `create`: the spec of `POST /v1/sessions` (checkRepoSpecs). Never a URL of the control plane. */
+const Repos = z.array(z.unknown()).max(10).transform((value, ctx): RepoSpec[] => {
+  try {
+    return checkRepoSpecs(value);
+  } catch (error) {
+    ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
+    return z.NEVER;
+  }
+});
 
 /** The arguments of each operation. An operation that is not here is refused. */
 export const OPERATIONS = {
@@ -35,6 +48,12 @@ export const OPERATIONS = {
     name: z.string().regex(NAME_PATTERN),
     harness: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
     image: z.string().regex(IMAGE).optional(),
+    /** Cloned in the sandbox through the Git proxy, as `sand new --repo` does. */
+    repos: Repos.optional(),
+    /** Extra instructions of the harness, written into its instruction file (src/control/instructions.ts). */
+    instructions: z.string().refine((text) => Buffer.byteLength(text, "utf8") <= MAX_HOST_INSTRUCTIONS, "too long").optional(),
+    /** Labels of the person (no `sand.` label). */
+    labels: CallerLabels.optional(),
   }).strict(),
   start: SandboxArgs,
   stop: SandboxArgs,
@@ -72,13 +91,15 @@ export class HostError extends Error {
 }
 
 export interface HostRequest<O extends HostOp = HostOp> {
+  /** The computer that the control plane means. The agent refuses a request for a different computer. */
+  computer: string;
   op: O;
   args: HostArgs<O>;
 }
 
-/** The text of a request. */
-export function encodeRequest<O extends HostOp>(op: O, args: HostArgs<O>): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ v: 1, op, args }));
+/** The text of a request for the computer `computer`. */
+export function encodeRequest<O extends HostOp>(computer: string, op: O, args: HostArgs<O>): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({ v: 1, computer, op, args }));
 }
 
 /**
@@ -93,9 +114,9 @@ export function decodeRequest(bytes: Uint8Array): HostRequest {
   } catch {
     throw new HostError("refused", "the request is not JSON");
   }
-  const shape = z.object({ v: z.literal(1), op: z.string(), args: z.unknown() }).strict().safeParse(value);
+  const shape = z.object({ v: z.literal(1), computer: z.string().regex(COMPUTER_ID), op: z.string(), args: z.unknown() }).strict().safeParse(value);
   if (!shape.success) throw new HostError("refused", "the request is not a request of sand/host/1");
-  const { op, args } = shape.data;
+  const { computer, op, args } = shape.data;
   if (!Object.hasOwn(OPERATIONS, op)) throw new HostError("refused", `the operation "${op.slice(0, 40)}" is not in the list`);
   const parsed = OPERATIONS[op as HostOp].safeParse(args ?? {});
   if (!parsed.success) {
@@ -103,7 +124,7 @@ export function decodeRequest(bytes: Uint8Array): HostRequest {
     const where = issue?.path.length ? issue.path.join(".") : "args";
     throw new HostError("refused", `the arguments of "${op}" are not valid: ${where}: ${issue?.message ?? "invalid"}`);
   }
-  return { op: op as HostOp, args: parsed.data as HostArgs<HostOp> };
+  return { computer, op: op as HostOp, args: parsed.data as HostArgs<HostOp> };
 }
 
 export function encodeReply(reply: HostReply): Uint8Array {
@@ -139,6 +160,47 @@ export function hostKey(linkKeyHex: string): string {
   const key = linkKeyHex.trim().toLowerCase();
   if (!ENDPOINT_ID.test(key)) throw new Error("the link key must be 64 hexadecimal characters");
   return createHmac("sha256", Buffer.from(key, "hex")).update(HOST_ALPN).digest("hex");
+}
+
+// ------------------------------------------------------------------------- the proof of the key (registration)
+
+/** How long a registration challenge is good. */
+export const CHALLENGE_MS = 5 * 60_000;
+
+/**
+ * The text that the agent signs at the registration: the challenge of the control plane (it names the person) and the
+ * endpoint ID. Thus a person cannot register the endpoint of a different person: only the holder of the key can sign.
+ */
+export function registrationText(challenge: string, endpoint: string): Uint8Array {
+  return new TextEncoder().encode(`${HOST_ALPN} register\n${challenge}\n${endpoint.toLowerCase()}`);
+}
+
+// An Ed25519 key in DER, with the raw 32 bytes at the end (RFC 8410).
+const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+/** The endpoint ID (the Ed25519 public key, hex) of an iroh secret key (hex). */
+export function endpointOfKey(keyHex: string): string {
+  const key = createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(keyHex, "hex")]), format: "der", type: "pkcs8" });
+  const spki = createPublicKey(key).export({ format: "der", type: "spki" });
+  return Buffer.from(spki.subarray(SPKI_PREFIX.length)).toString("hex");
+}
+
+/** Sign the registration text with the iroh secret key of the agent (hex). The signature is base64url. */
+export function signRegistration(keyHex: string, challenge: string, endpoint: string): string {
+  const key = createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(keyHex, "hex")]), format: "der", type: "pkcs8" });
+  return edSign(null, registrationText(challenge, endpoint), key).toString("base64url");
+}
+
+/** True: `signature` is the signature of the registration text by the key of `endpoint`. */
+export function verifyRegistration(endpoint: string, challenge: string, signature: string): boolean {
+  if (!ENDPOINT_ID.test(endpoint) || !/^[A-Za-z0-9_-]{86}$/.test(signature)) return false;
+  try {
+    const key = createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(endpoint, "hex")]), format: "der", type: "spki" });
+    return edVerify(null, registrationText(challenge, endpoint), key, Buffer.from(signature, "base64url"));
+  } catch {
+    return false;
+  }
 }
 
 export function bytesOf(text: string): number[] {

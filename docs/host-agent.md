@@ -73,7 +73,7 @@ One operation is one bidirectional QUIC stream on the connection:
 2. The agent reads to the end (at most 64 KiB), does the operation, writes the reply as UTF-8 JSON, and finishes.
 
 ```json
-{ "v": 1, "op": "create", "args": { "sandboxId": "sbx_0123456789abcdef0123", "name": "fix-login", "harness": "omp" } }
+{ "v": 1, "computer": "cmp_0123456789abcdef0123", "op": "create", "args": { "sandboxId": "sbx_0123456789abcdef0123", "name": "fix-login", "harness": "omp" } }
 ```
 
 ```json
@@ -81,8 +81,13 @@ One operation is one bidirectional QUIC stream on the connection:
 { "v": 1, "ok": false, "error": { "code": "refused", "message": "the operation \"exec\" is not in the list" } }
 ```
 
-A request that is not JSON, that has a different `v`, an unknown `op`, or an argument that is not in the schema of
-the operation gets the error code `refused`. The agent does nothing for it. A request or reply over 64 KiB fails.
+Each request names the computer (`computer`, the ID of section 4.1). The agent refuses a request for a different
+computer (`refused`). An endpoint ID is public (it is in the log of the agent): the ID in the request makes sure that
+the control plane acts for the registration of this computer.
+
+A request that is not JSON, that has a different `v`, no `computer`, an unknown `op`, or an argument that is not in
+the schema of the operation gets the error code `refused`. The agent does nothing for it. A request or reply over
+64 KiB fails.
 
 ### 3.3 The operations
 
@@ -163,10 +168,14 @@ dials `create`.
   | `POST /v1/computers/self/hello` | The heartbeat. |
   | `DELETE /v1/computers/self` | `sand host disable`. |
   | `GET /v1/link`, `GET /v1/logins` | What `sand new` reads before it connects a sandbox. |
-  | `GET` and `PUT /v1/sandboxes/<id>`, `POST /v1/sandboxes/<id>/token`, `GET /v1/sandboxes/<id>/feeds` | Only for a sandbox in `computer_sandboxes` of this computer. |
+  | `GET /v1/repositories/check` | The clone address of a repository of `create` (as for `sand new --repo`). |
+  | `GET` and `PUT /v1/sandboxes/<id>`, `POST /v1/sandboxes/<id>/token`, `GET /v1/sandboxes/<id>/feeds` | Only for a sandbox in `computer_sandboxes` of this computer that has a record. After a delete, the token gets nothing for it. |
 
 - The control plane takes a request with a computer token as a request of the person, after these checks. The
-  `PUT /v1/sandboxes/<id>` of the agent writes the audit record `computer.sandbox` with the computer ID.
+  `PUT /v1/sandboxes/<id>` of the agent can set only `state`, `endpoint` and `credentials`; the backend is `docker`
+  and the location is the name of the computer. It sets the `sand-link` endpoint one time: a change to a different
+  endpoint gets `409`, thus a stolen token cannot send the chat of a session to a different endpoint. The `PUT` writes
+  the audit record `computer.sandbox` with the computer ID.
 - A computer token is not an Entra token, and it is not a sandbox token. It cannot list sessions, read a
   transcript, make a login, change a setting, or start a sandbox.
 
@@ -174,9 +183,16 @@ dials `create`.
 
 1. `sand host enable [--name <name>] [--image <image>,<image>]` needs the sign-in of the person (`sand signin`), a
    running Docker engine, and the iroh library for the platform.
-2. It makes the key, then calls `POST /v1/computers` with the Entra token of the person:
-   `{ name, endpoint, platform, version }`. The answer is `201 { computer, token, controlEndpoint }`. The audit
-   record is `computer.register`. A person has at most 20 computers that are not revoked (`409`).
+2. It makes the key, gets a challenge (`POST /v1/computers/challenge`: sealed by the control plane, good for 5
+   minutes, for this person only), and signs the text `sand/host/1 register\n<challenge>\n<endpoint>` with the key
+   (Ed25519: the endpoint ID is the public key). Then it calls `POST /v1/computers` with the Entra token of the
+   person: `{ name, endpoint, platform, version, challenge, signature }`. The answer is
+   `201 { computer, token, controlEndpoint }`. The audit record is `computer.register`.
+   - The proof of the key: the control plane refuses a challenge of a different person or an old one (`403`, `400`),
+     and a signature that is not that of the key of the endpoint (`403`). Thus a person cannot register the endpoint
+     of a computer of a different person.
+   - An endpoint is in at most one computer that is not revoked, of all persons (a unique index; `409`).
+   - A person has at most 20 computers that are not revoked (`409`).
 3. It writes `~/.sand/host/computer.json` (the computer ID, the control plane URL, `controlEndpoint`, the images)
    and the token.
 4. It installs the service of the person (section 6) and starts it.
@@ -190,8 +206,12 @@ With a revoked token, it registers again with a new ID.
   service). The control plane:
   1. sets `revoked_at`. From now on, each request with the token gets `401`, and the control plane dials the computer
      no more;
-  2. writes the audit record `computer.revoke`;
-  3. dials `revoked` one time. An agent that is online deletes its token and stops with exit code 0.
+  2. revokes the sandbox tokens of the sandboxes of the computer: a token that the agent (or a person with a stolen
+     computer token) got stops at once;
+  3. writes the audit record `computer.revoke`;
+  4. dials `revoked` one time. An agent that is online answers, then does the steps of a revoke (below).
+- The heartbeat and `DELETE /v1/computers/self` come before the version check of the control plane: an agent of an
+  older release gets `401` after a revoke, not `426`. Thus it stops also after an update of the control plane.
 - An agent that was offline gets `401` at its next heartbeat (at its start, then each 60 seconds). It then deletes
   its files and stops with exit code 0.
 - "Its files": the token, `computer.json` and the key in `~/.sand/host`. A new `sand host enable` makes a new key
@@ -217,6 +237,10 @@ With a revoked token, it registers again with a new ID.
 - Until a computer is online, the New session page shows the CLI command (`sand new`, `sand agent`), as before.
 - A sandbox of an offline computer: the session shows it, but a prompt cannot start it, and the session fails with
   the error of the dial. "Start" and "Stop" on the Sandboxes page answer `502` with the error.
+- The control plane and the agent must have the same release ("major.minor"), as the CLI must. The list gives
+  `outdated: true` for a computer whose agent has a different release, and a new sandbox on it gets `400` with the
+  text "run `sand update`, then `sand host enable`, on the computer" (the service then runs the new program). The
+  other paths of the agent get `426` until then.
 
 ## 6. The service of the person
 
@@ -243,23 +267,29 @@ again).
 
 1. The New session page lists the online computers of `GET /v1/computers` in "Where": "New Docker sandbox on
    <name>".
-2. The page sends `POST /v1/sessions` with `backend: "docker"` and `sandbox: { new: { name?, computer: "<id>" } }`.
-   The rest of the body is the same as for a new cloud sandbox. `repos`, `mcp`, `instructions`, `policy`,
-   `from`, `labels` and `feeds` are refused with a computer for now (`400`).
+2. The page sends `POST /v1/sessions` with `backend: "docker"` and
+   `sandbox: { new: { name?, computer: "<id>", labels? } }`. `repos` and `instructions` are as for a new cloud
+   sandbox: the control plane does the same checks (the Git host, the login, the list of the deployment), makes the
+   selection grants of the repositories, and gives the repositories, the instructions and the labels to the agent as
+   typed fields of `create`. `mcp`, `policy`, `from` and `feeds` are refused with a computer (`400`; section 10).
 3. The control plane makes the session at once (with the notice "Making the sandbox <name>."), then, outside the
    request:
    - writes the record of the sandbox (state `creating`, the location is the name of the computer) and the row of
      `computer_sandboxes`;
-   - dials `create`. The agent makes the sandbox, connects it (`PUT /v1/sandboxes/<id>` with its `sand-link`
-     endpoint, then the token and the settings), and answers;
+   - dials `create`. The agent makes the sandbox, connects it (the token and the settings), writes the
+     instructions, clones the repositories, gives the record its `sand-link` endpoint (`PUT /v1/sandboxes/<id>`),
+     and answers;
    - starts the chat bridge through `sand-link`, as `startBridge` does for a sandbox of `sand agent`. The first
      prompt starts when the bridge connects.
-   A failure shows in the transcript, and the session becomes failed.
+   A failure shows in the transcript, and the session becomes failed. After a failure with no answer (the time-out
+   of 5 minutes, or `backend`), the control plane dials `delete`: a create that still runs on the computer then
+   removes its container when it ends.
 4. A prompt to a session whose computer sandbox is stopped: the control plane dials `start`, then `agent`, then
    starts the bridge.
 5. "Start", "Stop" and "Delete" of the sandbox on the Sandboxes page dial `start` (then `agent`), `stop` and
-   `delete`. A failed dial answers `502`, and a failed delete keeps the record. The sandbox of a revoked computer is
-   a local sandbox (section 4.5): "Delete" removes only the record.
+   `delete`. A failed dial answers `502`, and a failed delete keeps the record. "Not found" from the agent is a
+   success only when the record is not `creating`. The sandbox of a revoked computer is a local sandbox (section
+   4.5): "Delete" removes only the record. A delete also removes the row of `computer_sandboxes`.
 
 ## 8. The threat model
 

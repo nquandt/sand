@@ -28,12 +28,21 @@ export const CREATE_MS = 5 * 60_000;
 /** How long the other operations wait. */
 export const OPERATION_MS = 2 * 60_000;
 
+/** The computer of a dial: its ID and the endpoint ID of its agent. */
+export interface HostTarget {
+  id: string;
+  endpoint: string;
+}
+
 /** What the control plane needs to call the agent of a computer. A test gives a different object. */
 export interface HostDialer {
   /** The endpoint ID of the host endpoint of the control plane. Each agent accepts only this ID. */
   readonly endpoint: string;
-  /** Do one operation on the agent with the endpoint ID `endpoint`. A refusal or a failure is a HostError. */
-  call<O extends HostOp>(endpoint: string, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>>;
+  /**
+   * Do one operation on the agent of a computer: the dial goes to `endpoint`, and the request names `id` (the agent
+   * refuses a request for a different computer). A refusal or a failure is a HostError.
+   */
+  call<O extends HostOp>(computer: HostTarget, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>>;
   close?(): Promise<void>;
 }
 
@@ -53,14 +62,15 @@ export class IrohHostDialer implements HostDialer {
     return new IrohHostDialer(iroh, ep, ep.id().toString());
   }
 
-  async call<O extends HostOp>(endpoint: string, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
+  async call<O extends HostOp>(computer: HostTarget, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
+    const endpoint = computer.endpoint;
     const work = async () => {
       const address = new this.iroh.EndpointAddr(this.iroh.EndpointId.fromString(endpoint), null, []);
       const connection = await this.ep.connect(address, bytesOf(HOST_ALPN));
       try {
         if (connection.remoteId().toString().toLowerCase() !== endpoint) throw new HostError("backend", "the computer has a different endpoint ID");
         const stream = await connection.openBi();
-        await stream.send.writeAll([...encodeRequest(op, args)]);
+        await stream.send.writeAll([...encodeRequest(computer.id, op, args)]);
         await stream.send.finish();
         const reply = decodeReply(new Uint8Array(await stream.recv.readToEnd(MAX_HOST_MESSAGE)));
         if (!reply.ok) throw new HostError(reply.error.code, reply.error.message);
@@ -135,7 +145,7 @@ export class ComputerStatus {
   private async ping(computer: { id: string; endpoint: string }): Promise<ComputerState> {
     let state: ComputerState;
     try {
-      const result = await this.dialer.call(computer.endpoint, "ping", {}, PING_MS);
+      const result = await this.dialer.call(computer, "ping", {}, PING_MS);
       state = { online: true, checkedAt: this.now().toISOString(), docker: result.docker };
     } catch (error) {
       state = { online: false, checkedAt: this.now().toISOString(), detail: error instanceof Error ? error.message : String(error) };
