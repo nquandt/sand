@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: bun
+    directories:
+      - "/"
+      - "/spikes/web-stack/bench"
+      - "/spikes/web-stack/react"
+      - "/spikes/web-stack/solid"
+    schedule:
+      interval: weekly
+    groups:
+      azure:
+        patterns:
+          - "@azure/*"
+      oh-my-pi:
+        patterns:
+          - "@oh-my-pi/*"
+      react-types:
+        patterns:
+          - "@types/*"
+      solidjs:
+        patterns:
+          - "@solidjs/*"
+  - package-ecosystem: docker
+    directories:
+      - "/images/base"
+      - "/images/control"
+      - "/images/relay"
+    schedule:
+      interval: monthly
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
