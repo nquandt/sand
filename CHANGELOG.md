@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+
+## 0.34.0
 - Change (images, deploy): Sand's own images (`sand-control`, `iroh-relay` and the BuildKit mirror of the Docker hosts) are in GitHub Container Registry (`ghcr.io/<owner>`, public packages), not in Azure Container Registry. GitHub Actions pushes them with the workflow token; the control app and the relay pull them with no credential, so the control app has no registry and no AcrPull role, and the relay has no registry credential. `scripts/deploy-control.ts --registry` takes `ghcr.io/<owner>`; the workflow sets it from the owner of the repository. Customers' registries and feeds (`docs/package-feeds.md`) are unchanged. Docs: `docs/upgrades/unreleased.md`; tests: `test/images.test.ts`.
 
 ## 0.33.1
