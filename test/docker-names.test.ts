@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect as netConnect, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -164,35 +165,43 @@ describe.skipIf(!hasOpenssl)("docker names: the certificate authority", () => {
     expect(text).toMatch(/CA:TRUE, pathlen:0/);
   });
 
-  test("a certificate for example.com or an IP address is refused, also when the key signs it", async () => {
+  // One key and one request for the three certificates, and one verify for all: a process for each step did not end in
+  // 5 s on a busy computer.
+  test("a certificate for example.com or an IP address is refused, also when the key signs it", () => {
     const authorityDir = join(dir, "ca");
+    makeAuthority(authorityDir);
+    // A certificate that the key of the authority signs for another name: a client refuses it.
+    expect(openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "leaf.key", "-subj", "/CN=leaf", "-out", "leaf.csr").code).toBe(0);
+    const cases = [
+      ["example.com", "DNS:example.com"],
+      ["ip", "IP:127.0.0.1"],
+      ["both", "DNS:web.sand.localhost,DNS:example.com"],
+    ] as const;
+    for (const [name, san] of cases) {
+      writeFileSync(join(dir, `${name}.ext`), `basicConstraints=critical,CA:false\nextendedKeyUsage=serverAuth\nsubjectAltName=${san}\n`);
+      const signed = openssl(
+        "x509", "-req", "-in", "leaf.csr", "-CA", join(authorityDir, "ca.crt"), "-CAkey", join(authorityDir, "ca.key"),
+        "-set_serial", "7", "-days", "1", "-extfile", `${name}.ext`, "-out", `${name}.crt`,
+      );
+      expect(signed.code).toBe(0);
+    }
+    const verify = openssl("verify", "-CAfile", join(authorityDir, "ca.crt"), ...cases.map(([name]) => `${name}.crt`));
+    expect(verify.code).not.toBe(0);
+    for (const [name] of cases) expect(verify.out).toContain(`${name}.crt: verification failed`);
+    expect(verify.out.match(/subtree violation/g)).toHaveLength(cases.length);
+    expect(verify.out).not.toContain(": OK");
+  });
+
+  test("the router makes no certificate for a name outside sand.localhost; its certificate verifies; a cache", async () => {
+    const authorityDir = join(dir, "ca");
+    makeAuthority(authorityDir);
     const certificates = Certificates.open(authorityDir)!;
     try {
-      // The router makes no certificate for a name outside sand.localhost.
       expect(certificates.certificate("example.com")).rejects.toThrow("is not a name of sand.localhost");
-      // A certificate that the key of the authority signs for another name: a client refuses it.
-      const leaf = join(dir, "leaf.key");
-      expect(openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", leaf).code).toBe(0);
-      for (const [name, san] of [
-        ["example.com", "DNS:example.com"],
-        ["ip", "IP:127.0.0.1"],
-        ["both", "DNS:web.sand.localhost,DNS:example.com"],
-      ] as const) {
-        writeFileSync(join(dir, `${name}.ext`), `basicConstraints=critical,CA:false\nextendedKeyUsage=serverAuth\nsubjectAltName=${san}\n`);
-        expect(openssl("req", "-new", "-key", leaf, "-subj", `/CN=${name}`, "-out", `${name}.csr`).code).toBe(0);
-        const signed = openssl(
-          "x509", "-req", "-in", `${name}.csr`, "-CA", join(authorityDir, "ca.crt"), "-CAkey", join(authorityDir, "ca.key"),
-          "-set_serial", "7", "-days", "1", "-extfile", `${name}.ext`, "-out", `${name}.crt`,
-        );
-        expect(signed.code).toBe(0);
-        const verify = openssl("verify", "-CAfile", join(authorityDir, "ca.crt"), `${name}.crt`);
-        expect(verify.code).not.toBe(0);
-        expect(verify.out).toContain("subtree violation");
-      }
-      // A certificate of the router verifies.
       writeFileSync(join(dir, "web.crt"), await certificates.certificate("web.shop.sand.localhost"));
-      expect(openssl("verify", "-CAfile", join(authorityDir, "ca.crt"), "web.crt").out).toContain("web.crt: OK");
-      expect(openssl("x509", "-in", "web.crt", "-noout", "-ext", "subjectAltName").out).toContain("DNS:web.shop.sand.localhost");
+      const verify = openssl("verify", "-CAfile", join(authorityDir, "ca.crt"), "web.crt");
+      expect(verify.out).toContain("web.crt: OK");
+      expect(new X509Certificate(readFileSync(join(dir, "web.crt"))).subjectAltName).toBe("DNS:web.shop.sand.localhost");
       // The cache: the same certificate again.
       expect(await certificates.certificate("web.shop.sand.localhost")).toBe(readFileSync(join(dir, "web.crt"), "utf8"));
     } finally {
@@ -306,27 +315,48 @@ describe("docker names: the router", () => {
     }
   });
 
-  test.skipIf(!hasOpenssl)("HTTPS by the server name: a certificate for each name at its first use; plain HTTP to the container", async () => {
+  /**
+   * One router with HTTPS for the HTTPS tests (it owns its Certificates): each name gets its certificate (two openssl
+   * processes) at its first use, in the test that uses it. One test with all names (about ten openssl processes) did
+   * not end in 5 s on a busy computer.
+   */
+  let https: { port: number; ca: string; close: () => void } | null = null;
+  async function httpsRouter(): Promise<{ port: number; ca: string }> {
+    if (https) return https;
     makeAuthority(join(dir, "ca"));
     const certificates = Certificates.open(join(dir, "ca"))!;
     const router = new Router({ httpPort: 0, httpsPort: 0, log: (line) => lines.push(line) });
-    try {
-      await router.useCertificates(certificates);
-      await router.apply([route("web.shop.sand.localhost", "shop-web-1"), route("api.sand.localhost", "api")]);
-      const port = router.port("https")!;
-      const ca = certificates.authority;
-      const web = await tlsRequest(port, "web.shop.sand.localhost", ca);
-      expect(web).toContain("200 OK");
-      expect(web).toContain("web host=web.shop.sand.localhost line=GET /x HTTP/1.1");
-      expect(await tlsRequest(port, "api.sand.localhost", ca)).toContain("web host=api.sand.localhost");
-      // An unknown name below sand.localhost: a valid certificate, and the list of the names.
-      const unknown = await tlsRequest(port, "nope.sand.localhost", ca);
-      expect(unknown).toContain("404 Not Found");
-      expect(unknown).toContain('href="https://api.sand.localhost/"');
-      // Another name: the certificate of sand.localhost, which the client refuses.
-      expect(await tlsRequest(port, "example.com", ca)).toStartWith("error:");
-    } finally {
-      router.close();
-    }
+    https = { port: 0, ca: certificates.authority, close: () => router.close() };
+    await router.useCertificates(certificates);
+    await router.apply([route("web.shop.sand.localhost", "shop-web-1"), route("api.sand.localhost", "api")]);
+    https.port = router.port("https")!;
+    return https;
+  }
+  // The router and the certificate of sand.localhost before the tests (four openssl processes); the names in the tests.
+  beforeAll(async () => {
+    if (hasOpenssl) await httpsRouter();
+  });
+  afterAll(() => https?.close());
+
+  test.skipIf(!hasOpenssl)("HTTPS by the server name: a certificate at the first use of a name; plain HTTP to the container", async () => {
+    const { port, ca } = await httpsRouter();
+    const web = await tlsRequest(port, "web.shop.sand.localhost", ca);
+    expect(web).toContain("200 OK");
+    expect(web).toContain("web host=web.shop.sand.localhost line=GET /x HTTP/1.1");
+  });
+
+  test.skipIf(!hasOpenssl)("HTTPS: a second name gets its own certificate and goes to its own container", async () => {
+    const { port, ca } = await httpsRouter();
+    expect(await tlsRequest(port, "api.sand.localhost", ca)).toContain("web host=api.sand.localhost");
+  });
+
+  test.skipIf(!hasOpenssl)("HTTPS: an unknown name below sand.localhost gets the list; another name gets a certificate that the client refuses", async () => {
+    const { port, ca } = await httpsRouter();
+    // An unknown name below sand.localhost: a valid certificate, and the list of the names.
+    const unknown = await tlsRequest(port, "nope.sand.localhost", ca);
+    expect(unknown).toContain("404 Not Found");
+    expect(unknown).toContain('href="https://api.sand.localhost/"');
+    // Another name: the certificate of sand.localhost, which the client refuses.
+    expect(await tlsRequest(port, "example.com", ca)).toStartWith("error:");
   });
 });

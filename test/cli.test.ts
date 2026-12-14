@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { SqliteStore } from "../src/control/store.ts";
 import { Prompt as PromptSchema, Session as SessionSchema } from "../src/contract/session.ts";
 import { rememberSessionPrompt } from "../src/client/session-prompt.ts";
 import { VERSION } from "../src/version.ts";
+import { main } from "../src/cli/main.ts";
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const CLIENT = "22222222-2222-2222-2222-222222222222";
@@ -122,14 +123,37 @@ test("names are not unique: the newest wins, a note names the others, delete wan
   expect(await listed("--name", "dup")).toEqual([]);
 }, 60_000);
 
+/**
+ * The CLI in this process (main of src/cli/main.ts), with the environment of `sand` above: no new Bun process for each
+ * command. A test with many processes did not end in 5 s on a busy computer. The tests above run the real program.
+ */
+async function sandInProcess(...args: string[]) {
+  const env = { SAND_HOME: home, SAND_BACKEND: "fake", SAND_AZURE_SUBSCRIPTION: "", SAND_AZURE_RESOURCE_GROUP: "", SAND_AZURE_GROUP: "", SAND_AZURE_REGION: "" };
+  const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const stderr: string[] = [];
+  const errorSpy = spyOn(console, "error").mockImplementation((...parts: unknown[]) => void stderr.push(parts.join(" ")));
+  const logSpy = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    return { exitCode: await main(args), stderr: stderr.join("\n") };
+  } finally {
+    errorSpy.mockRestore();
+    logSpy.mockRestore();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 test("the CLI reports errors with exit codes", async () => {
-  expect((await sand("show", "missing")).exitCode).toBe(1);
-  expect((await sand("new", "Bad Name")).exitCode).toBe(2);
-  expect((await sand("nonsense")).exitCode).toBe(2);
-  const badOption = await sand("list", "--no-such-option");
+  expect((await sandInProcess("show", "missing")).exitCode).toBe(1);
+  expect((await sandInProcess("new", "Bad Name")).exitCode).toBe(2);
+  expect((await sandInProcess("nonsense")).exitCode).toBe(2);
+  const badOption = await sandInProcess("list", "--no-such-option");
   expect(badOption.exitCode).toBe(2);
   expect(badOption.stderr).toStartWith("sand: invalid:");
-  const azure = await sand("new", "demo2", "--backend", "azure");
+  const azure = await sandInProcess("new", "demo2", "--backend", "azure");
   // The test home has no azure settings, thus the backend makes no Azure call.
   expect(azure.exitCode).toBe(2);
   expect(azure.stderr).toContain("the azure backend has no value for");
