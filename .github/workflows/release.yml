@@ -37,7 +37,7 @@ jobs:
           SAND_TEST_DOCKER: "0"
       # A cross build: this one computer makes the programs for all targets.
       - run: bun scripts/build-release.ts
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/release/*/*
           fail_on_unmatched_files: true
