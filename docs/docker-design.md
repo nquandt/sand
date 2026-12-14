@@ -1261,7 +1261,7 @@ relay and sets `SAND_DOCKER_TUNNEL=relay`. Not yet deployed: the first deploy is
      connect that reaches the other one answers exec.
   6. A new relay token (a change of the secret) needs a new deploy of the container group (`relayDeployGroup` is set
      only for a new image): delete the container group, then deploy.
-  7. The relay image is from `alpine:3.20` (the base of the POC). The binary is static; a `scratch` image is possible
+  7. The relay image is from `alpine:3.24`. The binary is static; a `scratch` image is possible
      later.
 
 ### The POC check of the relay (0.21.1, recipe 19): bugs and fixes
