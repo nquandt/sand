@@ -123,7 +123,8 @@ async function setup(
   expect(made.status).toBe(201);
   const created = (await made.json()) as { sandbox: { sandboxId: string }; session: { id: string } };
   const sandboxId = created.sandbox.sandboxId;
-  for (let i = 0; i < 200 && link.runs.length === 0; i++) await Bun.sleep(10);
+  await service.sessions!.settled();
+  expect(link.runs.length).toBeGreaterThan(0);
   const entry = await store.getSandbox(ALICE, sandboxId);
   const rules = cloud.rules.get(entry!.cloud!.ref) ?? [];
   const rule = rules.find((item) => item.path === "/relay/*");

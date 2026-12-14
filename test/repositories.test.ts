@@ -150,16 +150,11 @@ async function setup(options: { login?: boolean; git?: boolean; ado?: boolean; a
     ((await call("GET", `/v1/sessions/${id}`)).body.items as any[])
       .filter((entry) => entry.item.kind === "notice")
       .map((entry) => [entry.item.level, entry.item.text]);
-  return { link, cloud, call, notices };
+  /** All background work of the control plane is done (the start of a new sandbox). */
+  const settled = () => service.sessions!.settled();
+  return { link, cloud, call, notices, settled };
 }
 
-async function until(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 200; i++) {
-    if (await check()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("the condition did not become true");
-}
 
 test("GET /v1/repositories lists the repositories of the GitHub login, two pages", async () => {
   const { call } = await setup();
@@ -224,14 +219,15 @@ test("repository checks report missing login, unsupported host, inaccessible rep
  
 
 test("a new sandbox clones the repositories before the agent starts; a failed clone shows, and the agent starts", async () => {
-  const { link, cloud, call, notices } = await setup();
+  const { link, cloud, call, notices, settled } = await setup();
   cloud.failRepo = "org/gone";
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "Fix the build", sandbox: { new: {} }, repos: [{ repo: "org/app" }, { repo: "org/gone" }],
   });
   expect(made.status).toBe(201);
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   expect(link.runs).toEqual([bridgeStartArgv(id, "omp")]);
   expect(cloud.clones).toEqual([
     ["git", "clone", "--quiet", "--", `https://${HOST}/org/app.git`, "app"],
@@ -246,10 +242,11 @@ test("a new sandbox clones the repositories before the agent starts; a failed cl
 });
 
 test("with no GitHub login, the transcript tells the person to sign in, and the agent starts", async () => {
-  const { link, cloud, call, notices } = await setup({ login: false });
+  const { link, cloud, call, notices, settled } = await setup({ login: false });
   const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "hi", sandbox: { new: {} }, repos: [{ repo: "org/app" }] });
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   expect(cloud.clones).toEqual([]);
   const last = (await notices(id)).at(-1)!;
   expect(last[0]).toBe("error");
@@ -286,7 +283,7 @@ test("the GitHub login gives the Git identity: the profile name and the noreply 
 });
 
 test("a new sandbox clones each spec with its ref, depth, filter and folder; the record keeps the key and the branch", async () => {
-  const { link, cloud, call, notices } = await setup();
+  const { link, cloud, call, notices, settled } = await setup();
   const commit = "0123456789abcdef0123456789abcdef01234567";
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "Work", sandbox: { new: {} },
@@ -298,7 +295,8 @@ test("a new sandbox clones each spec with its ref, depth, filter and folder; the
   });
   expect(made.status).toBe(201);
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   expect(cloud.clones).toEqual([
     ["git", "clone", "--quiet", "--depth=1", "--filter=blob:none", "--branch", "release/2.4", "--", `https://${HOST}/org/app.git`, "app"],
     ["git", "clone", "--quiet", "--no-checkout", "--", `https://${HOST}/org/lib.git`, "lib-pinned"],
@@ -319,14 +317,15 @@ test("a new sandbox clones each spec with its ref, depth, filter and folder; the
 });
 
 test("a failed step stops the clone of that repository only", async () => {
-  const { link, cloud, call, notices } = await setup();
+  const { link, cloud, call, notices, settled } = await setup();
   cloud.failRepo = "deadbeef";
   const commit = "deadbeef".repeat(5);
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/a", ref: commit }, { repo: "org/b" }],
   });
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   // The fetch of the commit fails: no checkout; the next repository is cloned.
   expect(cloud.clones.map((argv) => argv.slice(0, 4))).toEqual([
     ["git", "clone", "--quiet", "--no-checkout"],
@@ -356,7 +355,7 @@ test("a bad spec is a 400 with a message that names the item and the field", asy
 });
 
 test("Azure DevOps at creation: a URL or a key of a configured organization clones through the rewrite of that organization", async () => {
-  const { link, cloud, call, notices } = await setup({ ado: true });
+  const { link, cloud, call, notices, settled } = await setup({ ado: true });
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} },
     repos: [
@@ -366,7 +365,8 @@ test("Azure DevOps at creation: a URL or a key of a configured organization clon
   });
   expect(made.status).toBe(201);
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   // The organization as SAND_AZURE_DEVOPS_ORGS gives it ("Contoso"): the gitconfig rewrite is a prefix with that case.
   expect(cloud.clones).toEqual([
     ["git", "clone", "--quiet", "--depth=5", "--branch", "main", "--", "https://dev.azure.com/Contoso/My%20Project/_git/My%20Repo", "My Repo"],
@@ -380,12 +380,13 @@ test("Azure DevOps at creation: a URL or a key of a configured organization clon
 });
 
 test("Azure DevOps at creation with no Azure DevOps login: the transcript says so, GitHub repositories still clone", async () => {
-  const { link, cloud, call, notices } = await setup({ ado: true, adoLogin: false });
+  const { link, cloud, call, notices, settled } = await setup({ ado: true, adoLogin: false });
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "dev.azure.com/contoso/p/r" }, { repo: "org/app" }],
   });
   const id = made.body.session.id;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   expect(cloud.clones).toEqual([["git", "clone", "--quiet", "--", `https://${HOST}/org/app.git`, "app"]]);
   expect((await notices(id)).filter(([level]) => level === "error")).toEqual([
     ["error", "No clone: you have no dev.azure.com login. Sign in to Azure DevOps under Settings, then ask the agent to clone dev.azure.com/contoso/p/r."],
@@ -439,13 +440,14 @@ test("the repository list (slice A1): with \"deny\", a key outside it stops the 
 
 test("the repository list with \"ask\" (slice A2, Q4): the selection of the person is the approval for that sandbox", async () => {
   const gitRepositories = parseGitRepositories({ read: [`${HOST}/org/app`], write: [`${HOST}/org/mine`], outside: "ask" })!;
-  const { cloud, call, link } = await setup({ gitRepositories });
+  const { cloud, call, link, settled } = await setup({ gitRepositories });
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }, { repo: "org/other" }],
   });
   expect(made.status).toBe(201);
   // The grant is made before the clone.
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   expect(cloud.clones.map((argv) => argv.at(-1))).toEqual(["app", "other"]);
   const grants = (await call("GET", "/v1/git-grants")).body.grants;
   // A grant for the key outside the list only, read, via the creation.

@@ -11,6 +11,7 @@ import type { SessionStore } from "../src/control/sessions/store.ts";
 import { HandoffStoreOpener } from "../src/control/session-store-lifecycle.ts";
 import { SqliteStore, type SandboxEntry } from "../src/control/store.ts";
 import { OmpProvider } from "../src/control/providers/omp.ts";
+import { Changes, watchHub, watchStore } from "./changes.ts";
 import { FakeBridge, readSse, type SseMessage } from "./fake-bridge.ts";
 import type { SessionApiOptions } from "../src/control/sessions/api.ts";
 
@@ -35,16 +36,6 @@ beforeAll(async () => {
       .sign(privateKey);
 });
 
-/** Wait until `check` is true. */
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  // A monotonic clock: a step of the wall clock of the CI runner must not end the wait early.
-  const end = performance.now() + ms;
-  while (!(await check())) {
-    if (performance.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
-
 describe("session API", () => {
   let store: SqliteStore;
   let sessions: SessionStore;
@@ -53,19 +44,27 @@ describe("session API", () => {
   let bob: string;
   const streams: AbortController[] = [];
   const bridges: FakeBridge[] = [];
-  const makeService = async (sessionStreams: SessionApiOptions = {}) => new ControlPlane({
-    store,
-    sessions,
-    allowedUsers: new Set([ALICE, BOB]),
-    sessionStreams: { heartbeatMs: 50, resyncGap: 100, ...sessionStreams },
-    verifier,
-    sealer: await AesSealer.fromBase64(AesSealer.newKey()),
-    providers: [],
-  });
+  /** The waits of a test: each write of the session store, change of the hub, stream frame and bridge command. */
+  let changes: Changes;
+  const makeService = async (sessionStreams: SessionApiOptions = {}) => {
+    const made = new ControlPlane({
+      store,
+      sessions,
+      allowedUsers: new Set([ALICE, BOB]),
+      sessionStreams: { heartbeatMs: 50, resyncGap: 100, ...sessionStreams },
+      verifier,
+      sealer: await AesSealer.fromBase64(AesSealer.newKey()),
+      providers: [],
+    });
+    watchHub(made.sessions!.hub, changes);
+    return made;
+  };
 
   beforeEach(async () => {
     store = new SqliteStore();
     sessions = await sqliteSessionStore();
+    changes = new Changes();
+    watchStore(sessions, changes);
     service = await makeService();
     alice = await userToken(ALICE);
     bob = await userToken(BOB);
@@ -99,7 +98,10 @@ describe("session API", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toStartWith("text/event-stream");
     const frames: SseMessage[] = [];
-    const done = readSse(response, (frame) => frames.push(frame), abort.signal);
+    const done = readSse(response, (frame) => {
+      frames.push(frame);
+      changes.bump();
+    }, abort.signal);
     return { frames, done, close: () => abort.abort() };
   }
 
@@ -120,6 +122,7 @@ describe("session API", () => {
     await sessions.setRuntime(id, { currentSandboxId: sandboxId });
     const token = await sandboxToken(sandboxId);
     const bridge = new FakeBridge(service.fetch, id, token, script, capabilities);
+    bridge.changes = changes;
     bridges.push(bridge);
     await bridge.connect();
     return { id, bridge, token, sandboxId };
@@ -164,6 +167,7 @@ describe("session API", () => {
     await handoff.start();
 
     let storesReady = false;
+    const { promise: storesOpened, resolve: openedStores } = Promise.withResolvers<void>();
     let openCount = 0;
     const openErrors: string[] = [];
 
@@ -195,6 +199,7 @@ describe("session API", () => {
       (stores) => {
         storesReady = true;
         delayedService.installStores(stores.sessions);
+        openedStores();
       },
       (message) => openErrors.push(message),
 
@@ -215,7 +220,7 @@ describe("session API", () => {
       expect(await (await request("/ready")).json()).toMatchObject({ sessionStoreReady: false, role: "reader" });
 
       mayAcquire = true;
-      await until(() => storesReady, "session stores after writer promotion");
+      await storesOpened;
       expect(openCount).toBe(2);
       expect(openErrors).toEqual(["cannot open the session store: the startup fetch was aborted; retrying"]);
       expect(await (await request("/healthz")).json()).toEqual({ ok: true, sessionStoreReady: true });
@@ -240,7 +245,7 @@ describe("session API", () => {
     const sent = await prompt(id, "list the files");
     expect(sent.status).toBe(202);
     const promptId = sent.body.prompt.id as string;
-    await until(() => live.frames.some((f) => f.event === "turn.completed"), "the end of the turn on the stream");
+    await changes.when(() => live.frames.some((f) => f.event === "turn.completed"));
 
     const events = live.frames.filter((f) => f.id);
     expect(events.map((f) => Number(f.id))).toEqual(events.map((_, i) => i + 1));
@@ -264,7 +269,7 @@ describe("session API", () => {
     const reads = spyOn(sessions, "eventsAfter");
     try {
       const live = await stream(`/v1/sessions/${id}/stream`, alice);
-      await until(() => live.frames.some((frame) => frame.event === "status"), "the session stream snapshot");
+      await changes.when(() => live.frames.some((frame) => frame.event === "status"));
       const beforeClose = reads.mock.calls.length;
       live.close();
       await live.done;
@@ -519,7 +524,7 @@ describe("session API", () => {
     canceled.bridge.manual = true;
     const canceledSent = await prompt(canceled.id, "cancel me");
     const canceledId = canceledSent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(canceled.id))?.id === canceledId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(canceled.id))?.id === canceledId);
     await canceled.bridge.emit([{ type: "turn.canceled", turnId: `turn_${canceledId}` }], canceledId);
     const canceledWait = await call("GET", `/v1/sessions/${canceled.id}/prompts/${canceledId}/wait?timeout=1`, alice);
     expect(canceledWait.body.status).toBe("interrupted");
@@ -536,9 +541,9 @@ describe("session API", () => {
     bridge.manual = true;
     const sent = await prompt(id, "interrupt after disconnect");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(id))?.id === promptId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(id))?.id === promptId);
     bridge.disconnect();
-    await until(() => !service.sessions!.hub.hasBridge(id), "the bridge disconnects");
+    await changes.when(() => !service.sessions!.hub.hasBridge(id));
 
     const interrupted = await call("POST", `/v1/sessions/${id}/interrupt`, alice, { clientRequestId: crypto.randomUUID() });
     expect(interrupted.status).toBe(200);
@@ -555,7 +560,7 @@ describe("session API", () => {
     const resumed = FakeBridge.restart(bridge, (request) => service.fetch(request), token);
     bridges.push(resumed);
     await resumed.connect();
-    await until(() => resumed.commands.some((command) => command.type === "turn.interrupt"), "the same harness process gets the delayed interrupt");
+    await changes.when(() => resumed.commands.some((command) => command.type === "turn.interrupt"));
     await resumed.idle();
     expect(await sessions.pendingBridgeInterrupt(id, bridge.processNumber)).toBeNull();
 
@@ -579,14 +584,27 @@ describe("session API", () => {
     bridge.manual = true;
     const sent = await prompt(id, "hold while the bridge reconnects");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(id))?.id === promptId, "the manual turn starts");
+    await changes.when(async () => (await sessions.processingPrompt(id))?.id === promptId);
 
     const newer = FakeBridge.restart(bridge, (request) => service.fetch(request), token);
     bridges.push(newer);
     await newer.connect();
-    await until(() => bridge.superseded, "the old bridge receives the final superseded frame");
-    await until(async () => (await sessions.eventsAfter(id, 0)).filter((event) => event.type === "bridge.connected").length === 2, "the new bridge hello is stored");
-    await Bun.sleep(20);
+    await changes.when(() => bridge.superseded);
+    await changes.when(async () => (await sessions.eventsAfter(id, 0)).filter((event) => event.type === "bridge.connected").length === 2);
+    // A recovery pass that starts now runs fully after the change of streams (the passes do not overlap): the second
+    // pass from now. Each pass begins with the list of the processing sessions.
+    let passes = 0;
+    const list = sessions.processingSessionIds;
+    sessions.processingSessionIds = (...args) => {
+      passes++;
+      changes.bump();
+      return list.apply(sessions, args);
+    };
+    try {
+      await changes.when(() => passes >= 2);
+    } finally {
+      sessions.processingSessionIds = list;
+    }
 
     expect(service.sessions!.hub.hasBridge(id)).toBe(true);
     expect((await sessions.eventsAfter(id, 0)).some((event) => event.type === "bridge.disconnected")).toBe(false);
@@ -599,9 +617,9 @@ describe("session API", () => {
     original.bridge.manual = true;
     const sent = await prompt(original.id, "resume after control restart");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(original.id))?.id === promptId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(original.id))?.id === promptId);
     original.bridge.disconnect();
-    await until(() => !service.sessions!.hub.hasBridge(original.id), "the old control plane bridge disconnects");
+    await changes.when(() => !service.sessions!.hub.hasBridge(original.id));
     service.sessions!.stopRecovery();
 
     let starts = 0;
@@ -619,7 +637,9 @@ describe("session API", () => {
       },
     });
 
-    await until(() => service.sessions!.hub.hasBridge(original.id), "the bridge restarted after control-plane recovery");
+    // The hello of the restarted bridge starts the prompt again.
+    await changes.when(() => bridges.length > 1 && bridges.at(-1)!.commands.some((command) => command.type === "prompt.start"));
+    expect(service.sessions!.hub.hasBridge(original.id)).toBe(true);
     expect(starts).toBe(1);
     expect((await sessions.processingPrompt(original.id))?.id).toBe(promptId);
     const restarted = bridges.at(-1)!;
@@ -634,9 +654,9 @@ describe("session API", () => {
     original.bridge.manual = true;
     const sent = await prompt(original.id, "task interrupted by harness replacement");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(original.id))?.id === promptId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(original.id))?.id === promptId);
     original.bridge.disconnect();
-    await until(() => !service.sessions!.hub.hasBridge(original.id), "the old bridge disconnects");
+    await changes.when(() => !service.sessions!.hub.hasBridge(original.id));
     service.sessions!.stopRecovery();
 
     // The real interval is needed because the recovery callback reconnects through async SQLite and SSE work.
@@ -653,7 +673,7 @@ describe("session API", () => {
       },
     });
 
-    await until(async () => (await sessions.prompt(original.id, promptId))?.status === "canceled", "the lost prompt is terminal");
+    await changes.when(async () => (await sessions.prompt(original.id, promptId))?.status === "canceled");
     const waiting = await call("GET", `/v1/sessions/${original.id}/prompts/${promptId}/wait?timeout=0`, alice);
     expect(waiting.body).toMatchObject({ status: "interrupted", prompt: { status: "canceled", error: "bridge_lost" }, result: { error: "bridge_lost" } });
     const snapshot = await call("GET", `/v1/sessions/${original.id}`, alice);
@@ -666,14 +686,14 @@ describe("session API", () => {
     original.bridge.manual = true;
     const sent = await prompt(original.id, "wait for bridge recovery");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(original.id))?.id === promptId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(original.id))?.id === promptId);
     original.bridge.disconnect();
-    await until(() => !service.sessions!.hub.hasBridge(original.id), "the bridge disconnects");
+    await changes.when(() => !service.sessions!.hub.hasBridge(original.id));
     service.sessions!.stopRecovery();
     // Exercise the real SQLite-backed recovery interval; fake timers do not drive its asynchronous store work.
     service = await makeService({ recoveryIntervalMs: 5, bridgeRetryMs: 5, bridgeRecoveryLimitMs: 40 });
 
-    await until(async () => (await sessions.prompt(original.id, promptId))?.status === "canceled", "the prompt becomes terminal", 3_000);
+    await changes.when(async () => (await sessions.prompt(original.id, promptId))?.status === "canceled");
     const waiting = await call("GET", `/v1/sessions/${original.id}/prompts/${promptId}/wait?timeout=0`, alice);
     expect(waiting.body).toMatchObject({ status: "interrupted", prompt: { status: "canceled", error: "bridge_lost" }, result: { error: "bridge_lost" } });
     const snapshot = await call("GET", `/v1/sessions/${original.id}`, alice);
@@ -686,7 +706,7 @@ describe("session API", () => {
     bridge.manual = true;
     const sent = await prompt(id, "finish later");
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await sessions.processingPrompt(id))?.id === promptId, "the manual prompt to start");
+    await changes.when(async () => (await sessions.processingPrompt(id))?.id === promptId);
     const { promise: subscribed, resolve } = Promise.withResolvers<void>();
     const hub = service.sessions!.hub;
     const onSession = hub.onSession.bind(hub);
@@ -706,27 +726,27 @@ describe("session API", () => {
   test("Last-Event-ID: the stream sends only the events after the cursor", async () => {
     const { id } = await withBridge();
     await prompt(id, "one");
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.session.status === "idle" && (await sessions.processingPrompt(id)) === null, "the first turn");
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.session.status === "idle" && (await sessions.processingPrompt(id)) === null);
     const before = (await call("GET", `/v1/sessions/${id}`, alice)).body.lastSeq as number;
     await prompt(id, "two");
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.lastSeq > before + 3 && (await sessions.processingPrompt(id)) === null, "the second turn");
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.lastSeq > before + 3 && (await sessions.processingPrompt(id)) === null);
     const after = (await call("GET", `/v1/sessions/${id}`, alice)).body.lastSeq as number;
 
     const resumed = await stream(`/v1/sessions/${id}/stream`, alice, { "last-event-id": String(before) });
-    await until(() => resumed.frames.some((f) => f.event === "status"), "the backlog");
+    await changes.when(() => resumed.frames.some((f) => f.event === "status"));
     const seqs = resumed.frames.filter((f) => f.id).map((f) => Number(f.id));
     expect(seqs[0]).toBe(before + 1);
     expect(seqs.at(-1)).toBe(after);
     const byQuery = await stream(`/v1/sessions/${id}/stream?after=${after}`, alice);
-    await until(() => byQuery.frames.some((f) => f.event === "status"), "the status frame");
+    await changes.when(() => byQuery.frames.some((f) => f.event === "status"));
     expect(byQuery.frames.filter((f) => f.id)).toEqual([]);
-    await until(() => byQuery.frames.some((f) => f.event === "heartbeat"), "a heartbeat");
+    await changes.when(() => byQuery.frames.some((f) => f.event === "heartbeat"));
   });
 
   test("a cursor that is too far behind gets resync", async () => {
     const { id } = await withBridge(() => Array.from({ length: 120 }, (_, i) => ({ type: "notice", level: "info", message: `n${i}` }) as AdapterEvent));
     await prompt(id, "many");
-    await until(async () => (await sessions.processingPrompt(id)) === null && (await sessions.sessionById(id))!.lastSeq > 120, "the turn");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null && (await sessions.sessionById(id))!.lastSeq > 120);
     const old = await stream(`/v1/sessions/${id}/stream?after=1`, alice);
     await old.done;
     expect(old.frames.map((f) => f.event)).toEqual(["resync"]);
@@ -765,7 +785,7 @@ describe("session API", () => {
       ];
     });
     await prompt(id, "clean");
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.session.attention === "approval", "the approval");
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.session.attention === "approval");
     const snapshot = (await call("GET", `/v1/sessions/${id}`, alice)).body;
     expect(snapshot.requests.map((r: any) => r.request.id)).toEqual(["r1"]);
 
@@ -777,7 +797,7 @@ describe("session API", () => {
     expect(again.body).toEqual(first.body);
     expect((await call("POST", `/v1/sessions/${id}/requests/r1`, alice, { ...body, clientRequestId: "resolve-r1-b" })).status).toBe(409);
 
-    await until(async () => (await sessions.processingPrompt(id)) === null, "the end of the turn");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null);
     const items = (await call("GET", `/v1/sessions/${id}/items`, alice)).body.items;
     expect(items.find((entry: any) => entry.item.id === "tc1").item.status).toBe("completed");
     expect((await call("GET", `/v1/sessions/${id}/items/tc1`, alice)).body.item.detail.command).toBe("rm -rf build");
@@ -795,13 +815,13 @@ describe("session API", () => {
     const live = await stream(`/v1/sessions/${id}/stream`, alice);
     const sent = await prompt(id, "talk");
     const itemId = `a_${sent.body.prompt.id}`;
-    await until(() => live.frames.filter((f) => f.event === "draft").length === 2, "two drafts");
+    await changes.when(() => live.frames.filter((f) => f.event === "draft").length === 2);
     expect(live.frames.filter((f) => f.event === "draft").map((f) => f.data.text)).toEqual(["Hal", "Half of the answer"]);
     expect(live.frames.find((f) => f.event === "draft")!.id).toBeUndefined();
     const during = (await call("GET", `/v1/sessions/${id}`, alice)).body;
     expect(during.drafts).toEqual([{ promptId: sent.body.prompt.id, itemId, itemKind: "assistant_message", text: "Half of the answer" }]);
     release();
-    await until(async () => (await sessions.processingPrompt(id)) === null, "the end of the turn");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null);
     expect((await call("GET", `/v1/sessions/${id}`, alice)).body.drafts).toEqual([]);
   });
 
@@ -812,7 +832,7 @@ describe("session API", () => {
       return [{ type: "item.upsert", item: { kind: "assistant_message", id: `a_${p.promptId}`, text: "after the restart" } }];
     });
     await prompt(id, "go");
-    await until(() => bridge.offline && bridge.spool.length >= 2, "the events in the spool");
+    await changes.when(() => bridge.offline && bridge.spool.length >= 2);
     await bridge.idle();
     expect((await sessions.sessionById(id))!.status).toBe("running");
     const storedBefore = await sessions.bridgeSeq(id);
@@ -824,7 +844,7 @@ describe("session API", () => {
     next.spool.unshift({ bridgeSeq: storedBefore, event: { type: "turn.started", turnId: "duplicate", origin: "prompt" } });
     bridges.push(next);
     await next.connect();
-    await until(async () => (await sessions.processingPrompt(id)) === null, "the end of the turn after the restart");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null);
     expect(next.spool).toEqual([]);
     const events = await sessions.eventsAfter(id, 0);
     expect(events.filter((e) => e.type === "turn.started").length).toBe(1);
@@ -841,9 +861,10 @@ describe("session API", () => {
     expect(created.body.session.status).toBe("starting");
     await sessions.setRuntime(id, { currentSandboxId: "sbx-late" });
     const bridge = new FakeBridge(service.fetch, id, await sandboxToken("sbx-late"));
+    bridge.changes = changes;
     bridges.push(bridge);
     await bridge.connect();
-    await until(async () => (await sessions.eventsAfter(id, 0)).some((e) => e.type === "turn.completed"), "the turn of the first prompt");
+    await changes.when(async () => (await sessions.eventsAfter(id, 0)).some((e) => e.type === "turn.completed"));
     expect((await call("GET", `/v1/sessions/${id}`, alice)).body.items.length).toBe(2);
     expect((await sessions.sessionById(id))!.status).toBe("idle");
   });
@@ -866,7 +887,7 @@ describe("session API", () => {
     const list = await stream("/v1/stream", alice);
     const { id, bridge } = await withBridge();
     await prompt(id, "x");
-    await until(() => list.frames.some((f) => f.event === "session.changed" && f.data.id === id && f.data.status === "idle" && f.data.attention === "review"), "the change of the list");
+    await changes.when(() => list.frames.some((f) => f.event === "session.changed" && f.data.id === id && f.data.status === "idle" && f.data.attention === "review"));
     await bridge.idle();
     bridge.disconnect();
     await sessions.setRuntime(id, { status: "paused", currentSandboxId: null });
@@ -906,7 +927,7 @@ describe("session API", () => {
       ["two", "archived", false],
     ]);
     expect(found.find((s: any) => s.title === "one-renamed").id).toBe(one.id);
-    await until(() => list.frames.some((f) => f.event === "session.changed" && f.data.id === one.id && f.data.status === "paused"), "the change of the terminal session");
+    await changes.when(() => list.frames.some((f) => f.event === "session.changed" && f.data.id === one.id && f.data.status === "paused"));
     // Bob sees no session of Alice.
     expect((await call("GET", "/v1/sessions", bob)).body.sessions).toEqual([]);
   });
@@ -984,6 +1005,7 @@ describe("session API", () => {
     const sandboxId = `sbx-${id}`;
     await sessions.setRuntime(id, { currentSandboxId: sandboxId });
     const bridge = new FakeBridge(service.fetch, id, await sandboxToken(sandboxId), script);
+    bridge.changes = changes;
     bridges.push(bridge);
     await bridge.connect();
     return bridge;
@@ -1003,8 +1025,8 @@ describe("session API", () => {
     expect(before.config).toMatchObject({ desiredModel: "fake/model-2", configStatus: "pending" });
 
     const bridge = await attach(id);
-    await until(async () => (await sessions.sessionById(id))!.status === "idle" && (await sessions.processingPrompt(id)) === null
-      && bridge.commands.some((c) => c.type === "prompt.start"), "the first turn");
+    await changes.when(async () => (await sessions.sessionById(id))!.status === "idle" && (await sessions.processingPrompt(id)) === null
+      && bridge.commands.some((c) => c.type === "prompt.start"));
     const order = bridge.commands.filter((c) => c.type === "configure" || c.type === "prompt.start").map((c) => c.type);
     expect(order).toEqual(["configure", "configure", "prompt.start"]);
     expect(bridge.configured[0]!.approvalMode).toBe("auto");
@@ -1029,18 +1051,19 @@ describe("session API", () => {
 
   test("approval mode changes stream pending, applied, and rejected states", async () => {
     const { id, bridge } = await withBridge();
-    await bridge.idle();
+    // The hello sends the first approval mode to the bridge.
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.config.approvalStatus === "applied");
     const initial = (await call("GET", `/v1/sessions/${id}`, alice)).body;
     const live = await stream(`/v1/sessions/${id}/stream?after=${initial.lastSeq}`, alice);
     const ask = await call("POST", `/v1/sessions/${id}/approval-mode`, alice, { clientRequestId: "approval-change-ask", approvalMode: "ask" });
     expect(ask.status).toBe(200);
     expect(ask.body).toMatchObject({ approvalMode: "ask", status: "pending", delivered: true });
-    await until(() => live.frames.some((frame) => frame.event === "config.choice" && frame.data.data.approvalStatus === "applied"), "Ask mode applied");
+    await changes.when(() => live.frames.some((frame) => frame.event === "config.choice" && frame.data.data.approvalStatus === "applied"));
 
     bridge.approvalModeError = "raw adapter details must not reach the person";
     const auto = await call("POST", `/v1/sessions/${id}/approval-mode`, alice, { clientRequestId: "approval-change-auto", approvalMode: "auto" });
     expect(auto.body).toMatchObject({ approvalMode: "auto", status: "pending", delivered: true });
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.config.approvalStatus === "rejected", "the mode refusal");
+    await changes.when(() => live.frames.some((frame) => frame.event === "config.choice" && frame.data.data.approvalStatus === "rejected"));
 
     const states = live.frames.filter((frame) => frame.event === "config.choice" && frame.data.data.approvalStatus)
       .map((frame) => frame.data.data.approvalStatus);
@@ -1056,7 +1079,7 @@ describe("session API", () => {
     const answer = await configure(id, "fake/model-3");
     expect(answer.status).toBe(200);
     expect(answer.body).toMatchObject({ model: "fake/model-3", status: "pending" });
-    await until(() => live.frames.some((f) => f.event === "config.choice" && f.data.data.configStatus === "applied"), "the applied choice");
+    await changes.when(() => live.frames.some((f) => f.event === "config.choice" && f.data.data.configStatus === "applied"));
     const states = live.frames.filter((f) => f.event === "config.choice" && f.data.data.configStatus)
       .map((f) => f.data.data.configStatus);
     expect(states).toEqual(["pending", "applied"]);
@@ -1066,11 +1089,12 @@ describe("session API", () => {
   test("a refused model shows no success, keeps the prompt, and a different model runs it one time", async () => {
     const { id, bridge } = await withBridge();
     expect((await configure(id, "fake/rejected-1")).status).toBe(200);
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.config?.configStatus === "rejected", "the refusal");
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.config?.configStatus === "rejected");
     const sent = await prompt(id, "keep me");
     expect(sent.status).toBe(202);
-    await Bun.sleep(100);
-    // The prompt does not run with a model that the person did not select.
+    // The prompt does not run with a model that the person did not select. The answer of the POST comes after the
+    // dispatch, which starts a prompt in the store before it sends `prompt.start`.
+    expect(await sessions.processingPrompt(id)).toBeNull();
     expect(bridge.commands.some((c) => c.type === "prompt.start")).toBe(false);
     const refused = (await call("GET", `/v1/sessions/${id}`, alice)).body;
     expect(refused.config.configError).toContain("Model not found");
@@ -1078,8 +1102,8 @@ describe("session API", () => {
     expect(refused.items.some((entry: any) => entry.item.kind === "notice" && entry.item.text.includes("fake/rejected-1"))).toBe(true);
 
     expect((await configure(id, "fake/model-2")).status).toBe(200);
-    await until(async () => (await sessions.processingPrompt(id)) === null && bridge.commands.some((c) => c.type === "prompt.start")
-      && (await sessions.sessionById(id))!.status === "idle", "the prompt with the new model");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null && bridge.commands.some((c) => c.type === "prompt.start")
+      && (await sessions.sessionById(id))!.status === "idle");
     expect(bridge.commands.filter((c) => c.type === "prompt.start").length).toBe(1);
     expect((await call("GET", `/v1/sessions/${id}`, alice)).body.config.configStatus).toBe("applied");
   });
@@ -1096,8 +1120,8 @@ describe("session API", () => {
     const live = await stream(`/v1/sessions/${id}/stream`, alice);
     const sent = await prompt(id, "do the work");
     const promptId = sent.body.prompt.id as string;
-    await until(() => live.frames.some((f) => f.event === "turn.failed"), "the failed turn");
-    await until(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.failure !== null, "the failure in the snapshot");
+    await changes.when(() => live.frames.some((f) => f.event === "turn.failed"));
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`, alice)).body.failure !== null);
 
     const notices = (items: any[]) => items.filter((item) => item.kind === "notice");
     // The stream: one notice for the error (the notice and the failed turn are the same error).
@@ -1130,7 +1154,7 @@ describe("session API", () => {
     const first = await retry("retry-0001");
     expect(first.status).toBe(202);
     expect((await retry("retry-0001")).body).toEqual(first.body);
-    await until(async () => (await sessions.processingPrompt(id)) === null && (await sessions.sessionById(id))!.status === "idle", "the retry");
+    await changes.when(async () => (await sessions.processingPrompt(id)) === null && (await sessions.sessionById(id))!.status === "idle");
     expect((await retry("retry-0002")).status).toBe(409);
     const starts = bridge.commands.filter((c) => c.type === "prompt.start");
     expect(starts.length).toBe(2);

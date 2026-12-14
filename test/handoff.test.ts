@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Handoff, LeaseLost, UnavailableError, type Lock, type Replica } from "@sand/handoff/handoff.ts";
+import { Changes, watchCalls } from "./changes.ts";
 
 /**
  * The sequence of the handoff library, with substitutes for the blob lease
@@ -22,9 +23,13 @@ class World {
   events: string[] = [];
   requestCount = 0;
   local = new Map<string, Db>();
+  /** The calls of `requests` by each instance: a writer looks for a request at each check. */
+  checks = new Map<string, number>();
+  /** Each call of the lock and the replica, and each log line of an instance (each change of its role logs). */
+  readonly changes = new Changes();
 
   lock(name: string): Lock {
-    return {
+    const lock: Lock = {
       acquire: async () => {
         if (this.holder && this.holder !== name) return false;
         this.holder = name;
@@ -44,12 +49,17 @@ class World {
         this.requestCount++;
         this.events.push(`${name} request`);
       },
-      requests: async () => String(this.requestCount),
+      requests: async () => {
+        this.checks.set(name, (this.checks.get(name) ?? 0) + 1);
+        return String(this.requestCount);
+      },
     };
+    watchCalls(lock, ["acquire", "renew", "release", "nextEpoch", "request", "requests"], this.changes);
+    return lock;
   }
 
   replica(name: string): Replica<Db> {
-    return {
+    const replica: Replica<Db> = {
       exists: async () => this.remote !== null,
       openReader: async () => {
         const world = this;
@@ -72,7 +82,7 @@ class World {
       replicate: () => {
         let done!: () => void;
         const exited = new Promise<void>((resolve) => (done = resolve));
-        return {
+        const replication = {
           exited,
           stop: async () => {
             this.remote = [...this.local.get(name)!.rows];
@@ -84,8 +94,12 @@ class World {
             done();
           },
         };
+        watchCalls(replication, ["stop", "kill"], this.changes);
+        return replication;
       },
     };
+    watchCalls(replica, ["exists", "openReader", "restore", "replicate"], this.changes);
+    return replica;
   }
 
   instance(name: string, options: { mode?: "reader" | "writer"; holdMs?: number; leaseSeconds?: number; checkMs?: number } = {}) {
@@ -100,15 +114,9 @@ class World {
       leaseSeconds: options.leaseSeconds,
       holdMs: options.holdMs ?? 300,
       mode: options.mode,
-      log: () => {},
+      log: this.changes.bump,
     });
   }
-}
-
-async function until(check: () => boolean, ms = 2_000): Promise<void> {
-  const end = performance.now() + ms;
-  while (performance.now() < end && !check()) await Bun.sleep(5);
-  expect(check()).toBe(true);
 }
 
 test("the first instance has no copy to read, then it becomes the writer", async () => {
@@ -144,7 +152,8 @@ test("a rollout: the new instance reads at once, holds a write, and gets each wr
   expect(next.read().readonly).toBe(true);
 
   const held = next.write();
-  await Bun.sleep(30);
+  // The write waits and asks the writer for the role. The old writer does not look for requests: no change.
+  await world.changes.when(() => world.events.includes("next request"));
   expect(next.role).toBe("reader");
   await old.release();
   // The old instance refuses writes after the release, and reads continue.
@@ -190,7 +199,7 @@ test("a writer that loses its lease stops immediately, with no sync, and becomes
 
   // A different process takes the lease, as after a long pause of this one.
   world.holder = "thief";
-  await until(() => b.role !== "writer");
+  await world.changes.when(() => b.role !== "writer");
   expect(world.events).toContain("b kill");
   expect(world.events).not.toContain("b sync");
   expect(db.closed).toBe(true);
@@ -200,7 +209,7 @@ test("a writer that loses its lease stops immediately, with no sync, and becomes
 
   // When the lease is free again, the instance restores and writes again.
   world.holder = null;
-  await until(() => b.role === "writer");
+  await world.changes.when(() => b.role === "writer");
   expect((await b.write()).rows).toEqual(["one"]);
   await b.close();
 });
@@ -217,7 +226,7 @@ test("a reader instance never takes the lease", async () => {
   (await a.write()).rows.push("one");
   await a.close();
 
-  await until(() => reader.ready);
+  await world.changes.when(() => reader.ready);
   expect(reader.read().rows).toEqual(["one"]);
   await expect(reader.write()).rejects.toBeInstanceOf(UnavailableError);
   expect(world.holder).toBeNull();
@@ -233,8 +242,9 @@ test("a write on a new instance asks the writer for the role, and the writer giv
   (await old.write()).rows.push("one");
   const next = world.instance("next", { holdMs: 2000 });
   await next.start();
-  // With no write on the new instance, the old one keeps the role.
-  await Bun.sleep(40);
+  // With no write on the new instance, the old one keeps the role: two checks of the writer find no request.
+  const checked = world.checks.get("old") ?? 0;
+  await world.changes.when(() => (world.checks.get("old") ?? 0) >= checked + 2);
   expect(old.role).toBe("writer");
   expect(next.role).not.toBe("writer");
 
@@ -250,7 +260,7 @@ test("a write on a new instance asks the writer for the role, and the writer giv
 
   // If the new instance stops, the old one becomes the writer again after the time of one lease.
   await next.close();
-  await until(() => old.role === "writer", 5_000);
+  await world.changes.when(() => old.role === "writer");
   expect((await old.write()).rows).toEqual(["one", "two"]);
   await old.close();
 });

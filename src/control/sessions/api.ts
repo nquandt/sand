@@ -441,6 +441,8 @@ export const MAX_SEALED_FILE = 1024 * 1024;
 
 export class SessionApi {
   readonly hub = new Hub();
+  /** The work that a request or a bridge starts and does not wait for (see `later`). */
+  private readonly background = new Set<Promise<unknown>>();
   private readonly heartbeatMs: number;
   private readonly resyncGap: number;
   private readonly recoveryIntervalMs: number;
@@ -544,6 +546,20 @@ export class SessionApi {
       return () => clearTimeout(timer);
     });
     this.limitsStarted = this.enforceLimits();
+  }
+
+  /** Run `work` in the background: the caller does not wait for it. `settled` waits for it. */
+  private later(work: Promise<unknown>): void {
+    this.background.add(work);
+    void work.finally(() => this.background.delete(work));
+  }
+
+  /**
+   * Resolves when the work in the background is done, also the work that it started meanwhile: a sandbox to make,
+   * wake, revive or stop, a bridge to start again or to update, an image roll. Not the periodic checks. For tests.
+   */
+  async settled(): Promise<void> {
+    while (this.background.size) await Promise.allSettled([...this.background]);
   }
 
   /** Stop the periodic recovery and keep-alive checks when the control plane shuts down. */
@@ -728,7 +744,7 @@ export class SessionApi {
         this.recoveryAttempt.set(id, now);
         this.recoveryInFlight.add(id);
         const user = this.sessionUser(session);
-        void this.restartBridge(id, user, session).finally(() => this.recoveryInFlight.delete(id));
+        this.later(this.restartBridge(id, user, session).finally(() => this.recoveryInFlight.delete(id)));
       }
     } catch (error) {
       console.error("session bridge recovery failed:", message(error));
@@ -1355,10 +1371,10 @@ export class SessionApi {
     if (plan && madeNow && created.status === 201) {
       // Not in the request: a sandbox takes some minutes. The client sees the progress in the transcript.
       const answer = (await created.clone().json()) as { session: Session };
-      void this.makeSandbox(host!, user, answer.session, plan, body.harness, clones, {
+      this.later(this.makeSandbox(host!, user, answer.session, plan, body.harness, clones, {
         ...(body.mcp !== undefined ? { mcp: body.mcp } : {}),
         ...(body.instructions ? { instructions: body.instructions } : {}),
-      });
+      }));
     }
     // S7 window (`APP_RUN_POLICY_REQUIRED`): the session of an app-only service without the policy. One audit record
     // for each new session (a retry with the same clientRequestId makes none); the header on each answer.
@@ -1468,7 +1484,7 @@ export class SessionApi {
     await this.notice(id, `${why}Saved${checkpoint ? ` at ${checkpoint.at}` : ""}; no compute. The next prompt makes new compute and restores the session.`, "info");
     if (await this.store.hasQueuedPrompt(id)) {
       const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === sandboxId);
-      if (sandbox && host.recreateSandbox) void this.revive(host, (await this.store.getSession(userId, id))!, sandbox);
+      if (sandbox && host.recreateSandbox) this.later(this.revive(host, (await this.store.getSession(userId, id))!, sandbox));
     }
   }
 
@@ -1627,7 +1643,7 @@ export class SessionApi {
     // A sandbox on a computer of the local agent (docs/host-agent.md, section 7): the agent starts a stopped one.
     if (sandbox?.computer && !session.via) {
       if (sandbox.state !== "stopped") return false;
-      void this.wake(host, session, sandbox);
+      this.later(this.wake(host, session, sandbox));
       return true;
     }
     if (!host.cloudBackend) return false;
@@ -1635,8 +1651,8 @@ export class SessionApi {
     const own = !session.via || sandbox?.via === session.via;
     if (!own || !sandbox || sandbox.backend !== host.cloudBackend) return false;
     // No compute (retired) or lost compute: new compute restores the session from its checkpoint.
-    if ((sandbox.compute === false || sandbox.state === "lost" || sandbox.state === "retired") && host.recreateSandbox) void this.revive(host, session, sandbox);
-    else if (sandbox.state === "stopped" || sandbox.state === "idle") void this.wake(host, session, sandbox);
+    if ((sandbox.compute === false || sandbox.state === "lost" || sandbox.state === "retired") && host.recreateSandbox) this.later(this.revive(host, session, sandbox));
+    else if (sandbox.state === "stopped" || sandbox.state === "idle") this.later(this.wake(host, session, sandbox));
     else return false;
     return true;
   }
@@ -1771,7 +1787,7 @@ export class SessionApi {
         await this.resumeParked(id, park, host);
         return { parked: false, resumed: true, promptId: park.promptId, checkpointId: park.checkpointId };
       }
-      void this.stopParked(id, ready.sandboxId, host!).catch((error) => console.error(`the stop of the parked session ${id} failed: ${message(error)}`));
+      this.later(this.stopParked(id, ready.sandboxId, host!).catch((error) => console.error(`the stop of the parked session ${id} failed: ${message(error)}`)));
       return { parked: true, promptId: park.promptId, requestIds: park.requestIds, checkpointId: park.checkpointId };
     });
   }
@@ -2709,11 +2725,11 @@ export class SessionApi {
     if (choice?.status === "rejected") return;
     // A safe point: no turn runs. An old image or an old bridge updates first; the queue waits for the update.
     if (await this.imageRollDue(id, session)) {
-      void this.rollImage(id, session).catch((error) => console.error(`the image roll failed: ${error instanceof Error ? error.message : String(error)}`));
+      this.later(this.rollImage(id, session).catch((error) => console.error(`the image roll failed: ${error instanceof Error ? error.message : String(error)}`)));
       return;
     }
     if (await this.bridgeUpdateDue(id)) {
-      void this.updateBridge(id).catch((error) => console.error(`the bridge update failed: ${error instanceof Error ? error.message : String(error)}`));
+      this.later(this.updateBridge(id).catch((error) => console.error(`the bridge update failed: ${error instanceof Error ? error.message : String(error)}`)));
       return;
     }
     const started = await this.store.startNextPrompt(id);

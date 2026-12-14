@@ -13,6 +13,7 @@ import { ControlPlane, hashToken } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { Transcript } from "../src/control/sessions/reducer.ts";
 import { SqliteStore } from "../src/control/store.ts";
+import { Changes, watchHub, watchStore } from "./changes.ts";
 import { FakeBridge } from "./fake-bridge.ts";
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
@@ -43,14 +44,6 @@ beforeAll(async () => {
     .sign(privateKey);
 });
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(2);
-  }
-}
-
 const bridges: FakeBridge[] = [];
 afterEach(() => {
   for (const bridge of bridges.splice(0)) bridge.disconnect();
@@ -71,6 +64,8 @@ describe("replay of the recorded sessions", () => {
         .map((text) => JSON.parse(text) as Line);
       const store = new SqliteStore();
       const sessions = await sqliteSessionStore();
+      const changes = new Changes();
+      watchStore(sessions, changes);
       const service = new ControlPlane({
         store,
         sessions,
@@ -79,6 +74,7 @@ describe("replay of the recorded sessions", () => {
         sealer: await AesSealer.fromBase64(AesSealer.newKey()),
         providers: [],
       });
+      watchHub(service.sessions!.hub, changes);
       const call = async (method: string, path: string, body?: unknown) => {
         const response = await service.fetch(
           new Request(`http://control.test${path}`, {
@@ -98,6 +94,8 @@ describe("replay of the recorded sessions", () => {
       await store.putSandboxToken({ hash: await hashToken(sandboxToken), userId: ALICE, sandboxId: "sbx-replay", parentHash: null, createdAt: new Date().toISOString(), revokedAt: null });
 
       let bridge = new FakeBridge(service.fetch, id, sandboxToken, undefined, ["steer", "interrupt", "permission_requests"]);
+
+      bridge.changes = changes;
       bridge.manual = true;
       bridges.push(bridge);
       await bridge.connect();
@@ -130,7 +128,7 @@ describe("replay of the recorded sessions", () => {
               // A queued prompt starts when the session is idle. The recorded turn can only start after that.
               const promptId = mapPrompt(line.promptId);
               if (promptId && event.origin === "prompt") {
-                await until(async () => (await sessions.processingPrompt(id))?.id === promptId || !(await sessions.queue(id)).some((p) => p.id === promptId), `the start of ${line.promptId}`);
+                await changes.when(async () => (await sessions.processingPrompt(id))?.id === promptId || !(await sessions.queue(id)).some((p) => p.id === promptId));
               }
             }
             if (event.type === "item.upsert" && event.item.kind === "user_message" && event.item.promptId) {
@@ -143,7 +141,7 @@ describe("replay of the recorded sessions", () => {
             break;
           }
           case "answer": {
-            await until(async () => (await sessions.openRequests(id)).some((r) => r.request.id === line.requestId), `the request ${line.requestId}`);
+            await changes.when(async () => (await sessions.openRequests(id)).some((r) => r.request.id === line.requestId));
             const answered = await call("POST", `/v1/sessions/${id}/requests/${line.requestId}`, { clientRequestId: `answer-${line.requestId}`, resolution: line.decision });
             expect(answered.status).toBe(200);
             expect(answered.body.delivered).toBe(true);
@@ -152,7 +150,7 @@ describe("replay of the recorded sessions", () => {
           case "interrupt": {
             const interrupted = await call("POST", `/v1/sessions/${id}/interrupt`, { clientRequestId: `interrupt-${crypto.randomUUID()}` });
             expect(interrupted.status).toBe(200);
-            await until(() => bridge.commands.some((c) => c.type === "turn.interrupt"), "the interrupt at the bridge");
+            await changes.when(() => bridge.commands.some((c) => c.type === "turn.interrupt"));
             break;
           }
           case "restart": {
@@ -166,7 +164,7 @@ describe("replay of the recorded sessions", () => {
         }
       }
       await bridge.idle();
-      await until(async () => (await sessions.processingPrompt(id)) === null, "the end of the last turn");
+      await changes.when(async () => (await sessions.processingPrompt(id)) === null);
 
       const snapshot = (await call("GET", `/v1/sessions/${id}`)).body;
       expect(snapshot.queue).toEqual([]);
