@@ -218,6 +218,18 @@ function allowedUsers(value: unknown): string[] {
   return [...new Set((value as string[]).map((id) => id.toLowerCase()))];
 }
 
+/**
+ * The JSON of a list of users. Windows PowerShell 5.1 takes the inner double quotes out of an argument of a program:
+ * `'["<id>"]'` comes as `[<id>]`, which is not JSON. The message says what to do.
+ */
+function userList(text: string, name: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${name} is not JSON: ${text}. Give a JSON array of object IDs, for example '["<id>"]'; in Windows PowerShell 5.1 the quotes go away, so use allowedUsers and adminUsers in a --config profile`);
+  }
+}
+
 function adminUsers(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !uuid.test(id))) {
     throw new Error("adminUsers / --admin-users must be a JSON array of Entra user object-ID UUIDs");
@@ -465,9 +477,11 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
   if (values["disk-identity"] !== undefined) {
     console.warn("warning: diskIdentity / --disk-identity is obsolete and has no effect: the platform builds the disk image from the source, with no pull");
   }
-  const users = allowedUsers(values["allowed-users"] === undefined ? undefined : JSON.parse(values["allowed-users"]));
+  const users = allowedUsers(values["allowed-users"] === undefined ? undefined : userList(values["allowed-users"], "allowedUsers / --allowed-users"));
   values["allowed-users"] = JSON.stringify(users);
-  values["admin-users"] = JSON.stringify(adminUsers(values["admin-users"] === undefined ? [] : JSON.parse(values["admin-users"])));
+  values["admin-users"] = JSON.stringify(adminUsers(values["admin-users"] === undefined ? [] : userList(values["admin-users"], "adminUsers / --admin-users")));
+  // A registry name is lower case (docker refuses "ghcr.io/Contoso"; a GitHub owner name can have capitals).
+  if (values.registry !== undefined) values.registry = values.registry.toLowerCase();
   const reuse = Boolean(values["entra-api-client-id"] || values["entra-cli-client-id"]);
   if (reuse) {
     if (!values["entra-api-client-id"] || !values["entra-cli-client-id"] || !values["entra-scope"]) {

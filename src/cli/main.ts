@@ -470,7 +470,7 @@ export async function main(argv: string[]): Promise<number> {
 
   if (command === "services") {
     try {
-      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      if (!control) throw new SandError("invalid", 'no control plane. Run: sand config control <address>');
       return await servicesCommand(control.sessionApi(), positionals.slice(1), { json: values.json });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
@@ -482,7 +482,7 @@ export async function main(argv: string[]): Promise<number> {
   // The Git approvals (docs/repository-approvals.md, section 6.7).
   if (isGitAccessCommand(command)) {
     try {
-      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      if (!control) throw new SandError("invalid", 'no control plane. Run: sand config control <address>');
       return await gitAccessCommand(control, command, positionals.slice(1), { json: values.json, all: values.all });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
@@ -493,7 +493,7 @@ export async function main(argv: string[]): Promise<number> {
 
   if (command === "gateway") {
     try {
-      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      if (!control) throw new SandError("invalid", 'no control plane. Run: sand config control <address>');
       return await gatewayCommand(control, positionals.slice(1), { json: values.json, readKey: readSecretLine });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
@@ -504,7 +504,7 @@ export async function main(argv: string[]): Promise<number> {
 
   if (command === "notify") {
     try {
-      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      if (!control) throw new SandError("invalid", 'no control plane. Run: sand config control <address>');
       return await notifyCommand(control.sessionApi(), positionals.slice(1), { json: values.json, readUrl: readSecretLine });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
@@ -515,7 +515,7 @@ export async function main(argv: string[]): Promise<number> {
 
   if (command === "sessions") {
     try {
-      if (!control) throw new SandError("invalid", 'no control plane: set "control.url" and "control.clientId" in config.json');
+      if (!control) throw new SandError("invalid", 'no control plane. Run: sand config control <address>');
       const limit = values.limit === undefined ? undefined : Number(values.limit);
       if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new SandError("invalid", "--limit needs a number");
       return await sessionsCommand(control, positionals.slice(1), { archived: values.archived, json: values.json, limit });
@@ -566,7 +566,7 @@ export async function main(argv: string[]): Promise<number> {
       if (!control) {
         throw new SandError(
           "invalid",
-          'no control plane: set "control.url" and "control.clientId" in config.json. ' +
+          'no control plane. Run: sand config control <address>. ' +
             "With no control plane, log in in the agent session of each sandbox.",
         );
       }
@@ -1995,19 +1995,12 @@ export async function main(argv: string[]): Promise<number> {
         const record = await running(engine.get(pick(copy.sandbox)), "cp");
         const stream = egressOpen(record) ? await streamFiles(record) : null;
         // sand-link can come before the DNS record of a new sandbox: then the file API copies (no byte went).
-        const files = !egressOpen(record)
+        // With no sand-link on this computer, the file API of the backend copies.
+        const files = !stream
           ? fileApiCopy(engine, record.id)
-          : stream && withFileApiFallback(stream, () => fileApiCopy(engine, record.id), (error) => {
+          : withFileApiFallback(stream, () => fileApiCopy(engine, record.id), (error) => {
             if (!values.json) console.error(`sand: ${error.message}; the copy goes through the file API of the backend`);
           });
-        if (!files) {
-          throw new SandError(
-            "unsupported",
-            (await deviceEndpoint(home))
-              ? `the image of "${record.name}" has no connection program (sand-link); build the image again`
-              : "this computer does not have the connection program (sand-link); build it from the folder link/",
-          );
-        }
         const result = copy.direction === "put" ? await files.put(copy.local, copy.remote) : await files.get(copy.remote, copy.local);
         if (values.json) printJson(result);
         else {

@@ -160,8 +160,9 @@ Usage:
   sand cp <path> <name>:<path> [--start]   Copy a file or a folder into the sandbox.
   sand cp <name>:<path> <path> [--start]   Copy a file or a folder from the sandbox.
                                            A relative path in the sandbox is in /workspace.
-                                           Egress open: through sand-link. Else: through the
-                                           file API of the control plane (in memory).
+                                           Egress open and sand-link on this computer: through
+                                           sand-link. Else: through the file API of the
+                                           backend (in memory).
   sand code <name> [<folder>] [--start] [--no-open]
                                            Open the sandbox in VS Code (Remote - SSH). The
                                            SSH connection goes through sand-link.

@@ -10,8 +10,8 @@ A sandbox is in the cloud or on your computer (Docker). The agent in a sandbox u
 
 1. Open the address of the control plane in a browser.
 2. Sign in with your work account.
-3. Go to the section "Install sand on a computer".
-4. Select the system of your computer. Select "Show the command".
+3. Open Settings. Go to the section "The sand CLI".
+4. Select the system of your computer in "Computer". Select "Get the install command".
 5. Paste the command in a terminal (on Windows: PowerShell).
 6. Open a new terminal.
 7. Run `sand version`.
@@ -22,7 +22,7 @@ The command does three things:
 - It installs the program in the folder `~/.sand` and puts `~/.sand/bin` on the `PATH`.
 - It writes the settings of the control plane to `~/.sand/config.json`.
 
-The command works for 10 minutes. After that time, select "Show the command" again.
+The command works for 10 minutes. After that time, select "Get the install command" again.
 
 If you already have the program file from a different source, run it with these arguments:
 
@@ -231,6 +231,7 @@ The control plane has one version of `sand`. `sand update` gets that version.
 | Windows or macOS blocks the program. | Tell your team. The programs have no signature at this time. |
 | "this control plane accepts sand ... or newer" | Run `sand update`. |
 | A command asks for a sign-in again. | Run `sand signin`. |
+| "this user is not admitted to this control plane" | Tell your team. An administrator of the control plane must admit you. |
 | The agent has no model. | Run `sand login` and look at the status. Then run `sand config models ...`. |
 | The first request is slow. | The control plane sleeps when nobody uses it. Its start can take 30 seconds. |
 | A session does not see a new login. | Stop the session (`/exit`) and run `sand agent` again. |
