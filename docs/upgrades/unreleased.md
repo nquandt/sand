@@ -20,7 +20,8 @@ The usual command.
 
 ## After the deploy
 
-Nothing. The control plane adds the tables `computers` and `computer_sandboxes` at its start. Its host endpoint for
+Nothing. The control plane adds the tables `computers` and `computer_sandboxes`, and the unique index
+`computers_endpoint_live` (one live computer per endpoint), at its start. Its host endpoint for
 the local agent (`docs/host-agent.md`) has a key that comes from the link key: there is no new setting. The log
 shows `the host endpoint of the service (computers) is <ID>`. A control plane with no link key has no computers.
 
