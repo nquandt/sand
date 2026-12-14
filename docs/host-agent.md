@@ -112,11 +112,20 @@ egress rule. The repositories, the instructions and the labels of `create` are t
 - `start`, `stop`, `delete` and `agent` act only on a sandbox that the agent made: its spec has the label
   `sand.computer` with the ID of this computer. A sandbox of `sand new` on the same computer is "not found" for the
   agent. The control plane cannot touch it.
-- The agent makes at most 10 sandboxes that are not deleted (`MAX_SANDBOXES`). A `create` over that is refused
-  (`conflict`).
-- The sandbox gets fixed settings of the agent, never of the control plane: at most 2 CPUs and 4096 MB of memory
-  (`HOST_LIMITS`; `sand new` gives no limit on Docker), egress `open` (section 8), the credentials mode of the control
-  plane address, and the default feeds.
+- The agent makes at most 10 sandboxes that are not deleted (`MAX_SANDBOXES`). The count includes each `create` that
+  runs now. A `create` over that is refused (`conflict`).
+- `create` refuses (`conflict`) an ID that has a Docker volume or container on the computer without the label
+  `sand.computer` with the ID of this computer. Docker uses a volume that is there already, and the control plane
+  chooses the ID. Thus, with no check, a `create` with the ID of a sandbox of `sand new` (for example, a sandbox of a
+  different `SAND_HOME`) gives its workspace to the new sandbox.
+- The sandbox gets fixed settings of the agent, never of the control plane: at most 2 CPUs, 4096 MB of memory and
+  4096 processes (`HOST_LIMITS`, `HOST_PIDS`; `sand new` gives no limit on Docker), egress `open` (section 8), the
+  credentials mode of the control plane address, and the default feeds. The limit of processes stops a fork bomb.
+  4096 is more than a build with parallel jobs uses (a `make -j`, `bun install` or `dotnet build` uses some hundreds),
+  and less than the limit of the computer. The disk has no limit (section 8).
+- The Docker broker is off in a sandbox of the agent: the sandbox has no Docker API. The broker makes containers on
+  the engine of the computer with their own limits, and there is no limit on their number (section 8). The person
+  turns it on with `sand host enable --docker`. The control plane cannot turn it on.
 - `create` with `repos`: at most 10 repositories in the format of `sand new --repo` (`checkRepoSpecs`). The agent asks
   `GET /v1/repositories/check` for each (the Git host, the login, the list of the deployment) before the container,
   then clones each with the commands of `sand new` (`cloneSteps`: a fixed shell text, each field one argument) through
@@ -198,14 +207,20 @@ dials `create`.
 
 ### 4.4 The registration: `sand host enable`
 
-1. `sand host enable [--name <name>] [--image <image>,<image>]` needs the sign-in of the person (`sand signin`), a
+1. `sand host enable [--name <name>] [--image <image>,<image>] [--docker] [--accept-network-reach]` needs the sign-in of the person (`sand signin`), a
    running Docker engine, and the iroh library for the platform. The address of the control plane must be `https`
-   (`http` only to this computer: `localhost`, `127.0.0.0/8`, `[::1]`). macOS with Intel is refused with the reason
+   (`http` only to this computer: the name `localhost`, an IPv4 address in `127.0.0.0/8`, or `[::1]`. A name such as
+   `127.example.com` is not an address of this computer and must be `https`). macOS with Intel is refused with the reason
    (section 3.1). Note: the chat bridge in a sandbox uses the address of the control plane as it is. In a container,
    `localhost` and `127.0.0.1` are the container. Thus a control plane at `http://localhost` is good for the
    registration and the operations of the agent, but the bridge of a sandbox cannot connect to it, and no chat
    session starts. Use an `https` address that the containers reach.
-2. It makes the key, gets a challenge (`POST /v1/computers/challenge`: sealed by the control plane, good for 5
+2. It shows the network reach of a sandbox of the agent (section 8.1) and the limits, and asks the person to accept.
+   In a terminal it asks `[y/N]`. With no terminal (a script), it needs `--accept-network-reach`. With no acceptance
+   it registers nothing and stops with an error. It writes the time of the acceptance in `computer.json`
+   (`networkReachAccepted`); a second `enable` shows the text again but does not ask again. `sand host run` does not
+   start without an acceptance in `computer.json`.
+3. It makes the key, gets a challenge (`POST /v1/computers/challenge`: sealed by the control plane, good for 5
    minutes, for this person only), and signs the text `sand/host/1 register\n<challenge>\n<endpoint>` with the key
    (Ed25519: the endpoint ID is the public key). Then it calls `POST /v1/computers` with the Entra token of the
    person: `{ name, endpoint, platform, version, challenge, signature }`. The answer is
@@ -215,13 +230,14 @@ dials `create`.
      of a computer of a different person.
    - An endpoint is in at most one computer that is not revoked, of all persons (a unique index; `409`).
    - A person has at most 20 computers that are not revoked (`409`).
-3. It writes `~/.sand/host/computer.json` (the computer ID, the control plane URL, `controlEndpoint`, the images)
-   and the token.
-4. It installs the service of the person (section 6) and starts it. On Linux it prints a note: the service runs
+4. It writes `~/.sand/host/computer.json` (the computer ID, the control plane URL, `controlEndpoint`, the images, the
+   acceptance, `docker`) and the token.
+5. It installs the service of the person (section 6) and starts it. On Linux it prints a note: the service runs
    while the person is signed in; `loginctl enable-linger <user>` runs it at boot with no sign-in (section 6).
 
 A second `sand host enable` on a computer with a good token keeps the registration and installs the service again.
-With a revoked token, it registers again with a new ID. With a control plane at a different address, it revokes the
+With a revoked token, or a computer that the control plane does not know (section 4.5), it registers again with a new
+ID. With a control plane at a different address, it revokes the
 old registration with its token first (`DELETE /v1/computers/self` at the old address), then registers. If that
 revoke fails, it says that the old registration stays, and the person revokes it in Settings of that web app.
 
@@ -237,8 +253,17 @@ revoke fails, it says that the old registration stays, and the person revokes it
   4. dials `revoked` one time. An agent that is online answers, then does the steps of a revoke (below).
 - The heartbeat and `DELETE /v1/computers/self` come before the version check of the control plane: an agent of an
   older release gets `401` after a revoke, not `426`. Thus it stops also after an update of the control plane.
-- An agent that was offline gets `401` at its next heartbeat (at its start, then each 60 seconds).
-- The steps of a revoke in the agent (after the answer to `revoked`, or after a `401` at the heartbeat):
+- An agent that was offline gets `401` at its next heartbeat (at its start, then each 60 seconds). The body of the
+  `401` has the error code `computer_revoked`.
+- The agent does the steps of a revoke only after the answer to `revoked`, or after a `401` with the error code
+  `computer_revoked`. A different `401` (for example, from a proxy in front of the control plane, or with no error
+  code of sand) does not delete files. The agent writes it to its log, refuses each operation (`unavailable`), and
+  tries again at the next heartbeat. After a good heartbeat it accepts operations again.
+- A `401` with the error code `computer_unknown`: the control plane has no record of the computer (for example, after
+  the loss of its database). The agent stops each sandbox of the agent that runs, keeps its key and its files, writes
+  to its log that the person must run `sand host enable` again, and stops with exit code 0. The service stays. A new
+  `sand host enable` registers the same key again with a new ID.
+- The steps of a revoke in the agent:
   1. it stops each sandbox of the agent that runs (their sandbox tokens are revoked already). A sandbox of
      `sand new` stays on;
   2. it removes its service with no stop of itself: Windows deletes the scheduled task, Linux disables the unit
@@ -250,9 +275,10 @@ revoke fails, it says that the old registration stays, and the person revokes it
   A new `sand host enable` makes a new key and a new registration.
 - The sandboxes on the computer stay, stopped. They are local sandboxes now: `sand list` on the computer shows
   them, and the person can start, use or delete them with the CLI.
-- `sand host disable` removes the service, revokes the computer with its own token (`DELETE /v1/computers/self`),
-  and deletes the files. The sandboxes stay. A failed revoke (for example, no network) does not stop the
-  `disable`: the person can revoke the computer in Settings.
+- `sand host disable` removes the service, stops each sandbox of the agent that runs (as step 1 of a revoke), revokes
+  the computer with its own token (`DELETE /v1/computers/self`), and deletes the files. The disks of the sandboxes
+  stay: they are local sandboxes now. A failed revoke (for example, no network) does not stop the `disable`: the
+  person can revoke the computer in Settings.
 
 ## 5. Online and offline
 
@@ -344,8 +370,14 @@ controls the control plane (or its host endpoint key) do on the computer?
 
 A control plane that is compromised **can**:
 
-- make sandboxes on the computer from an image of the list of the agent, at most 10, each with at most 2 CPUs and
-  4096 MB of memory (section 3.3). This uses disk, memory and CPU of the computer;
+- make sandboxes on the computer from an image of the list of the agent, at most 10, each with at most 2 CPUs,
+  4096 MB of memory and 4096 processes (section 3.3). Thus at most 20 CPUs and 40 GB of memory in total. The disk has
+  no limit: a sandbox can fill the disk of the Docker engine (its workspace and state volumes, and the layer of the
+  container). Docker has no size limit for a volume on the default local driver;
+- with `sand host enable --docker` only: make containers on the engine of the computer through the Docker broker of
+  a sandbox. Each container gets the limits of the broker (2 CPUs, 4096 MB, 2048 processes), but there is no limit
+  on their number. Thus the person who turns on `--docker` accepts that a control plane can use all CPU and memory of
+  the computer. Without `--docker` (the default) a sandbox of the agent has no Docker API;
 - start, stop and delete the sandboxes that the agent made. A delete loses their workspaces;
 - give these sandboxes a token and settings, clone into them the repositories that the person can read, write their
   instructions, and run commands in them through `sand-link`. The control plane can do this for each sandbox that
@@ -386,7 +418,9 @@ proxy: it needs the DNS of n0 (`dns.iroh.link`) and the n0 relays directly, thus
 is `sand-link` through the proxy, a change of `link/` and a new recipe of the base image (section 10). The Docker
 backend has no mode that refuses only the private and link-local addresses, and the agent does not change the
 firewall of the computer. Thus `open` is the strictest mode that works now. A person who runs the agent on a
-computer with services in the local network must know this.
+computer with services in the local network must know this. Thus `sand host enable` shows this list and the limits,
+and registers the computer only after the person accepts (section 4.4). The web app shows a short notice in Settings,
+"Computers", and where the person chooses a computer for a new sandbox.
 
 ### 8.2 A stolen token
 
@@ -422,6 +456,11 @@ The key does not register a computer without the sign-in of the person.
   and `from`: they are cloud features (the egress rules of the control plane, a copy of a cloud workspace). Feeds:
   the sandbox of the agent gets the default feeds of the computer.
 - A size or an egress mode for a sandbox of the agent, from the computer or from the control plane (section 3.3).
+- A limit of the disk of a sandbox of the agent (section 8). The Docker local volume driver has no size limit; a
+  limit needs a volume driver with quotas or a file system quota on the computer.
+- Limits of the Docker broker for a sandbox of the agent with `--docker`: a maximum number of containers per sandbox
+  and a total CPU and memory budget. The broker is in the base image (`src/docker-broker/`), thus this is a new
+  recipe of the base image. Until then `--docker` is an opt-in of the person (section 8).
 - An egress other than `open` for a sandbox of the agent: `sand-link` through the egress proxy (section 8.1).
 - The local agent on macOS with Intel (no build of the iroh library). `sand host enable` stops with this reason.
 - A control plane on Windows for the sandboxes of the agent. On Windows a `sand-link bridge` that runs for some time

@@ -2,8 +2,10 @@
  * `sand host enable|disable|status|run`: the local agent (docs/host-agent.md). `enable` registers this computer with
  * the sign-in of the person and installs the service; `run` is the agent (the service starts it).
  */
+import { isIPv4 } from "node:net";
 import { hostname, homedir, platform as osPlatform, userInfo } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { PROXY_ADDRESS, type DockerBackend } from "../backends/docker.ts";
 import { connectSandbox, OMP_SETUP_DONE } from "../client/gateway.ts";
 import { ControlClient, type ControlSettings } from "../client/control.ts";
@@ -12,8 +14,8 @@ import { syncMcp } from "../client/mcp-sync.ts";
 import { SandError, type SandboxRecord } from "../contract/types.ts";
 import type { Engine } from "../engine/engine.ts";
 import { VERSION } from "../version.ts";
-import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, readComputer, watchParent, writeComputer } from "../host/agent.ts";
-import { HostOps, imageList } from "../host/ops.ts";
+import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, onHeartbeat, readComputer, watchParent, writeComputer, type ComputerFile } from "../host/agent.ts";
+import { HOST_LIMITS, HOST_PIDS, HostOps, imageList } from "../host/ops.ts";
 import { waitForRecord } from "../host/record.ts";
 import { endpointOfKey, loadHostIroh, signRegistration, type HostIroh } from "../host/protocol.ts";
 import { agentArgv, installService, removeService, retireService, serviceInstalled, servicePlan, type ServicePlatform } from "../host/service.ts";
@@ -27,7 +29,7 @@ export interface HostCommandContext {
   control: ControlClient | null;
   engine: Engine;
   docker: DockerBackend;
-  values: { name?: string; image?: string; json?: boolean };
+  values: { name?: string; image?: string; json?: boolean; acceptNetworkReach?: boolean; docker?: boolean };
 }
 
 /** The platform name of the protocol for this process. Null: no local agent on this platform. */
@@ -57,7 +59,8 @@ export function agentControlUrl(value: string): string {
   } catch {
     throw new SandError("invalid", `the address of the control plane "${value}" is not a URL`);
   }
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || /^127\./.test(url.hostname);
+  // Only a name or an address of this computer: not a name that starts with "127." (http://127.0.0.1.nip.io).
+  const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || (isIPv4(url.hostname) && url.hostname.startsWith("127."));
   if (url.protocol === "https:" || (url.protocol === "http:" && loopback)) return value;
   throw new SandError("invalid", `the local agent needs a control plane on https (or http on this computer only), not ${url.protocol}//${url.host}`);
 }
@@ -77,6 +80,71 @@ export function enableNotes(platform: ServicePlatform, user: string): string[] {
   return [
     `Note: on Linux the service runs while ${user} is signed in. To run it at boot with no sign-in (a server), run: loginctl enable-linger ${user}`,
   ];
+}
+
+/**
+ * What a sandbox of the agent reaches on the network (docs/host-agent.md, section 8.1). `sand host enable` prints it,
+ * and the person must accept it.
+ */
+export function networkReach(docker: boolean): string[] {
+  return [
+    "The sandboxes that the web app makes on this computer have open network access. A sandbox (its agent, and the",
+    "control plane through it) can reach:",
+    "  - the internet;",
+    "  - the local network of this computer (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, link-local addresses);",
+    "  - the services on this computer: through host.docker.internal (Docker Desktop) or the address of the Docker",
+    "    bridge (Linux).",
+    `Each sandbox has at most ${HOST_LIMITS.cpus} CPUs, ${HOST_LIMITS.memoryMb} MB of memory and ${HOST_PIDS} processes. Its disk has no limit.`,
+    ...(docker
+      ? ["With --docker, a sandbox can also start containers: each gets 2 CPUs and 4096 MB, and the number of containers has no limit."]
+      : ["The sandboxes have no Docker commands (add --docker to give them the Docker broker)."]),
+  ];
+}
+
+/** The text of the refusal when the person did not accept the network reach. */
+export const NETWORK_REACH_REFUSED =
+  "the local agent needs your acceptance of the network reach of its sandboxes: answer \"yes\" to the question, or give --accept-network-reach";
+
+/**
+ * The acceptance of the network reach (section 8.1): an earlier acceptance in computer.json, `--accept-network-reach`,
+ * or "yes" to the question on a terminal. Gives the time of the acceptance; else a SandError, and no registration.
+ */
+export async function acceptNetworkReach(parts: {
+  docker: boolean;
+  flag: boolean;
+  /** The time of an earlier acceptance (computer.json), if any. */
+  accepted?: string;
+  tty: boolean;
+  ask(question: string): Promise<boolean>;
+  print(line: string): void;
+  now(): Date;
+}): Promise<string> {
+  for (const line of networkReach(parts.docker)) parts.print(line);
+  if (parts.accepted) return parts.accepted;
+  if (parts.flag) return parts.now().toISOString();
+  if (!parts.tty) throw new SandError("invalid", NETWORK_REACH_REFUSED);
+  if (!(await parts.ask("Do you accept this network reach for the sandboxes of the agent? [y/N] "))) throw new SandError("invalid", NETWORK_REACH_REFUSED);
+  return parts.now().toISOString();
+}
+
+/** Ask a yes or no question on the terminal. Only "y" or "yes" is yes. */
+async function askYes(question: string): Promise<boolean> {
+  process.stdout.write(question);
+  const input = createInterface({ input: process.stdin, terminal: false });
+  try {
+    for await (const line of input) return /^\s*y(es)?\s*$/i.test(line);
+    return false;
+  } finally {
+    input.close();
+  }
+}
+
+/**
+ * The broker option of the Docker backend of the agent (`sand host run`): off unless the person gave `--docker` at
+ * `sand host enable` (docs/host-agent.md, section 3.3). Undefined: the default of the backend.
+ */
+export function agentBroker(computer: Pick<ComputerFile, "docker"> | null | undefined): boolean | undefined {
+  return computer?.docker === true ? undefined : false;
 }
 
 /** The name of a new computer: --name, else the host name. */
@@ -123,14 +191,27 @@ async function enable(platform: ServicePlatform, context: HostCommandContext): P
     throw new SandError("unsupported", `the local agent needs a running Docker engine: ${error instanceof Error ? error.message : String(error)}`);
   });
   const known = readComputer(home);
+  const docker = values.docker === true;
+  // The network reach of the sandboxes (section 8.1): the person accepts it before the registration.
+  const accepted = await acceptNetworkReach({
+    docker,
+    flag: values.acceptNetworkReach === true,
+    accepted: known?.computer.networkReachAccepted,
+    tty: process.stdin.isTTY === true && process.stdout.isTTY === true,
+    ask: askYes,
+    print: (line) => console.log(line),
+    now: () => new Date(),
+  });
   let computerId = known?.computer.id;
   const good = known ? (await heartbeat(known.computer.control, known.token, { version: VERSION, platform })).kind : null;
-  if (known && good !== "revoked" && known.computer.control === control.url) {
-    // A second enable: keep the registration, take the new image list.
-    writeComputer(home, { ...known.computer, images });
+  // A revoked computer, or one that the control plane does not know (a restore of its database): register again.
+  const gone = good === "revoked" || good === "unknown";
+  if (known && !gone && known.computer.control === control.url) {
+    // A second enable: keep the registration, take the new image list and the Docker choice.
+    writeComputer(home, { ...known.computer, images, docker, networkReachAccepted: accepted });
     console.log(`This computer is registered as "${known.computer.name}" (${known.computer.id}).`);
   } else {
-    if (known && good !== "revoked") {
+    if (known && !gone) {
       // Another control plane: the old registration ends there too (its token is about to go). Best effort.
       try {
         await new ControlClient({ url: known.computer.control, clientId: "" }, { token: known.token }).revokeOwnComputer();
@@ -157,7 +238,11 @@ async function enable(platform: ServicePlatform, context: HostCommandContext): P
       signature: signRegistration(key, challenge, id),
     });
     computerId = answer.computer.id;
-    writeComputer(home, { id: answer.computer.id, name: answer.computer.name, control: control.url, controlEndpoint: answer.controlEndpoint, images }, answer.token);
+    writeComputer(
+      home,
+      { id: answer.computer.id, name: answer.computer.name, control: control.url, controlEndpoint: answer.controlEndpoint, images, docker, networkReachAccepted: accepted },
+      answer.token,
+    );
     console.log(`Registered this computer as "${answer.computer.name}" (${answer.computer.id}).`);
   }
   const plan = servicePlan(platform, serviceTarget(home));
@@ -168,20 +253,56 @@ async function enable(platform: ServicePlatform, context: HostCommandContext): P
   return 0;
 }
 
+/**
+ * The steps of `sand host disable` (docs/host-agent.md, section 4.5): stop the service (and thus the agent), stop the
+ * sandboxes of the agent (as a revoke does: the control plane must not reach them through `sand-link`), revoke the
+ * computer with its token, and delete the files. A failed revoke does not stop the others.
+ */
+export async function disableSteps(parts: {
+  removeService(): Promise<void>;
+  stopAll(): Promise<string[]>;
+  revoke(): Promise<void>;
+  forget(): void;
+  log(line: string): void;
+  warn(line: string): void;
+}): Promise<string[]> {
+  await parts.removeService();
+  const stopped = await parts.stopAll().catch((error: unknown) => {
+    parts.warn(`the stop of the sandboxes of the agent failed: ${error instanceof Error ? error.message : String(error)}. Stop them with "sand stop".`);
+    return [] as string[];
+  });
+  if (stopped.length > 0) parts.log(`Stopped the sandboxes of the agent: ${stopped.join(", ")}.`);
+  await parts.revoke().catch((error: unknown) => {
+    if (!(error instanceof SandError)) throw error;
+    parts.warn(`the control plane did not revoke this computer: ${error.message}. Revoke it in Settings of the web app.`);
+  });
+  parts.forget();
+  return stopped;
+}
+
+/** HostOps that only stop (a revoke, a disable, an unknown computer): no Docker check, no connect, no report. */
+function stopOnlyOps(engine: Engine, computer: ComputerFile, platform: ServicePlatform, log: (line: string) => void): HostOps {
+  return new HostOps({
+    engine, computerId: computer.id, images: computer.images, version: VERSION, platform,
+    docker: async () => "ok", connect: async () => null, report: async () => {}, checkRepository: async () => { throw new Error("the agent stops"); }, log,
+  });
+}
+
 async function disable(platform: ServicePlatform, context: HostCommandContext): Promise<number> {
-  const { home } = context;
-  await removeService(servicePlan(platform, serviceTarget(home)));
+  const { home, engine } = context;
   const known = readComputer(home);
-  if (known) {
-    try {
-      await new ControlClient({ url: known.computer.control, clientId: "" }, { token: known.token }).revokeOwnComputer();
-    } catch (error) {
-      if (!(error instanceof SandError)) throw error;
-      console.error(`sand: warning: the control plane did not revoke this computer: ${error.message}. Revoke it in Settings of the web app.`);
-    }
-  }
-  forgetComputer(home);
-  console.log("The local agent is off, and this computer is not registered. The sandboxes stay on this computer.");
+  const warn = (line: string) => console.error(`sand: warning: ${line}`);
+  await disableSteps({
+    removeService: () => removeService(servicePlan(platform, serviceTarget(home))),
+    stopAll: async () => (known ? stopOnlyOps(engine, known.computer, platform, warn).stopAll() : []),
+    revoke: async () => {
+      if (known) await new ControlClient({ url: known.computer.control, clientId: "" }, { token: known.token }).revokeOwnComputer();
+    },
+    forget: () => forgetComputer(home),
+    log: (line) => console.log(line),
+    warn,
+  });
+  console.log("The local agent is off, and this computer is not registered. The sandboxes of the agent are stopped; their workspaces stay on this computer (\"sand list\", \"sand delete\").");
   return 0;
 }
 
@@ -201,9 +322,18 @@ async function status(platform: ServicePlatform, context: HostCommandContext): P
     console.log(`Computer: ${known.computer.name} (${known.computer.id}), control plane ${known.computer.control}`);
     console.log(`Images: ${known.computer.images.join(", ")}`);
     console.log(`Service: ${installed ? "installed" : "not installed (run \"sand host enable\")"}`);
-    console.log(`Control plane: ${reach?.kind === "ok" ? "reached" : reach?.kind === "revoked" ? "revoked this computer" : `not reached (${reach && "reason" in reach ? reach.reason : "?"})`}`);
+    console.log(`Control plane: ${statusText(reach)}`);
   }
   return 0;
+}
+
+/** The state of the control plane for `sand host status`. */
+export function statusText(reach: Awaited<ReturnType<typeof heartbeat>> | null): string {
+  if (!reach) return "?";
+  if (reach.kind === "ok") return "reached";
+  if (reach.kind === "revoked") return "revoked this computer";
+  if (reach.kind === "unknown") return "does not know this computer (for example after a restore of its database): run \"sand host enable\" again";
+  return `not reached (${reach.reason})`;
 }
 
 /**
@@ -220,6 +350,20 @@ export async function revokedSteps(parts: { stopAll(): Promise<string[]>; retire
   parts.forget();
 }
 
+/**
+ * The control plane does not know this computer (a 401 with the code computer_unknown, for example after a restore of
+ * its database): stop the sandboxes of the agent, keep the key and the files (no revoke is known), and tell the person
+ * to run `sand host enable` again (docs/host-agent.md, section 4.5).
+ */
+export async function unknownSteps(parts: { stopAll(): Promise<string[]>; log(line: string): void }): Promise<void> {
+  const stopped = await parts.stopAll().catch((error: unknown) => {
+    parts.log(`the stop of the sandboxes failed: ${error instanceof Error ? error.message : String(error)}`);
+    return [] as string[];
+  });
+  if (stopped.length > 0) parts.log(`stopped the sandboxes ${stopped.join(", ")}`);
+  parts.log('the control plane does not know this computer (for example after a restore of its database). The files stay. Run "sand host enable" again; the agent stops');
+}
+
 /** The agent: the service runs this. Exit code 0 after a revoke (the service does not start it again). */
 async function run(platform: ServicePlatform, context: HostCommandContext, load: () => Promise<HostIroh> = loadHostIroh): Promise<number> {
   const { home, engine, docker } = context;
@@ -231,20 +375,31 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
     return 0;
   }
   let { computer } = known;
+  if (!computer.networkReachAccepted) {
+    log("the network reach of the sandboxes is not accepted; run \"sand host enable\"");
+    console.error('sand: invalid: the network reach of the sandboxes is not accepted; run "sand host enable"');
+    return 0;
+  }
   const facts = { version: VERSION, platform };
   const first = await heartbeat(computer.control, known.token, facts);
   if (first.kind === "revoked") {
-    const ops = new HostOps({
-      engine, computerId: computer.id, images: computer.images, version: VERSION, platform,
-      docker: async () => "ok", connect: async () => null, report: async () => {}, checkRepository: async () => { throw new Error("revoked"); }, log,
-    });
+    const ops = stopOnlyOps(engine, computer, platform, log);
     await revokedSteps({ stopAll: () => ops.stopAll(), retire: () => retireService(servicePlan(platform, serviceTarget(home))), forget: () => forgetComputer(home), log });
     log("the control plane revoked this computer; the agent stops");
+    return 0;
+  }
+  if (first.kind === "unknown") {
+    await unknownSteps({ stopAll: () => stopOnlyOps(engine, computer, platform, log).stopAll(), log });
     return 0;
   }
   if (first.kind === "ok" && first.controlEndpoint && first.controlEndpoint !== computer.controlEndpoint) {
     computer = { ...computer, controlEndpoint: first.controlEndpoint };
     writeComputer(home, computer);
+  }
+  let blocked: string | null = null;
+  if (first.kind === "unauthorized") {
+    log(`the control plane did not take the token (${first.reason}); no operation until a heartbeat succeeds`);
+    blocked = `the control plane did not take the token of this computer at the last heartbeat (${first.reason})`;
   }
   const control = new ControlClient({ url: computer.control, clientId: "" }, { token: known.token });
   const linkOf = async (): Promise<string[]> => {
@@ -255,6 +410,7 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
     engine,
     computerId: computer.id,
     checkRepository: (repo) => control.checkRepository(repo),
+    objectsOf: (sandboxId) => docker.objectsOf(sandboxId),
     log,
     images: computer.images,
     credentials: defaultLocalCredentials(computer.control),
@@ -325,17 +481,28 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
     computerId: () => computer.id,
     controlEndpoint: () => computer.controlEndpoint,
     revoked: revoke,
+    blocked: () => blocked,
     log,
   });
   const timer = setInterval(() => {
-    void heartbeat(computer.control, known.token, facts).then((result) => {
-      if (result.kind === "revoked") void revoke();
-      else if (result.kind === "ok" && result.controlEndpoint && result.controlEndpoint !== computer.controlEndpoint) {
-        computer = { ...computer, controlEndpoint: result.controlEndpoint };
-        writeComputer(home, computer);
-        log(`the control plane has a new host endpoint: ${result.controlEndpoint}`);
-      } else if (result.kind === "failed") log(`the heartbeat failed: ${result.reason}`);
-    });
+    void heartbeat(computer.control, known.token, facts).then((result) =>
+      onHeartbeat(result, computer, {
+        revoke,
+        unknown: async () => {
+          await unknownSteps({ stopAll: () => ops.stopAll(), log });
+          await stop("the agent stops: the control plane does not know this computer");
+        },
+        block: (reason) => {
+          if (blocked && !reason) log("the heartbeat succeeds again; the agent takes operations again");
+          blocked = reason;
+        },
+        endpoint: (id) => {
+          computer = { ...computer, controlEndpoint: id };
+          writeComputer(home, computer);
+          log(`the control plane has a new host endpoint: ${id}`);
+        },
+        log,
+      }));
   }, HEARTBEAT_MS);
   // Windows: `schtasks /End` ends conhost.exe, not the agent (src/host/agent.ts, watchParent).
   const parent = platform === "windows" ? watchParent(process.ppid, () => void stop("the parent process (conhost.exe) ended; the agent stops")) : null;

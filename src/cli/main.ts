@@ -91,7 +91,9 @@ import { gitAccessCommand, isGitAccessCommand } from "./git-access.ts";
 import { chatClient } from "./chat.ts";
 import { LineEditor } from "./line-editor.ts";
 import { CREDENTIALS_REMOVED, defaultLocalCredentials, usage } from "./usage.ts";
-import { hostCommand } from "./host.ts";
+import { agentBroker, hostCommand } from "./host.ts";
+import { readComputer } from "../host/agent.ts";
+import { HOST_PIDS } from "../host/ops.ts";
 
 const USAGE = usage({ version: VERSION, defaultImage: DEFAULT_IMAGE, harnesses: harnessNames() });
 
@@ -202,6 +204,9 @@ export async function main(argv: string[]): Promise<number> {
         feed: { type: "string", multiple: true },
         "no-default-feeds": { type: "boolean", default: false },
         name: { type: "string" },
+        // sand host enable (docs/host-agent.md): the acceptance of the network reach, and the Docker broker.
+        "accept-network-reach": { type: "boolean", default: false },
+        docker: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
         search: { type: "string" },
         version: { type: "boolean", short: "v", default: false },
@@ -659,7 +664,8 @@ export async function main(argv: string[]): Promise<number> {
     }
   }
   const catalog = new Catalog(join(home, "catalog.db"));
-  const docker = new DockerBackend();
+  // The local agent (sand host run): the Docker broker only after `sand host enable --docker` (docs/host-agent.md).
+  const docker = new DockerBackend(command === "host" && positionals[1] === "run" ? { broker: agentBroker(readComputer(home)?.computer), pidsLimit: HOST_PIDS } : {});
   const engine = new Engine({
     catalog,
     backends: [
@@ -676,7 +682,7 @@ export async function main(argv: string[]): Promise<number> {
       const settings = config.control?.url && config.control.clientId
         ? { url: config.control.url, clientId: config.control.clientId, tenantId: config.control.tenantId, scope: config.control.scope }
         : null;
-      return await hostCommand(positionals[1], { home, settings, control, engine, docker, values: { name: values.name, image: values.image, json: values.json } });
+      return await hostCommand(positionals[1], { home, settings, control, engine, docker, values: { name: values.name, image: values.image, json: values.json, acceptNetworkReach: values["accept-network-reach"], docker: values.docker } });
     } catch (error) {
       if (!(error instanceof SandError)) throw error;
       console.error(`sand: ${error.code}: ${error.message}`);

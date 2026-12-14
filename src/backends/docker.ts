@@ -323,6 +323,11 @@ export interface DockerBackendOptions {
   engineSocket?: string;
   /** The time limit of a Docker command that has no limit of its own. Default: DOCKER_COMMAND_TIMEOUT_MS. */
   commandTimeoutMs?: number;
+  /**
+   * `--pids-limit` of each sandbox container that this backend makes. The local agent sets it (docs/host-agent.md,
+   * section 3.3); not in the spec, thus the base image recipe does not change. Default: no limit.
+   */
+  pidsLimit?: number;
 }
 
 interface ProcessResult {
@@ -361,6 +366,7 @@ export class DockerBackend implements Backend {
   private readonly commandTimeoutMs: number;
   private readonly broker: boolean;
   private readonly engineSocket: string;
+  private readonly pidsLimit: number | undefined;
 
   /** Only for a placement with a proxy container. */
   readonly requestRules: RequestRules = {
@@ -374,6 +380,7 @@ export class DockerBackend implements Backend {
     this.commandTimeoutMs = options.commandTimeoutMs ?? DOCKER_COMMAND_TIMEOUT_MS;
     this.broker = options.broker ?? process.env.SAND_DOCKER_BROKER !== "0";
     this.engineSocket = options.engineSocket ?? process.env.SAND_DOCKER_SOCKET ?? "/var/run/docker.sock";
+    this.pidsLimit = options.pidsLimit;
   }
 
   async create(request: CreateRequest): Promise<Placement> {
@@ -468,6 +475,7 @@ export class DockerBackend implements Backend {
         : []),
       ...(spec.limits?.cpus ? ["--cpus", String(spec.limits.cpus)] : []),
       ...(spec.limits?.memoryMb ? ["--memory", `${spec.limits.memoryMb}m`] : []),
+      ...(this.pidsLimit ? ["--pids-limit", String(this.pidsLimit)] : []),
       spec.image,
       ...(broker ? BROKER_SANDBOX_COMMAND : ["tail", "-f", "/dev/null"]),
     ];
@@ -917,6 +925,33 @@ export class DockerBackend implements Backend {
   }
 
   /** The IDs of the containers of the agent of a sandbox (made by its broker). `filters`: more filters of `docker ps`. */
+  /**
+   * The Docker objects of a sandbox ID, with their labels: its two volumes and the containers with its label. The
+   * local agent refuses a create for an ID whose objects it did not make (docs/host-agent.md, section 3.3): `create`
+   * uses volumes that exist, thus a new sandbox would get the workspace of a different sandbox.
+   */
+  async objectsOf(sandboxId: string): Promise<Array<{ name: string; labels: Record<string, string> }>> {
+    const found: Array<{ name: string; labels: Record<string, string> }> = [];
+    const labelsOf = (text: string): Record<string, string> => {
+      try {
+        return (JSON.parse(text) as Record<string, string> | null) ?? {};
+      } catch {
+        return {};
+      }
+    };
+    const volumes = volumeNames(sandboxId);
+    for (const volume of [volumes.workspace, volumes.state]) {
+      const result = await this.run(["volume", "inspect", "--format", "{{json .Labels}}", volume]);
+      if (result.exitCode === 0) found.push({ name: volume, labels: labelsOf(decoder.decode(result.stdout).trim()) });
+    }
+    const ids = decoder.decode(await this.must(["ps", "--all", "--quiet", "--no-trunc", "--filter", `label=${LABEL_SANDBOX}=${sandboxId}`])).split(/\s+/).filter(Boolean);
+    for (const id of ids) {
+      const container = await this.inspectContainer(id);
+      if (container) found.push({ name: (container.Name ?? id).replace(/^\//, ""), labels: container.Config.Labels ?? {} });
+    }
+    return found;
+  }
+
   private async agentContainers(sandboxId: string, filters: string[] = []): Promise<string[]> {
     const output = await this.must(["ps", "--all", "--quiet", "--no-trunc", "--filter", `label=${LABEL_BROKER}=${sandboxId}`, ...filters]);
     return decoder.decode(output).split(/\s+/).filter(Boolean);

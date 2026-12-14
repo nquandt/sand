@@ -16,6 +16,7 @@ import { useAsync } from "@sand/ui-session/lib/hooks.ts";
 import type { BridgeStart, SandboxInfo } from "@sand/client-core/types.ts";
 import type { ApprovalMode } from "@sand/client-core/types.ts";
 import { PageHeader } from "@/components/shell.tsx";
+import { COMPUTER_NETWORK_NOTICE } from "@/components/computers.tsx";
 import { ModelSelect } from "@sand/ui-session/components/model-select.tsx";
 import { ApprovalModeSelect } from "@sand/ui-session/components/approval-mode-select.tsx";
 import { Button } from "@sand/ui-session/components/ui/button.tsx";
@@ -194,7 +195,7 @@ export function NewSessionPage() {
   const hint = isNew
     ? "A new cloud sandbox starts for this chat. This takes about one minute. The chat opens now and shows the progress."
     : computer
-      ? `The local agent of ${computer.name} makes a Docker sandbox for this chat. The chat opens now and shows the progress.`
+      ? `The local agent of ${computer.name} makes a Docker sandbox for this chat. The chat opens now and shows the progress. ${COMPUTER_NETWORK_NOTICE}`
     : sandbox?.chatSessionId
       ? `The prompt goes to the chat of ${sandbox.name}.${sandbox.state === "stopped" || sandbox.state === "idle" ? " The sandbox starts first." : ""}`
       : sandbox

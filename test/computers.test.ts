@@ -4,7 +4,9 @@ import { AesSealer } from "../src/control/seal.ts";
 import { bridgeStartArgv, ControlPlane } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
-import { PING_MS, STATUS_KEEP_MS, type HostDialer, type HostTarget } from "../src/control/computers.ts";
+import { IrohHostDialer, PING_MS, STATUS_KEEP_MS, type HostDialer, type HostTarget } from "../src/control/computers.ts";
+import type { HostTimer } from "../src/host/agent.ts";
+import type { HostConnection, HostIroh } from "../src/host/protocol.ts";
 import { decodeRequest, encodeRequest, endpointOfKey, HostError, signRegistration, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../src/host/protocol.ts";
 import { FakeLink } from "./fake-link.ts";
 import { CLIENT_HEADER, VERSION } from "../src/version.ts";
@@ -183,6 +185,15 @@ describe("computers of the local agent", () => {
     expect((await call("GET", "/v1/computers")).body).toEqual({ available: false, computers: [] });
   });
 
+  test("two registrations of one endpoint at the same time: the unique index gives 409, not 500", async () => {
+    // Both requests pass the check of the live endpoint before either writes (the race).
+    store.liveComputerOfEndpoint = async () => null;
+    expect((await register()).status).toBe(201);
+    const second = await register();
+    expect(second).toMatchObject({ status: 409, body: { error: { code: "conflict", message: expect.stringContaining("revoke it first") } } });
+    expect(await store.listComputers("id-alice")).toHaveLength(1);
+  });
+
   test("the token of a computer is good only on the paths of the agent", async () => {
     const { token, computer } = (await register()).body;
     const hello = await call("POST", "/v1/computers/self/hello", { version: "0.34.1", platform: "windows" }, token);
@@ -201,7 +212,9 @@ describe("computers of the local agent", () => {
     ] as const) {
       expect([method, path, (await call(method, path, method === "GET" ? undefined : {}, token)).status]).toEqual([method, path, 403]);
     }
-    expect((await call("GET", "/v1/computers", undefined, "cpt_not-a-token")).status).toBe(401);
+    // A token of no computer (for example after a restore of the database): a different code, not a revoke.
+    expect(await call("GET", "/v1/computers", undefined, "cpt_not-a-token")).toMatchObject({ status: 401, body: { error: { code: "computer_unknown" } } });
+    expect(await call("POST", "/v1/computers/self/hello", {}, "cpt_not-a-token")).toMatchObject({ status: 401, body: { error: { code: "computer_unknown" } } });
   });
 
   test("a revoke stops the token at once, and tells the agent", async () => {
@@ -210,7 +223,8 @@ describe("computers of the local agent", () => {
     expect(revoked.status).toBe(200);
     expect(revoked.body.computer).toMatchObject({ id: computer.id, revokedAt: now.toISOString(), online: false });
     expect(dialer.calls).toEqual([{ endpoint: AGENT, computer: computer.id, op: "revoked", args: {}, timeoutMs: PING_MS }]);
-    expect((await call("POST", "/v1/computers/self/hello", {}, token)).status).toBe(401);
+    // The agent deletes its files only for this code (docs/host-agent.md, section 4.5).
+    expect(await call("POST", "/v1/computers/self/hello", {}, token)).toMatchObject({ status: 401, body: { error: { code: "computer_revoked" } } });
     expect((await call("GET", "/v1/computers")).body.computers).toEqual([]);
     expect((await audits("computer.revoke"))[0]).toMatchObject({ actor: "user:id-alice", detail: { computerId: computer.id, by: "person" } });
     expect((await audits("computer.op"))[0]).toMatchObject({ detail: { computerId: computer.id, op: "revoked", ok: true } });
@@ -523,5 +537,68 @@ describe("the frames and the registration proof of sand/host/1", () => {
     expect(verifyRegistration(endpoint, "c2", signature)).toBe(false);
     expect(verifyRegistration(endpointOfKey(keyOf(2)), "c1", signature)).toBe(false);
     expect(verifyRegistration(endpoint, "c1", "x")).toBe(false);
+  });
+});
+
+describe("the dial over iroh", () => {
+  /** A clock that fires only when the test says. */
+  const clock = () => {
+    const pending: { ms: number; done: () => void; cancelled: boolean }[] = [];
+    const timer: HostTimer = (ms, done) => {
+      const entry = { ms, done, cancelled: false };
+      pending.push(entry);
+      return { cancel: () => void (entry.cancelled = true) };
+    };
+    return { timer, pending, fire: () => pending.filter((entry) => !entry.cancelled).forEach((entry) => entry.done()) };
+  };
+  /** An iroh library with no network: `connect` gives the connection of the test when it says. */
+  const fakeIroh = (connect: () => Promise<HostConnection>): HostIroh => ({
+    Endpoint: {
+      bind: async () => ({
+        id: () => ({ toString: () => "ee".repeat(32) }),
+        acceptNext: async () => null,
+        online: async () => {},
+        connect,
+        close: async () => {},
+      }),
+    },
+    EndpointAddr: class {} as unknown as HostIroh["EndpointAddr"],
+    EndpointId: { fromString: (value: string) => value },
+  });
+  const connection = (closes: string[]) => ({
+    remoteId: () => ({ toString: () => AGENT }),
+    // The agent never answers.
+    openBi: () => new Promise<never>(() => {}),
+    acceptBi: () => new Promise<never>(() => {}),
+    closed: () => new Promise<string>(() => {}),
+    close: (_code: bigint, reason: number[]) => void closes.push(new TextDecoder().decode(new Uint8Array(reason))),
+  });
+
+  test("a time-out closes the connection to the computer", async () => {
+    const { timer, pending, fire } = clock();
+    const closes: string[] = [];
+    const opened = Promise.withResolvers<void>();
+    const dialer = await IrohHostDialer.start("11".repeat(32), async () => fakeIroh(async () => (opened.resolve(), connection(closes))), timer);
+    const result = dialer.call({ id: "cmp_0123456789abcdef0123", endpoint: AGENT }, "ping", {}, PING_MS).catch((error: unknown) => error);
+    await opened.promise;
+    expect(pending.map((entry) => entry.ms)).toEqual([PING_MS]);
+    fire();
+    expect(await result).toMatchObject({ code: "unavailable", message: "the computer did not answer in 5 s" });
+    expect(closes).toEqual(["timed out"]);
+  });
+
+  test("a connection that opens after the time-out is closed at once", async () => {
+    const { timer, fire } = clock();
+    const closes: string[] = [];
+    const late = Promise.withResolvers<HostConnection>();
+    const dialer = await IrohHostDialer.start("11".repeat(32), async () => fakeIroh(() => late.promise), timer);
+    const result = dialer.call({ id: "cmp_0123456789abcdef0123", endpoint: AGENT }, "ping", {}, PING_MS).catch((error: unknown) => error);
+    fire();
+    expect(await result).toMatchObject({ code: "unavailable" });
+    const settled = Promise.withResolvers<void>();
+    const conn = connection(closes);
+    late.resolve({ ...conn, close: (code, reason) => (conn.close(code, reason), settled.resolve()) });
+    await settled.promise;
+    expect(closes).toEqual(["timed out"]);
   });
 });

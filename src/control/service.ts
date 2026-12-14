@@ -57,7 +57,7 @@ import { EGRESS_GRACE_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS
 import { relayGrantToken } from "./relay-token.ts";
 import type { ComputerRecord, KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
 import { COMPUTER_PLATFORMS, ComputerStatus, CREATE_MS, newComputerId, newComputerToken, OPERATION_MS, PING_MS, type HostDialer } from "./computers.ts";
-import { CHALLENGE_MS, COMPUTER_TOKEN_PREFIX, HostError, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../host/protocol.ts";
+import { CHALLENGE_MS, COMPUTER_REVOKED, COMPUTER_TOKEN_PREFIX, COMPUTER_UNKNOWN, HostError, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../host/protocol.ts";
 import { randomBytes } from "node:crypto";
 import { grantLive } from "./store.ts";
 import { type Backend, type DockerHosts, isSettled, LOCAL_FORWARD_HEADERS, type PlacementState, type RequestRule } from "../contract/backend.ts";
@@ -432,6 +432,12 @@ interface CarrierFacts {
 type ServiceCaller = Extract<Caller, { kind: "service" }>;
 /** App-only service identity for the service-wide event feed; no person or on-behalf-of header is involved. */
 type ServiceFeedCaller = { kind: "service-feed"; service: ServiceApp; expiresAt: number | null };
+
+/** True: a SQLite error of a unique index or key. */
+export function isUniqueViolation(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (typeof code === "string" && code.startsWith("SQLITE_CONSTRAINT")) || (error instanceof Error && /UNIQUE constraint failed/.test(error.message));
+}
 
 class HttpError extends Error {
   constructor(
@@ -3095,8 +3101,11 @@ export class ControlPlane {
    */
   private async computerCaller(token: string, request: Request): Promise<Extract<Caller, { kind: "user" }>> {
     const computer = await this.store.computerByToken(await hashToken(token));
-    const user = computer && !computer.revokedAt ? await this.store.getUser(computer.userId) : null;
-    if (!computer || !user) throw new HttpError(401, "unauthenticated", "the computer token is not valid");
+    // The agent deletes its files only for the code computer_revoked; a 401 with a different code (or of a proxy) does
+    // not stop it (docs/host-agent.md, section 4.5).
+    if (computer?.revokedAt) throw new HttpError(401, COMPUTER_REVOKED, "this computer is revoked");
+    const user = computer ? await this.store.getUser(computer.userId) : null;
+    if (!computer || !user) throw new HttpError(401, COMPUTER_UNKNOWN, "the control plane knows no computer with this token; run \"sand host enable\" on the computer again");
     await this.requireAllowedUser(user.id);
     const parts = new URL(request.url).pathname.split("/").filter(Boolean);
     if (!(await this.computerMay(computer, request.method, parts))) {
@@ -3187,7 +3196,13 @@ export class ControlPlane {
       lastSeenAt: null,
       revokedAt: null,
     };
-    await this.store.putComputer(computer);
+    try {
+      await this.store.putComputer(computer);
+    } catch (error) {
+      // Two registrations of one endpoint at the same time: the unique index of the live endpoints refuses the second.
+      if (isUniqueViolation(error)) throw new HttpError(409, "conflict", "a computer with this endpoint is registered; revoke it first");
+      throw error;
+    }
     await this.audit(caller, "computer.register", { computerId: computer.id, name, platform });
     return json({ computer: this.computerFacts(computer, null), token, controlEndpoint: this.hostDialer.endpoint }, 201);
   }

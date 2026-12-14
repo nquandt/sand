@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Computer } from "@sand/client-core/types.ts";
-import { ComputersContent } from "./src/components/computers.tsx";
+import { COMPUTER_NETWORK_NOTICE, ComputersContent } from "./src/components/computers.tsx";
 
 const now = Date.parse("2026-01-01T12:00:00.000Z");
 const computer = (id: string, name: string, online: boolean, lastSeenAt: string | null): Computer => ({
@@ -35,6 +35,13 @@ describe("Settings computers", () => {
     expect(html).toContain("Run sand update");
     expect(html).toContain("sand host enable&quot;, on old");
     expect(html).not.toContain(">Online<");
+  });
+
+  test("the notice of the network reach of a sandbox on a computer", () => {
+    expect(COMPUTER_NETWORK_NOTICE).toContain("local network");
+    expect(COMPUTER_NETWORK_NOTICE).toContain("host.docker.internal");
+    expect(render({ available: true, computers: [] })).toContain("open network access");
+    expect(render({ available: true, computers: [computer("cmp_00000000000000000001", "desk", true, null)] })).toContain("open network access");
   });
 
   test("with no computer, it tells the CLI command", () => {

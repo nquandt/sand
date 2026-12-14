@@ -11,6 +11,13 @@ import { Button } from "@sand/ui-session/components/ui/button.tsx";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const PLATFORMS: Record<Computer["platform"], string> = { windows: "Windows", darwin: "macOS", linux: "Linux" };
 
+/**
+ * What a sandbox on a computer reaches (docs/host-agent.md, section 8.1). The person accepted it at `sand host enable`;
+ * the web app says it again where a person chooses a computer.
+ */
+export const COMPUTER_NETWORK_NOTICE =
+  "A sandbox on a computer has open network access: the internet, the local network of the computer, and the services on the computer (host.docker.internal).";
+
 export interface ComputersContentProps {
   list: { available: boolean; computers: Computer[] } | undefined;
   error: string | null;
@@ -25,6 +32,7 @@ export function ComputersContent({ list, error, now, busyId, onRevoke }: Compute
   if (!list.available) return <p className="text-[13px] text-muted-foreground">This control plane has no local agent.</p>;
   return (
     <div className="space-y-2">
+      <p className="text-[12px] text-muted-foreground">{COMPUTER_NETWORK_NOTICE}</p>
       {list.computers.length === 0 ? (
         <p className="text-[13px] text-muted-foreground">
           No computer. Run <code className="font-mono">sand host enable</code> on a computer with Docker: the web app can then make sandboxes there.

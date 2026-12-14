@@ -12,12 +12,19 @@ import {
   loadHostIroh,
   MAX_HOST_MESSAGE,
   type HostArgs,
+  type HostConnection,
   type HostEndpoint,
   type HostIroh,
   type HostOp,
   type HostResult,
 } from "../host/protocol.ts";
 import { COMPUTER_TOKEN_PREFIX } from "../host/protocol.ts";
+import type { HostTimer } from "../host/agent.ts";
+
+const realTimer: HostTimer = (ms, done) => {
+  const handle = setTimeout(done, ms);
+  return { cancel: () => clearTimeout(handle) };
+};
 
 /** How long a ping waits. */
 export const PING_MS = 5_000;
@@ -52,46 +59,60 @@ export class IrohHostDialer implements HostDialer {
     private readonly iroh: HostIroh,
     private readonly ep: HostEndpoint,
     readonly endpoint: string,
+    private readonly timer: HostTimer,
   ) {}
 
-  /** Bind the host endpoint with the key that comes from the link key (docs/host-agent.md, section 4.2). */
-  static async start(linkKeyHex: string, load: () => Promise<HostIroh> = loadHostIroh): Promise<IrohHostDialer> {
+  /**
+   * Bind the host endpoint with the key that comes from the link key (docs/host-agent.md, section 4.2). A test gives
+   * its own iroh library and clock.
+   */
+  static async start(linkKeyHex: string, load: () => Promise<HostIroh> = loadHostIroh, timer: HostTimer = realTimer): Promise<IrohHostDialer> {
     const iroh = await load();
     // No ALPN to accept: the control plane only dials.
     const ep = await iroh.Endpoint.bind({ secretKey: [...Buffer.from(hostKey(linkKeyHex), "hex")], alpns: [] });
-    return new IrohHostDialer(iroh, ep, ep.id().toString());
+    return new IrohHostDialer(iroh, ep, ep.id().toString(), timer);
   }
 
   async call<O extends HostOp>(computer: HostTarget, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
     const endpoint = computer.endpoint;
-    const work = async () => {
+    // After the time-out the connection closes: a computer that does not answer keeps no connection (and no stream).
+    let connection: HostConnection | null = null;
+    let expired = false;
+    const work = async (): Promise<HostResult<O>> => {
       const address = new this.iroh.EndpointAddr(this.iroh.EndpointId.fromString(endpoint), null, []);
-      const connection = await this.ep.connect(address, bytesOf(HOST_ALPN));
+      const opened = await this.ep.connect(address, bytesOf(HOST_ALPN));
+      if (expired) {
+        opened.close(0n, bytesOf("timed out"));
+        throw new HostError("unavailable", "the connection opened after the time-out");
+      }
+      connection = opened;
       try {
-        if (connection.remoteId().toString().toLowerCase() !== endpoint) throw new HostError("backend", "the computer has a different endpoint ID");
-        const stream = await connection.openBi();
+        if (opened.remoteId().toString().toLowerCase() !== endpoint) throw new HostError("backend", "the computer has a different endpoint ID");
+        const stream = await opened.openBi();
         await stream.send.writeAll([...encodeRequest(computer.id, op, args)]);
         await stream.send.finish();
         const reply = decodeReply(new Uint8Array(await stream.recv.readToEnd(MAX_HOST_MESSAGE)));
         if (!reply.ok) throw new HostError(reply.error.code, reply.error.message);
         return reply.result as HostResult<O>;
       } finally {
-        connection.close(0n, []);
+        opened.close(0n, []);
       }
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: { cancel(): void } | null = null;
     try {
-      return await Promise.race([
-        work(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new HostError("unavailable", `the computer did not answer in ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
-        }),
-      ]);
+      return await new Promise<HostResult<O>>((resolve, reject) => {
+        deadline = this.timer(timeoutMs, () => {
+          expired = true;
+          (connection as HostConnection | null)?.close(0n, bytesOf("timed out"));
+          reject(new HostError("unavailable", `the computer did not answer in ${Math.round(timeoutMs / 1000)} s`));
+        });
+        work().then(resolve, reject);
+      });
     } catch (error) {
       if (error instanceof HostError) throw error;
       throw new HostError("unavailable", `no connection to the computer: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
     } finally {
-      clearTimeout(timer);
+      (deadline as { cancel(): void } | null)?.cancel();
     }
   }
 
