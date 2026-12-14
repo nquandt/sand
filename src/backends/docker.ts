@@ -97,10 +97,12 @@ const PROXY_SCRIPT = "/usr/local/lib/sand/proxy.ts";
  * Write `proxies.default` (the JSON on stdin; null: remove it) in the Docker config of the user of the sandbox, keeping
  * the other keys. Runs as the user of the sandbox (the file is in its home folder).
  */
+/** The jq program of BUILD_PROXY_SCRIPT: `$p` is the proxies object, or null to remove it. */
+export const BUILD_PROXY_FILTER = "if $p == null then (del(.proxies.default) | if .proxies == {} then del(.proxies) else . end) else .proxies.default = $p end";
 export const BUILD_PROXY_SCRIPT =
   'command -v jq >/dev/null || exit 0; d="${DOCKER_CONFIG:-$HOME/.docker}"; f="$d/config.json"; p=$(cat); ' +
   'mkdir -p "$d" && { [ -s "$f" ] && cat "$f" || echo "{}"; } | ' +
-  "jq --argjson p \"$p\" 'if $p == null then (del(.proxies.default) | if .proxies == {} then del(.proxies) else . end) else .proxies.default = $p end' > \"$f.sand\" " +
+  `jq --argjson p "$p" '${BUILD_PROXY_FILTER}' > "$f.sand" ` +
   '&& mv "$f.sand" "$f" || rm -f "$f.sand"';
 
 /**

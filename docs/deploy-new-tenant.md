@@ -245,7 +245,7 @@ Or `"dockerRelay": true` and `"relayAddressSpace": "10.61.0.0/16"` in the profil
 3. makes, in the region of the sandbox group: the VNet `<prefix>-vnet` (the subnet `sandboxes`, a /24 delegated to
    `Microsoft.App/environments`, with the NSG `<prefix>-sandboxes-nsg`; the subnet `relay`, a /29 delegated to
    `Microsoft.ContainerInstance/containerGroups`), the container group `<prefix>-relay` (1 vCPU, 1 GB, a private IP,
-   port 80, restart policy `OnFailure`) with its pull identity `<prefix>-relay-id`, the custom role "Sand relay operator" (read, start, stop of
+   port 80, restart policy `OnFailure`; it pulls the public image with no credential), the custom role "Sand relay operator" (read, start, stop of
    the container group only) for the control plane, and the VNet connection `<prefix>-relay` of the sandbox group;
 4. sets on the service `SAND_DOCKER_TUNNEL=relay`, `SAND_DOCKER_RELAY_URL`, `SAND_DOCKER_RELAY_ADDRESSES`,
    `SAND_DOCKER_RELAY_TOKEN` (a Key Vault reference), `SAND_DOCKER_RELAY_ID` and `SAND_AZURE_VNET_CONNECTION`.
@@ -842,7 +842,7 @@ Use this list if you remove the deployment. The deletion commands are not in the
 | Federated credential on each blueprint | The script (`--identities`) | `<prefix>-control` |
 | Role of the service on the sandbox group | The script | "Container Apps SandboxGroup Data Owner" |
 | Role of the service on the App key | The script (`--github-app-key`) | "Key Vault Crypto User" on the key |
-| The relay for Docker (`--docker-relay`) | The Bicep file | `<prefix>-vnet`, `<prefix>-sandboxes-nsg`, `<prefix>-relay` (container group and VNet connection of the sandbox group), `<prefix>-relay-id`, the role "Sand relay operator (<prefix>, <resource group>)", the secret `relay-token`, the image `iroh-relay:<version>-<digest>` |
+| The relay for Docker (`--docker-relay`) | The Bicep file | `<prefix>-vnet`, `<prefix>-sandboxes-nsg`, `<prefix>-relay` (container group and VNet connection of the sandbox group), the role "Sand relay operator (<prefix>, <resource group>)", the secret `relay-token`, the image `iroh-relay:<version>-<digest>` |
 | Managed identity, Key Vault, Log Analytics workspace, Container Apps environment, storage account, Container App | The Bicep file | `<prefix>-control-id`, `<prefix>-kv-<unique>`, `<prefix>-logs`, `<prefix>-env`, `<prefix>st<unique>`, `<prefix>-control` |
 | Role assignments of the Bicep file | The Bicep file | On the vault and the storage account |
 | Container image of the service | CI (`deploy-poc.yml`, job `image`) or `--build local` | `sand-control:<version>` (a release tag) or `sand-control:<commit>` in `ghcr.io/<owner>` |

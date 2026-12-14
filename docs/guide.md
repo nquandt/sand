@@ -78,7 +78,7 @@ sand agent fix1
 
 - `--backend azure` makes the sandbox in the cloud. The control plane makes it. You need no cloud account.
 - `--from .` copies the checkout into the sandbox, with the work that is not committed. Ignored files are not copied.
-- `--harness omp` selects the agent program. It is the only value now.
+- `--harness omp` selects the agent program. `omp` is the only harness for a new sandbox.
 - `sand agent` opens the agent session in your terminal.
 
 One step does the same: `sand agent fix1 --new --backend azure --from .` makes the sandbox if it does not exist,

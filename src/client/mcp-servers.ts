@@ -355,12 +355,6 @@ export function secretInSandbox(entry: McpEntry): boolean {
   return false;
 }
 
-export function authLabel(entry: McpEntry): string {
-  if ("gateway" in entry) return "gateway";
-  if ("url" in entry) return entry.auth === "header" ? "key" : (entry.auth ?? "none");
-  return (entry.secretEnv?.length ?? 0) > 0 ? "key" : "none";
-}
-
 /** What a sandbox can reach, for the rendering of `gateway` entries. */
 export interface GatewayAccess {
   /** The address of the control plane in the files of the sandbox (the proxy for a local proxy). Null: none. */

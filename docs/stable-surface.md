@@ -142,7 +142,7 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 - The folder `~/.sand/ssh` (`config`, `known_hosts`, `id_ed25519`) and the SSH host names `sand-<name>`. The `Include` of `~/.sand/ssh/config` is for the engineer to add.
 - The SSH service in the sandbox (`127.0.0.1:2222`, `~/.sand/ssh` in the home folder of the sandbox).
 - The web page of the control plane.
-- The `claude` harness. It is disabled: a new sandbox cannot select it.
+- The `claude` harness. It is disabled: a new sandbox or a new agent cannot select it. A sandbox that has it keeps it.
 - Agent identities: `sand identities`, `GET /v1/identities`, `GET /identity/token`,
   the variable `SAND_IDENTITIES`, and the file `~/.sand/azure.env` in the sandbox (see `docs/agent-identity.md`).
 - Credentials outside the sandbox: the placeholder `outside`, the field `credentialsOutside` of a sandbox record,
