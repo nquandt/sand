@@ -14,9 +14,9 @@ The team can change all other parts with no notice.
 
 | Number | Where it is | When it changes |
 | --- | --- | --- |
-| `sand` version (`0.31.0`) | `package.json`; `sand version`; the header `x-sand-version` of the control plane | Each release. The CLI and the control plane come from one commit. |
+| `sand` version (`0.34.0`) | `package.json`; `sand version`; the header `x-sand-version` of the control plane | Each release. The CLI and the control plane come from one commit. |
 | API number (`1`) | The path prefix `/v1`; `GET /v1/version` | A change that breaks a client gets a new prefix (`/v2`). |
-| Base image recipe (`16`) | The file `/etc/sand-image` in the image; the column `IMAGE` of `sand list` | A change of the image that the CLI or the control plane relies on. |
+| Base image recipe (`40`) | The file `/etc/sand-image` in the image; the column `IMAGE` of `sand list` | A change of the image that the CLI or the control plane relies on. |
 | `config.json` format (`1`) | The key `schema` in the file | A change that an older `sand` cannot read. |
 | Catalog format (`1`) | `PRAGMA user_version` of `catalog.db` | A change that an older `sand` cannot read or write correctly. |
 
@@ -142,7 +142,7 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 - The folder `~/.sand/ssh` (`config`, `known_hosts`, `id_ed25519`) and the SSH host names `sand-<name>`. The `Include` of `~/.sand/ssh/config` is for the engineer to add.
 - The SSH service in the sandbox (`127.0.0.1:2222`, `~/.sand/ssh` in the home folder of the sandbox).
 - The web page of the control plane.
-- The `claude` harness.
+- The `claude` harness. It is disabled: a new sandbox or a new agent cannot select it. A sandbox that has it keeps it.
 - Agent identities: `sand identities`, `GET /v1/identities`, `GET /identity/token`,
   the variable `SAND_IDENTITIES`, and the file `~/.sand/azure.env` in the sandbox (see `docs/agent-identity.md`).
 - Credentials outside the sandbox: the placeholder `outside`, the field `credentialsOutside` of a sandbox record,

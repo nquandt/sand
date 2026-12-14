@@ -90,8 +90,8 @@ service or an agent host) can carry a policy for that sandbox (platform ADR 0013
 `dev.azure.com/<org>/<project>/<repo>`, `<host>/<path>`. Each entry is one repository: no empty entry, no wildcard
 (the patterns of the deployment list have none either), no owner prefix (`github.com/nquandt`), no URL, scheme or
 credential, no key two times (the comparison ignores case and the GitHub host). At most 20
-(`MAX_POLICY_REPOSITORIES`, the `MAX_REPOS` of a session; `src/contract/session.ts:189`). `[]` permits no
-repository. Validation: `sessionPolicyProblem` (`src/contract/session.ts:219`), 400 `invalid`.
+(`MAX_POLICY_REPOSITORIES`, the `MAX_REPOS` of a session; `src/contract/session.ts`). `[]` permits no
+repository. Validation: `sessionPolicyProblem` (`src/contract/session.ts`), 400 `invalid`.
 
 Not set: no limit, as before. The policy only narrows. The repository list of the deployment, the protected
 branches (a push to the default branch is still refused under the prefix rule and the rule of protected branches),
@@ -103,22 +103,22 @@ session shows it as `policy` (null when none).
 **Required for delegated sessions (S7).** A session with a sandbox (`sandbox: { new: {} }` or `sandboxId`) that an
 app-only service (`x-sand-on-behalf-of`) or an agent host makes for a person must carry `policy.git` and
 `policy.repositories` (for `sandboxId`: the policy that the sandbox has) (`needsRunPolicy`,
-`src/control/sessions/api.ts:94`, `:935`). An agent host acting for a person gets `400 policy_required` now. An
+`src/control/sessions/api.ts`). An agent host acting for a person gets `400 policy_required` now. An
 app-only service has a window of one minor release (platform ADR 0015: the old form and the new one for one minor
 release): in 0.32.0 its session without them is made, with the audit record `session.policy_missing` (`caller`,
-`owner`, `sessionId`, `sandboxId`; `src/control/sessions/api.ts:1078`) and the answer header
+`owner`, `sessionId`, `sandboxId`; `src/control/sessions/api.ts`) and the answer header
 `x-sand-deprecation: policy-required-next-minor`; its sandbox then has no repository list (approvals as before).
 The window goes on in 0.33.0, as Orchestra does not send the policy yet; the release that ends it sets
-`APP_RUN_POLICY_REQUIRED` (`src/control/sessions/api.ts:114`) to true: then `400
+`APP_RUN_POLICY_REQUIRED` (`src/control/sessions/api.ts`) to true: then `400
 policy_required`. A person's own session (CLI, web), a delegated token of a service and an agent owner: optional, as
 before.
 
 **Updates only narrow (S7).** `PATCH /v1/sessions/<id>` with `policy` (the whole new policy) replaces the policy of
 the sandbox of the session when it is the same or narrower in each field (`policyWidening`,
-`src/contract/session.ts:257`): no repository added, `git` only down (`push-branch` → `read` → `none`), a
+`src/contract/session.ts`): no repository added, `git` only down (`push-branch` → `read` → `none`), a
 `branchPrefix` only longer, `pullRequest` only down, no feed added, and no field dropped (not there is no limit).
 Else `403 policy_widening`; the store checks it in the transaction that writes it
-(`src/control/sessions/store.ts:857`). A sandbox with no policy takes any policy. A session with no sandbox: 409.
+(`PolicyWideningError`, `src/control/sessions/store.ts`). A sandbox with no policy takes any policy. A session with no sandbox: 409.
 
 **The Git proxy.** It reads the policy of the sandbox before the repository list and before it adds a credential,
 thus a refusal never reaches the Git host:
@@ -134,7 +134,7 @@ thus a refusal never reaches the Git host:
   `<ref>: this sandbox pushes only branches under "<prefix>" ...`. Audit `git.push.refused` with
   `reason: "branch_prefix"`, `refs` and `prefix`.
 - `repositories` (S7) applies after the repository list of the deployment and before the approvals
-  (`proxyDecision`, `src/control/git-access.ts:388`; called at `src/control/service.ts:2236`). A refusal of the list
+  (`proxyDecision`, `src/control/git-access.ts`; called from the Git proxy in `src/control/service.ts`). A refusal of the list
   (`deny`, an agent owner, no key) stays as it is. A key outside `repositories` gets `403`, for read and for write,
   and no approval request: no person is there to approve. Git shows
   `remote: sand: The policy of this run does not include github.com/<owner>/<name>: this sandbox cannot use it.` and
@@ -390,7 +390,7 @@ The deploy script gives `SAND_GITHUB_APP_ID` and `SAND_GITHUB_APP_KEY` from `--g
 
 | Step | Content |
 |---|---|
-| Limits for each sandbox (GIT-3, GIT-5) | Built for a sandbox made by a session: `policy.git: "read"` (R-15, the first check of the Git proxy, `src/control/service.ts:2211-2227`) and `policy.repositories` (S7: `src/contract/session.ts:195`; the proxy check in `proxyDecision`, `src/control/git-access.ts:400-407`, called at `src/control/service.ts:2236`), required for a session that an agent host makes for a person and, after the window of 0.32.0, for one of an app-only service (`src/control/sessions/api.ts:102`, `:935`), narrowing updates only (`src/contract/session.ts:257`). See "The policy of a session". Not built: a list for a sandbox made with `sand new` or `POST /v1/sandboxes` (no session policy), and `sand new` setting it from the repositories of `--from`. |
+| Limits for each sandbox (GIT-3, GIT-5) | Built for a sandbox made by a session: `policy.git: "read"` (R-15, the first check of the Git proxy, `src/control/service.ts`) and `policy.repositories` (S7: `src/contract/session.ts`; the proxy check in `proxyDecision`, `src/control/git-access.ts`), required for a session that an agent host makes for a person and, after the window of 0.32.0, for one of an app-only service (`needsRunPolicy`, `src/control/sessions/api.ts`), narrowing updates only (`policyWidening`, `src/contract/session.ts`). See "The policy of a session". Not built: a list for a sandbox made with `sand new` or `POST /v1/sandboxes` (no session policy), and `sand new` setting it from the repositories of `--from`. |
 | A list for the deployment, and approvals | Built (slices A1 and A2): a list of repositories for all sandboxes of a deployment, and an approval by the owner of the sandbox for a repository outside it. See `repository-approvals.md`. Not built: the card in the session (A3). |
 | Author identity (GIT-4) | `sand new` sets `user.name` and `user.email` in the sandbox from the GitHub account of the engineer. |
 | Azure DevOps (GIT-1, M2) | Slice 1 is built (preview): `sand login azure-devops`, the proxy and the gitconfig for all ADO URL forms. See `azure-devops-design.md` for the design and the next slices. |

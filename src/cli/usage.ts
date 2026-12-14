@@ -112,6 +112,8 @@ Usage:
                                            control plane keeps the login.
                                            With no provider: show the logins.
   sand logout <provider>                   Remove the login from the control plane.
+  sand control [status]                    Show the control plane, your sign-in and your
+                                           logins (the same as sand login with no provider).
   sand feeds [<sandbox>]                   The package feeds of the control plane (no sandbox),
                                            or the feeds of a sandbox: each route, the credential
                                            kind (never a value) and the egress hosts.
@@ -128,11 +130,14 @@ Usage:
   sand deny <request ID>                   Refuse it (the sandbox cannot ask again for 24 h).
   sand grants [<sandbox>] [--json]         Show the live Git grants of your sandboxes.
   sand revoke <grant ID>                   End a Git grant at the next Git request.
-  sand services [list] [--json]          List configured service grants.
-  sand services grant <name|appId>       Let an app-only service act for you.
-  sand services revoke <name|appId>      Stop a service acting for you at once.
-  sand sessions [list] [--archived]        (Preview.) Show your sessions: chat sessions, captured
+  sand services [list] [--json]            List configured service grants.
+  sand services grant <name|appId>         Let an app-only service act for you.
+  sand services revoke <name|appId>        Stop a service acting for you at once.
+  sand sessions [list] [--archived] [--limit <n>]
+                                           (Preview.) Show your sessions: chat sessions, captured
                                            sessions, and one terminal session for each sandbox.
+                                           --limit: at most n sessions (for show: n items; for
+                                           search: n hits).
   sand sessions show <id>                  (Preview.) Show one session and its transcript.
   sand chat <name> [--prompt <text>] [--questions parent|human|off] [--json]
                                            (Preview.) Open the chat session of the sandbox in the
@@ -156,7 +161,8 @@ Usage:
   sand profile [list|show [<name>]]        List the profiles, or show one.
   sand profile use <name> | --off          Set or clear the default profile of sand new.
   sand profile set|unset <name> <key> [<value>]
-                                           key: backend, image, harness, env.<VAR>.
+                                           key: backend, image, harness, env.<VAR>, feeds
+                                           (deprecated since 0.25.0; comma-separated names).
   sand profile mcp add|rm <name> <server> [<JSON entry>]
                                            Add or remove an MCP server of a profile.
   sand profile rm <name>                   Remove a profile.
@@ -212,7 +218,8 @@ Usage:
                                            has is refused: give the ID.
   sand events <name>
   sand reconcile
-  sand image build                         Build the base image (${defaultImage}).
+  sand image build [--image <image>]       Build the base image (${defaultImage}).
+                                           --image: a different tag for the image.
   sand --version, -v                       Print the version of sand.
   sand version                             Show the versions of sand, the control plane,
                                            and the base image.
@@ -275,5 +282,7 @@ Environment:
   SAND_AZURE_REGION
                  Where the azure backend makes sandboxes. They have priority
                  over "azure" in config.json.
+  SAND_DOCKER    The Docker client program. Default: docker
+  SAND_DEBUG     "1": print the stack trace of an error that stops sand.
 `;
 }

@@ -78,7 +78,7 @@ sand agent fix1
 
 - `--backend azure` makes the sandbox in the cloud. The control plane makes it. You need no cloud account.
 - `--from .` copies the checkout into the sandbox, with the work that is not committed. Ignored files are not copied.
-- `--harness omp` selects the agent program. The other value is `claude`.
+- `--harness omp` selects the agent program. `omp` is the only harness for a new sandbox.
 - `sand agent` opens the agent session in your terminal.
 
 One step does the same: `sand agent fix1 --new --backend azure --from .` makes the sandbox if it does not exist,
@@ -89,7 +89,6 @@ want to set up before you connect.
 
 For omp, `sand agent` is the same as `sand chat` (preview). The control plane tracks the chat session of the sandbox, and the web chat shows the same session. Type a prompt and press Enter. Type `/help` for the commands. Type `/quit` to disconnect. The agent continues in the sandbox.
 
-For `claude`, `sand agent` opens the terminal UI of Claude Code. Press Ctrl-\ to disconnect. The agent continues in the sandbox. Run `sand agent fix1` again to connect.
 You can also open the agent session on the page of the control plane, for example on a telephone.
 
 With no `--backend`, `sand` makes the sandbox in Docker on your computer.
