@@ -5,7 +5,7 @@ import { bridgeStartArgv, ControlPlane } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
 import { PING_MS, STATUS_KEEP_MS, type HostDialer, type HostTarget } from "../src/control/computers.ts";
-import { endpointOfKey, HostError, signRegistration, type HostArgs, type HostOp, type HostResult } from "../src/host/protocol.ts";
+import { decodeRequest, encodeRequest, endpointOfKey, HostError, signRegistration, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../src/host/protocol.ts";
 import { FakeLink } from "./fake-link.ts";
 import { CLIENT_HEADER, VERSION } from "../src/version.ts";
 
@@ -491,5 +491,23 @@ describe("computers of the local agent", () => {
       expect((await create()).body.error.message).toContain("revoked");
       expect(dialer.ops()).toEqual(["revoked"]);
     });
+  });
+});
+
+describe("the frames and the registration proof of sand/host/1", () => {
+  test("a request names the computer; a request with no computer or a wrong one is refused", () => {
+    const id = "cmp_0123456789abcdef0123";
+    expect(decodeRequest(encodeRequest(id, "ping", {}))).toEqual({ computer: id, op: "ping", args: {} });
+    expect(() => decodeRequest(new TextEncoder().encode(JSON.stringify({ v: 1, op: "ping", args: {} })))).toThrow(HostError);
+    expect(() => decodeRequest(new TextEncoder().encode(JSON.stringify({ v: 1, computer: "x", op: "ping", args: {} })))).toThrow(HostError);
+  });
+
+  test("only the key of the endpoint signs its registration", () => {
+    const endpoint = endpointOfKey(AGENT_KEY);
+    const signature = signRegistration(AGENT_KEY, "c1", endpoint);
+    expect(verifyRegistration(endpoint, "c1", signature)).toBe(true);
+    expect(verifyRegistration(endpoint, "c2", signature)).toBe(false);
+    expect(verifyRegistration(endpointOfKey(keyOf(2)), "c1", signature)).toBe(false);
+    expect(verifyRegistration(endpoint, "c1", "x")).toBe(false);
   });
 });
