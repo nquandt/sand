@@ -14,10 +14,19 @@
  * stays a reader. Run only one instance that can write for each revision:
  * two such instances that get writes would move the role all the time.
  *
+ * The handover record (as `lease.handoff.json` of sqliteless): at the gate, the writer writes its epoch number into
+ * the database as its last write (`handoff_position`). After a good last sync, it records the same number next to the
+ * lease. The next writer restores, and becomes the writer only if the restored file has that number or a higher one.
+ * Thus a restore that is behind the last good handover never serves as the writer. A crash and a failed last sync
+ * record nothing: then the check is against the record of the handover before (the "last second" of a crash can go).
+ *
  * This file has the sequence only. It does not know Azure or Litestream: the
  * `Lock` and the `Replica` do that work (see `azure.ts`). Thus a test can run
  * the sequence with substitutes, and a different service can use it.
  */
+
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 
 /** A request cannot get a database now. The caller must try again. HTTP: 503 with `Retry-After`. */
 /**
@@ -46,6 +55,13 @@ export class LeaseLost extends Error {
 
 /** The write lock. The instance that holds the lease is the writer. */
 export interface Lock {
+  /**
+   * The handover record: the epoch of the last writer that synced all its writes before it released the lease. Null:
+   * no record. Optional: a lock without it has no record, and the next writer does no check.
+   */
+  handover?(): Promise<number | null>;
+  /** Write the handover record. Only the holder can do this. 0 removes the record. */
+  recordHandover?(epoch: number): Promise<void>;
   /** Try to get the lease. False: a different process holds it. */
   acquire(seconds: number): Promise<boolean>;
   /** Extend the lease. Throw `LeaseLost` if it is gone; a different error means "not known". */
@@ -109,7 +125,45 @@ export interface HandoffOptions<D> {
    * refuse each write, and reads must continue. Default: `closeSqliteGate`.
    */
   closeGate?: (db: D) => boolean;
+  /**
+   * The handover mark in the database: its last write before the gate, and the check after the restore. Default:
+   * `sqliteHandoverMark`. Null: no mark, no record and no check.
+   */
+  handoverMark?: HandoverMark<D> | null;
+  /**
+   * The operator escape: accept a restored copy that is behind the handover record of this epoch, for one start. The
+   * writer then removes the record. A different record is not accepted. Sand: the variable SAND_DB_ACCEPT_BEHIND.
+   */
+  acceptBehind?: number;
+  /** The longest wait before the next restore after a refusal (`BehindHandover`); it doubles from `retryMs`. Default 60 000. */
+  behindMaxMs?: number;
   log?: (message: string) => void;
+}
+
+/** The handover mark: the epoch of the writer, written in the database as its last write. */
+export interface HandoverMark<D> {
+  /**
+   * Write `epoch` as the last write of the writer, immediately before the gate closes (in the same turn of the event
+   * loop). "busy": a write transaction runs, try again. "skipped": this database has no mark (do not record).
+   */
+  write(db: D, epoch: number): "written" | "busy" | "skipped";
+  /** The mark in the restored file at `path`. Null: there is no file. 0: a file with no mark. */
+  read(path: string): number | null;
+}
+
+/** The restored copy is behind the handover record. The instance does not become the writer. */
+export class BehindHandover extends Error {
+  constructor(
+    readonly restored: number | null,
+    readonly recorded: number,
+  ) {
+    super(
+      `the restored copy is behind the handover record: ${restored === null ? "the blob store has no copy" : `its handover mark is ${restored}`}, ` +
+        `the record is ${recorded}. This instance does not become the writer, and tries the restore again. ` +
+        `To accept the older copy for one start, set acceptBehind to ${recorded} (Sand: SAND_DB_ACCEPT_BEHIND=${recorded})`,
+    );
+    this.name = "BehindHandover";
+  }
 }
 
 /** The part of a bun:sqlite `Database` that the default write gate uses. */
@@ -131,6 +185,36 @@ export function closeSqliteGate(db: unknown): boolean {
   sqlite.exec("PRAGMA query_only = ON");
   return true;
 }
+
+/** The table of the handover mark. One row. Additive: a database of an older version gets it at its first handover. */
+const MARK_TABLE = "handoff_position";
+
+/**
+ * The default handover mark, for a bun:sqlite database. A database that is not SQLite has no mark. The library writes
+ * the mark with the write gate, thus a later write in the same turn is not possible.
+ */
+export const sqliteHandoverMark: HandoverMark<unknown> = {
+  write(db, epoch) {
+    const sqlite = db as Partial<SqliteLike>;
+    if (typeof sqlite.exec !== "function" || typeof sqlite.inTransaction !== "boolean") return "skipped";
+    if (sqlite.inTransaction) return "busy";
+    if (!Number.isSafeInteger(epoch) || epoch < 1) return "skipped";
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${MARK_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL)`);
+    sqlite.exec(`INSERT INTO ${MARK_TABLE} (id, epoch) VALUES (1, ${epoch}) ON CONFLICT (id) DO UPDATE SET epoch = excluded.epoch`);
+    return "written";
+  },
+  read(path) {
+    if (!existsSync(path)) return null;
+    const db = new Database(path, { readonly: true });
+    try {
+      const table = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(MARK_TABLE);
+      if (!table) return 0;
+      return db.query<{ epoch: number }, []>(`SELECT epoch FROM ${MARK_TABLE} WHERE id = 1`).get()?.epoch ?? 0;
+    } finally {
+      db.close();
+    }
+  },
+};
 
 /** The time between two tries to close the write gate. */
 const GATE_RETRY_MS = 10;
@@ -160,6 +244,11 @@ export class Handoff<D extends Closable> {
   private wake: (() => void) | null = null;
   private readonly writerListeners = new Set<() => void>();
   private currentEpoch = 0;
+  /** The refusals (`BehindHandover`) in a row: the wait before the next restore doubles with each. */
+  private behindTries = 0;
+  private readonly behindMaxMs: number;
+  /** The gate wrote the handover mark of this epoch: the record can follow a good last sync. */
+  private marked = false;
 
   private readonly leaseSeconds: number;
   private readonly renewMs: number;
@@ -174,6 +263,7 @@ export class Handoff<D extends Closable> {
     this.retryMs = options.retryMs ?? 1_000;
     this.holdMs = options.holdMs ?? 5_000;
     this.checkMs = options.checkMs ?? 1_000;
+    this.behindMaxMs = options.behindMaxMs ?? 60_000;
     this.log = options.log ?? ((message) => console.log(`handoff: ${message}`));
   }
 
@@ -260,6 +350,7 @@ export class Handoff<D extends Closable> {
     const replication = this.replication;
     this.replication = null;
     if (!(await this.lastSync(replication))) return;
+    await this.recordHandover();
     await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
     this.log("released the lease");
   }
@@ -300,6 +391,7 @@ export class Handoff<D extends Closable> {
       this.writer?.close();
       this.writer = null;
       if (synced) {
+        await this.recordHandover();
         await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
         this.log("released the lease");
       }
@@ -319,13 +411,57 @@ export class Handoff<D extends Closable> {
     const db = this.writer;
     if (!db) return;
     const close = this.options.closeGate ?? closeSqliteGate;
+    const mark = this.options.handoverMark === undefined ? sqliteHandoverMark : this.options.handoverMark;
+    this.marked = false;
     let waited = false;
-    while (!close(db)) {
+    for (;;) {
+      // The mark and the gate are in the same turn of the event loop: no write can come between them.
+      let state: "written" | "busy" | "skipped" = "skipped";
+      try {
+        state = mark ? mark.write(db, this.currentEpoch) : "skipped";
+      } catch (error) {
+        this.log(`the write of the handover mark failed: ${error}; this handover records nothing`);
+      }
+      if (state !== "busy" && close(db)) {
+        this.marked = state === "written";
+        break;
+      }
       if (!waited) this.log("the write gate waits for a write transaction to end");
       waited = true;
       await new Promise((resolve) => setTimeout(resolve, GATE_RETRY_MS));
     }
-    this.log("the write gate is closed");
+    this.log(this.marked ? `the write gate is closed, handover mark ${this.currentEpoch}` : "the write gate is closed");
+  }
+
+  /** After a good last sync: record the handover mark next to the lease, for the next writer. */
+  private async recordHandover(): Promise<void> {
+    const { lock } = this.options;
+    if (!this.marked || !lock.recordHandover) return;
+    this.marked = false;
+    try {
+      await lock.recordHandover(this.currentEpoch);
+      this.log(`recorded the handover at mark ${this.currentEpoch}`);
+    } catch (error) {
+      this.log(`the record of the handover failed: ${error}; the next writer checks against the record before`);
+    }
+  }
+
+  /**
+   * After the restore, before the first write: the restored file must have the handover mark of the record, or a
+   * higher one. Else throw `BehindHandover` (the escape `acceptBehind` accepts it and removes the record).
+   */
+  private async checkHandover(recorded: number | null): Promise<void> {
+    const mark = this.options.handoverMark === undefined ? sqliteHandoverMark : this.options.handoverMark;
+    if (recorded === null || recorded <= 0 || !mark) return;
+    const restored = mark.read(this.options.path);
+    if (restored !== null && restored >= recorded) {
+      this.log(`the restored copy has handover mark ${restored}, the record is ${recorded}`);
+      return;
+    }
+    const behind = new BehindHandover(restored, recorded);
+    if (this.options.acceptBehind !== recorded) throw behind;
+    this.log(`${behind.message}. The operator accepts the older copy (acceptBehind ${recorded}): the record is removed`);
+    await this.options.lock.recordHandover?.(0);
   }
 
   /**
@@ -389,6 +525,7 @@ export class Handoff<D extends Closable> {
         } else if (await this.options.lock.acquire(this.leaseSeconds)) {
           this.contended = false;
           await this.promote();
+          this.behindTries = 0;
           continue;
         } else {
           this.contended = true;
@@ -398,6 +535,13 @@ export class Handoff<D extends Closable> {
         }
       } catch (error) {
         this.log(`${error}`);
+        if (error instanceof BehindHandover) {
+          // The restore gives the same copy until a new handover or the operator: wait longer each time.
+          const wait = Math.min(this.retryMs * 2 ** ++this.behindTries, this.behindMaxMs);
+          this.log(`the next restore after a refusal is in ${wait} ms`);
+          await this.sleep(wait);
+          continue;
+        }
       }
       await this.sleep(this.retryMs);
     }
@@ -411,8 +555,10 @@ export class Handoff<D extends Closable> {
     try {
       this.currentEpoch = await lock.nextEpoch();
       this.requestMark = await lock.requests();
+      const recorded = (await lock.handover?.()) ?? null;
       await replica.restore(path);
       if (this.state === "stopped" || !this.renewTimer) throw new LeaseLost("the lease ended during the restore");
+      await this.checkHandover(recorded);
       this.writer = this.options.openWriter(path);
       const replication = replica.replicate(path);
       this.replication = replication;

@@ -68,6 +68,9 @@ const DRAIN_MS = 18_000;
  *   - LITESTREAM_REPLICA_URL: "abs://<account>@<container>/<path>", for the readers.
  *   - SAND_REPLICA_SYNC_INTERVAL: the time between two syncs (default "1s").
  *   - SAND_DB_ROLE: "reader" makes a copy that never writes (default "writer").
+ *   - SAND_DB_ACCEPT_BEHIND: the operator escape for one start. A copy does not become the writer when the restored
+ *     file is behind the handover record; the log gives the number. This variable with that number accepts the older
+ *     copy one time (docs/control-plane.md, "The handover record"). Remove it after the start.
  *   - SAND_REPLICA_ENDPOINT and LITESTREAM_AZURE_ACCOUNT_KEY: for the Azurite emulator only.
  * - SAND_DB_HOST, SAND_DB_PORT, SAND_DB_USER, SAND_DB_PASSWORD, SAND_DB_NAME, SAND_DB_TLS: removed with the PostgreSQL store.
  *   The service refuses to start if one of them is set, so that a PostgreSQL deployment does not start on an empty SQLite file.
@@ -143,6 +146,17 @@ function need(name: string): string {
   return value;
 }
 
+/** SAND_DB_ACCEPT_BEHIND: the handover record to accept, a positive integer. A different value stops the start. */
+export function acceptBehind(value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  const epoch = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(epoch) || epoch < 1) {
+    throw new Error(`SAND_DB_ACCEPT_BEHIND must be the number of the handover record in the log, not "${value}"`);
+  }
+  console.warn(`control plane: SAND_DB_ACCEPT_BEHIND=${epoch}: a restored copy behind the handover record ${epoch} is accepted; remove the variable after this start`);
+  return epoch;
+}
+
 interface Opened {
   store: Store;
   /** The session store, in the main database. Handoff replicas install it only after writer promotion. */
@@ -180,6 +194,7 @@ async function openStore(): Promise<Opened> {
     // Only the writer runs this, thus only one process makes or changes the tables.
     openWriter: openDatabase,
     mode: process.env.SAND_DB_ROLE === "reader" ? "reader" : "writer",
+    acceptBehind: acceptBehind(process.env.SAND_DB_ACCEPT_BEHIND),
   });
   await handoff.start();
   const source: DatabaseSource = { read: () => handoff.read(), write: () => handoff.write() };
