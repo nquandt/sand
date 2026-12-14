@@ -7,7 +7,8 @@ import { LeaseLost, type Lock, type Replica, type Replication } from "./handoff.
 /**
  * The Azure parts of the handoff library:
  * - the lock is a lease on the blob `<path>/leader.lock`; a request for the
- *   lease is a write to the blob `<path>/leader.wanted`;
+ *   lease is a write to the blob `<path>/leader.wanted`; the metadata of the
+ *   lock blob has the epoch and the handover record (`handover`);
  * - the replica is Litestream on Azure Blob Storage (`abs`).
  *
  * In Azure, the managed identity of the container signs in: there are no
@@ -130,10 +131,27 @@ export class BlobLock implements Lock {
     const blob = await this.client();
     if (!this.lease) throw new LeaseLost("this instance has no lease");
     const conditions = { leaseId: this.lease.leaseId };
-    const before = Number((await blob.getProperties({ conditions })).metadata?.epoch ?? 0);
+    const metadata = (await blob.getProperties({ conditions })).metadata ?? {};
+    const before = Number(metadata.epoch ?? 0);
     const epoch = (Number.isFinite(before) ? before : 0) + 1;
-    await blob.setMetadata({ epoch: String(epoch), holder: hostname(), since: new Date().toISOString() }, { conditions });
+    // Keep the handover record: the metadata is replaced as one.
+    await blob.setMetadata({ ...metadata, epoch: String(epoch), holder: hostname(), since: new Date().toISOString() }, { conditions });
     return epoch;
+  }
+
+  async handover(): Promise<number | null> {
+    const blob = await this.client();
+    const value = (await blob.getProperties()).metadata?.handover;
+    const epoch = Number(value);
+    return value && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : null;
+  }
+
+  async recordHandover(epoch: number): Promise<void> {
+    const blob = await this.client();
+    if (!this.lease) throw new LeaseLost("this instance has no lease");
+    const conditions = { leaseId: this.lease.leaseId };
+    const { handover: _, ...metadata } = (await blob.getProperties({ conditions })).metadata ?? {};
+    await blob.setMetadata(epoch > 0 ? { ...metadata, handover: String(epoch) } : metadata, { conditions });
   }
 }
 

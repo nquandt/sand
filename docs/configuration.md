@@ -126,6 +126,7 @@ The credentials mode of a Docker sandbox has no option: it follows the control p
 | `SAND_SEAL_KEY` | Encrypts stored provider logins. 32 bytes, base64. secret: from the Key Vault. | Required | None. | [Control plane](control-plane.md) |
 | `SAND_DB` | Sets the SQLite file path. | Optional; required with `SAND_REPLICA_ACCOUNT`. | In-memory database. | [Control plane](control-plane.md) |
 | `SAND_DB_HOST`, `SAND_DB_PORT`, `SAND_DB_USER`, `SAND_DB_PASSWORD`, `SAND_DB_NAME`, `SAND_DB_TLS` | Removed with the PostgreSQL store. The service refuses to start if one of them is set ("PostgreSQL is no longer supported; Sand uses SQLite with Litestream."). | Must be unset. | Unset. | [Upgrade](upgrade.md) |
+| `SAND_DB_ACCEPT_BEHIND` | Accepts, for one start, a restored SQLite copy that is behind the handover record with this number (the number is in the log line `BehindHandover`). Remove it after the start. | Optional, with replication; a positive integer, else no start. | Unset; a copy behind the record does not become the writer. | [Control plane](control-plane.md) |
 | `SAND_DB_ROLE` | Sets the SQLite replica role to `reader` or `writer`. | Optional, with replication. | `writer` | [Control plane](control-plane.md) |
 | `SAND_REPLICA_ACCOUNT` | Enables SQLite replication to Blob Storage. | Optional; needs `SAND_DB`. | Unset; no replication. | [Control plane](control-plane.md) |
 | `SAND_REPLICA_CONTAINER` | Sets the replica container. | Optional, with replication. | `sqlite` | [Control plane](control-plane.md) |

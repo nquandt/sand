@@ -221,7 +221,7 @@ The life of one copy of the service:
 
 1. It starts as a reader. If Blob Storage has a copy of the database, the service opens it directly with the Litestream VFS extension. `/ready` reports the handoff role, epoch, and `sessionStoreReady`. A writer is ready only after its session tables open; a reader with an available copy remains ready for other read paths. `/healthz` stays HTTP 200 for startup/liveness and reports the session-store state.
 2. It tries to get the lease (30 seconds) one time each second. Session tables are opened only after writer promotion; until then the session, search, person stream, service event feed, bridge, and GitHub paths return 503 with `Retry-After`. A transient store-open failure retries with exponential backoff from 1 to 30 seconds. While it does not have the lease, a write waits for a maximum of 5 seconds. Then the write gets the status 503 with `Retry-After`. The `sand` CLI tries again.
-3. With the lease, it increases the epoch number in the metadata of the lock blob, restores the latest database to its local disk (`/data`, an `EmptyDir` volume), opens it, and starts `litestream replicate` as a child process. Only the writer makes or changes the tables.
+3. With the lease, it increases the epoch number in the metadata of the lock blob, restores the latest database to its local disk (`/data`, an `EmptyDir` volume), checks the restored file against the handover record (see "The handover record"), opens it, and starts `litestream replicate` as a child process. Only the writer makes or changes the tables.
 4. It renews the lease each 10 seconds. If the lease is lost, it stops Litestream immediately with no sync, closes the file, and becomes a reader again.
 5. Each second, the writer looks for a request from a different copy (the blob `control/leader.wanted`). If there is one, the writer closes its write gate, does a last sync, releases the lease, and stays a reader. It does not ask for the role again.
 6. On SIGTERM it refuses writes, closes its write gate, stops Litestream (Litestream does a last sync), releases the lease, completes the requests in progress, and exits.
@@ -230,7 +230,27 @@ Thus a rollout loses no write: the old revision syncs before it releases, and th
 
 **The write gate.** Before the last sync, the writer waits until no write transaction is open on its database, then sets `PRAGMA query_only = ON`. After that, each write and each `BEGIN IMMEDIATE` on that connection fails at once, and reads continue. Thus no write can commit after the last sync. A request that got the writer database just before the gate and runs its statement after it gets `SQLITE_READONLY` from SQLite; the control plane answers it as a write during a handoff, with 503 and `Retry-After`. A transaction of the session store holds the database across `await`, thus without the gate its commit could come after the last sync and be lost. The gate does not use a SQLite lock on a second connection (as sqliteless does with a child process): in one Bun process a write would then wait for `busy_timeout` and stop the event loop. The option `closeGate` of the library changes the gate.
 
-**A last sync that fails.** If the last sync fails (Litestream stops with an error), the writer does not release the lease and logs `the last sync failed ... does not release the lease`. The lease ends after its time (30 seconds) with no renewals, as after a crash. Then the next copy restores the last good sync. The writes after it are only on the disk of the old copy: they are lost, as in a crash. The library does not record the position of the last sync, thus the next writer cannot see the loss.
+**A last sync that fails.** If the last sync fails (Litestream stops with an error), the writer does not release the lease and logs `the last sync failed ... does not release the lease`. The lease ends after its time (30 seconds) with no renewals, as after a crash. Then the next copy restores the last good sync. The writes after it are only on the disk of the old copy: they are lost, as in a crash. The old copy records no handover (see "The handover record"), thus the next writer cannot see this loss.
+
+**The handover record.** This is the "recorded handover position" of sqliteless (`lease.handoff.json`). Sand does not use the position (TXID) of Litestream: Litestream 0.5.18 runs as a child process, and Sand would have to read the TXID from its log lines or its internal files, which are not a stable interface. Thus the position is a value that Sand writes in the database itself, and a SQL read of the restored file checks it:
+
+1. When the writer closes its write gate, its last write (in the same turn of the event loop as the gate) is its epoch number in the table `handoff_position` (one row).
+2. Only after a good last sync, the writer records the same number in the metadata `handover` of the lock blob, then releases the lease. The record write uses the lease ID: only the holder can write it.
+3. The next writer reads the record, restores, and reads the mark in the restored file before it opens the file for writes. Litestream restores the transactions in order, thus a file with the mark has each write before the gate. If the mark is equal to or higher than the record, the copy becomes the writer.
+4. If the mark is lower than the record, or the blob store has no copy while a record exists, the copy does not become the writer. It logs `BehindHandover: the restored copy is behind the handover record ...` with the number, releases the lease, stays a reader (writes get 503), and tries again one time each second (the same loop as for a different restore error).
+
+| Case | Record | Result |
+|---|---|---|
+| Rollout, scale to zero, request for the role | The new epoch, after the last sync. | The next writer starts if its restore has the mark. |
+| The restore is behind the last good handover, or the blob store is empty | Unchanged. | Refused: no writer until a restore has the mark, or until the escape. |
+| The last sync fails | Nothing new: the record of the handover before stays. | The next writer starts if its restore has that older mark. The lost writes are not detected. |
+| Crash of the writer | Nothing new. | As for a failed last sync: the writes after the last sync are lost and not detected. |
+| First start, or an existing deployment (no record) | None. | No check. The first good handover adds the table and the record. |
+| A version before this one gets the lease | Removed (it writes the metadata of the lock blob as one). | No check until the next good handover of this version. |
+
+The check finds a restore that is older than the last good handover: for example a wrong or empty blob folder, missing files, or a copy from before the handover. It does not find the writes that a crash or a failed last sync loses after the last good handover: no record tells the next writer about them.
+
+**The escape.** A refused restore is an outage. If the operator accepts the older copy (the data after the last good handover is then lost), set `SAND_DB_ACCEPT_BEHIND` to the number in the log, for example `SAND_DB_ACCEPT_BEHIND=12`, and start a new revision. A copy accepts only a record with that number: it logs `The operator accepts the older copy`, removes the record, and becomes the writer. Its next good handover records again. Remove the variable after this start. A value that is not a positive integer stops the start. The option `acceptBehind` of the library does the same; the option `handoverMark` changes the mark (null: no mark, no record and no check).
 
 **Why a copy asks for the role.** Container Apps moves the traffic to a new revision when the revision is ready. It stops the old revision later: a test on Azure measured 27 seconds. In that time the old revision has the lease and the new revision has the writes. Thus a copy that gets a write, and is not the writer, writes the blob `leader.wanted`. The traffic shows where the writer must be.
 
@@ -240,7 +260,8 @@ CAUTION: Keep the maximum of the copies that can write at 1. Two such copies tha
 |---|---|---|
 | Rollout | The new revision reads at once. Its first write asks the old revision for the role, and waits. | None. |
 | Crash of the writer | The lease ends after a maximum of 30 seconds. Then the next copy restores and writes. | The writes after the last sync. |
-| The last sync fails | The old copy keeps the lease until it ends (a maximum of 30 seconds), and logs the error. Then the next copy restores and writes. | The writes after the last good sync. |
+| The last sync fails | The old copy keeps the lease until it ends (a maximum of 30 seconds), logs the error, and records no handover. Then the next copy restores and writes. | The writes after the last good sync. |
+| The restore is behind the handover record | The copy does not become the writer, and tries the restore again each second. Writes get 503 until a restore has the mark, or until the operator sets `SAND_DB_ACCEPT_BEHIND`. | None, until the operator accepts the older copy. |
 | Scale to zero | The last copy syncs and releases the lease. | None. |
 | Start from zero | The copy gets the lease at once and restores. | None. |
 
