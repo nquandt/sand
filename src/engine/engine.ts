@@ -51,16 +51,24 @@ export class Engine {
     this.rollbackHours = options.rollbackHours ?? 168;
   }
 
-  async create(input: SandboxSpec): Promise<SandboxRecord> {
+  /**
+   * Make a sandbox. `options.id`: the ID that the sandbox gets (the local agent, docs/host-agent.md: the control plane
+   * chose it). Not there: a new ID.
+   */
+  async create(input: SandboxSpec, options: { id?: string } = {}): Promise<SandboxRecord> {
     // Deprecated (0.20.0): the project is the plain label "project". Sand gives it no meaning.
     const { project, ...rest } = input;
     const spec: SandboxSpec = project && input.labels?.project === undefined ? { ...rest, labels: { ...input.labels, project } } : rest;
     validateSpec(spec);
+    if (options.id !== undefined) {
+      if (!/^sbx_[0-9a-f]{20}$/.test(options.id)) throw new SandError("invalid", `"${options.id}" is not a sandbox ID`);
+      if (this.catalog.get(options.id)) throw new SandError("conflict", `a sandbox with the ID ${options.id} exists`);
+    }
     const backend = this.backend(spec.backend);
     // A name is not unique (0.20.0): the ID is the identity, and a name selects the newest sandbox (`resolve`).
     const time = this.now().toISOString();
     const record: SandboxRecord = {
-      id: newSandboxId(),
+      id: options.id ?? newSandboxId(),
       name: spec.name,
       project: null,
       spec,

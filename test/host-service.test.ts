@@ -1,0 +1,174 @@
+import { describe, expect, test } from "bun:test";
+import { computerName, hostPlatform, parseImages } from "../src/cli/host.ts";
+import { agentArgv, installService, launchdPlist, removeService, servicePlan, systemdUnit, systemdWord, windowsArg, windowsTask } from "../src/host/service.ts";
+
+/** The service of the person for the local agent (docs/host-agent.md, section 6): the generated text and commands. */
+
+const windows = { argv: agentArgv("C:\\Users\\Ann Lee\\.sand\\bin\\sand.exe", "B:/~BUN/root/sand.exe"), userHome: "C:\\Users\\Ann Lee", user: "CORP\\ann" };
+const mac = { argv: agentArgv("/Users/ann/.sand/bin/sand", "/$bunfs/root/sand"), userHome: "/Users/ann", uid: 501, path: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" };
+const linux = { argv: agentArgv("/home/ann/.bun/bin/bun", "/home/ann/src/sand/src/cli/main.ts", "/home/ann/other sand"), userHome: "/home/ann", path: "/usr/local/bin:/usr/bin" };
+
+describe("the service of the local agent", () => {
+  test("the argv: a compiled sand, or bun with main.ts; SAND_HOME as --sand-home", () => {
+    expect(agentArgv("/x/sand", "/$bunfs/root/sand")).toEqual(["/x/sand", "host", "run"]);
+    expect(linux.argv).toEqual(["/home/ann/.bun/bin/bun", "/home/ann/src/sand/src/cli/main.ts", "host", "run", "--sand-home", "/home/ann/other sand"]);
+  });
+
+  test("Windows: a scheduled task at the sign-in of the person, no elevation, no window, restart only after a failure", () => {
+    const text = windowsTask(windows);
+    expect(text).toBe(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>sand host: the local agent of sand (docs/host-agent.md). Remove it with "sand host disable".</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>CORP\\ann</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>CORP\\ann</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>conhost.exe</Command>
+      <Arguments>--headless &quot;C:\\Users\\Ann Lee\\.sand\\bin\\sand.exe&quot; host run</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`);
+    const plan = servicePlan("windows", windows);
+    expect(plan.files).toEqual([{ path: expect.stringMatching(/\.sand[\\/]host[\\/]task\.xml$/), text, utf16: true }]);
+    expect(plan.install).toEqual([
+      ["schtasks", "/Create", "/TN", "sand host", "/XML", plan.files[0]!.path, "/F"],
+      ["schtasks", "/Run", "/TN", "sand host"],
+    ]);
+    expect(plan.remove).toEqual([["schtasks", "/End", "/TN", "sand host"], ["schtasks", "/Delete", "/TN", "sand host", "/F"]]);
+  });
+
+  test("Windows command line quoting", () => {
+    expect(windowsArg("plain")).toBe("plain");
+    expect(windowsArg("a b")).toBe('"a b"');
+    expect(windowsArg('say "hi"')).toBe('"say \\"hi\\""');
+    expect(windowsArg("C:\\dir with space\\")).toBe('"C:\\dir with space\\\\"');
+    expect(windowsArg("")).toBe('""');
+  });
+
+  test("macOS: a launchd agent of the person, with the PATH, restart only after a failure", () => {
+    expect(launchdPlist(mac)).toBe(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.sand.host</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/ann/.sand/bin/sand</string>
+    <string>host</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+`);
+    const plan = servicePlan("darwin", mac);
+    expect(plan.files[0]!.path.replace(/\\/g, "/")).toBe("/Users/ann/Library/LaunchAgents/dev.sand.host.plist");
+    expect(plan.install).toEqual([["launchctl", "bootout", "gui/501/dev.sand.host"], ["launchctl", "bootstrap", "gui/501", plan.files[0]!.path]]);
+    expect(plan.remove).toEqual([["launchctl", "bootout", "gui/501/dev.sand.host"]]);
+  });
+
+  test("Linux: a systemd user unit, quoted, restart only after a failure", () => {
+    expect(systemdUnit(linux)).toBe(`[Unit]
+Description=sand host: the local agent of sand (docs/host-agent.md)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart="/home/ann/.bun/bin/bun" "/home/ann/src/sand/src/cli/main.ts" "host" "run" "--sand-home" "/home/ann/other sand"
+Environment="PATH=/usr/local/bin:/usr/bin"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+`);
+    expect(systemdWord('a"b\\c%d$e')).toBe('"a\\"b\\\\c%%d$$e"');
+    const plan = servicePlan("linux", linux);
+    expect(plan.files[0]!.path.replace(/\\/g, "/")).toBe("/home/ann/.config/systemd/user/sand-host.service");
+    expect(plan.install).toEqual([
+      ["systemctl", "--user", "daemon-reload"],
+      ["systemctl", "--user", "enable", "sand-host.service"],
+      ["systemctl", "--user", "restart", "sand-host.service"],
+    ]);
+    expect(plan.status).toEqual(["systemctl", "--user", "is-enabled", "sand-host.service"]);
+  });
+
+  test("install writes the files and runs the commands; a failed command stops it, except a bootout", async () => {
+    const { mkdtempSync, readFileSync, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const home = mkdtempSync(join(tmpdir(), "sand-svc-"));
+    try {
+      const ran: string[][] = [];
+      const plan = servicePlan("windows", { ...windows, userHome: home });
+      await installService(plan, async (argv) => (ran.push(argv), { exitCode: 0, output: "" }));
+      const raw = readFileSync(plan.files[0]!.path);
+      expect([...raw.subarray(0, 2)]).toEqual([0xff, 0xfe]);
+      expect(raw.subarray(2).toString("utf16le")).toBe(plan.files[0]!.text);
+      expect(ran).toEqual(plan.install);
+
+      const failing = servicePlan("linux", { ...linux, userHome: home });
+      await expect(installService(failing, async () => ({ exitCode: 1, output: "no user bus" }))).rejects.toThrow("no user bus");
+      const darwin = servicePlan("darwin", { ...mac, userHome: home });
+      await installService(darwin, async (argv) => ({ exitCode: argv[1] === "bootout" ? 3 : 0, output: "" }));
+
+      await removeService(plan, async () => ({ exitCode: 1, output: "not there" }));
+      expect(existsSync(plan.files[0]!.path)).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("the options of sand host enable", () => {
+    expect(parseImages(undefined)).toEqual([]);
+    expect(parseImages("ghcr.io/acme/dev:1, sand-base:latest")).toEqual(["ghcr.io/acme/dev:1", "sand-base:latest"]);
+    expect(() => parseImages("--privileged")).toThrow("not an image name");
+    expect(computerName(undefined, "ANN-PC")).toBe("ANN-PC");
+    expect(computerName(" laptop ", "x")).toBe("laptop");
+    expect(() => computerName("a\nb")).toThrow();
+    expect(hostPlatform("win32")).toBe("windows");
+    expect(hostPlatform("freebsd")).toBeNull();
+  });
+});

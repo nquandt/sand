@@ -91,6 +91,7 @@ import { gitAccessCommand, isGitAccessCommand } from "./git-access.ts";
 import { chatClient } from "./chat.ts";
 import { LineEditor } from "./line-editor.ts";
 import { CREDENTIALS_REMOVED, defaultLocalCredentials, usage } from "./usage.ts";
+import { hostCommand } from "./host.ts";
 
 const USAGE = usage({ version: VERSION, defaultImage: DEFAULT_IMAGE, harnesses: harnessNames() });
 
@@ -667,6 +668,21 @@ export async function main(argv: string[]): Promise<number> {
       new FakeBackend({ persistPath: join(home, "fake-backend.json") }),
     ],
   });
+
+  // The local agent (docs/host-agent.md). It needs the engine, and the sign-in only for "enable".
+  if (command === "host") {
+    try {
+      const config = readConfig(home);
+      const settings = config.control?.url && config.control.clientId
+        ? { url: config.control.url, clientId: config.control.clientId, tenantId: config.control.tenantId, scope: config.control.scope }
+        : null;
+      return await hostCommand(positionals[1], { home, settings, control, engine, docker, values: { name: values.name, image: values.image, json: values.json } });
+    } catch (error) {
+      if (!(error instanceof SandError)) throw error;
+      console.error(`sand: ${error.code}: ${error.message}`);
+      return 2;
+    }
+  }
 
   /**
    * Put the cloud sandboxes of the control plane into the local catalog: a
