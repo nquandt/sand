@@ -53,7 +53,8 @@ these harnesses.
 | --- | --- |
 | `gateway` | The name of a gateway of the deployment. |
 | `path` | The path under the gateway. Default `/mcp`. |
-| `tools` | Tool patterns: the tools that the harness gets in its tool list. A pattern is a tool name, and `*` is any text (`github__*`). At most 100. Not set: the list has only the search tools of the gateway. |
+| `tools` | Patterns for the harness tool list (`*` is any text; at most 100). Not set: only search tools. With `enforce: true`, Sand also limits calls at the control-plane relay. |
+| `enforce` | For session entries (`POST /v1/sessions`). `true`: the control-plane relay refuses calls outside stored `tools` patterns. Default `false`. |
 
 Sand writes a URL on the control plane (`<control>/relay/<gateway><path>`), with no token: the egress proxy adds the
 sandbox token outside the sandbox, and the control plane adds the credential of the gateway. It needs a control plane
@@ -80,6 +81,11 @@ loads tools of the platform gateway `default` with an entry of the same name:
 
 A repository can add tools the same way in `.sand/mcp.json`. An entry for another gateway or path still replaces the
 weaker entry of its name (and cannot replace a platform entry).
+
+An entry can set `enforce: true` to make the patterns a control-plane rule. Sand checks each `tools/call` against the
+stored patterns, including the tool named by `call_tool`; it does not trust `?load=`. Patterns from all session entries
+for the gateway are combined. No patterns refuses every tool call; `tool_search` stays available. `GET /v1/version`
+lists `mcp-tool-enforcement` in `features`.
 
 omp waits 250 ms for the MCP servers at the start of a session by default. Sand sets `mcp.startupTimeoutMs` to
 30000 in `~/.omp/agent/config.yml` (if it is not set, or if it has the old default 10000), so that the gateway tools are

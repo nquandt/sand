@@ -200,6 +200,8 @@ export interface ServiceVersion {
   image: number;
   /** What the service needs from the other products (0.18.1 and later). */
   requires?: Record<string, { version: string; api: number }>;
+  /** Capabilities advertised by `GET /v1/version`. */
+  features?: string[];
 }
 
 /** The CLI gives the update note one time for each process. */

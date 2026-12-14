@@ -74,6 +74,34 @@ describe("call_tool: the policy is the policy of the tool that it names", () => 
   });
 });
 
+describe("enforced MCP tool patterns", () => {
+  const toolCall = (name: string, args: unknown = {}) => encode({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name, arguments: args } });
+  const allowed = ["github__get_*"];
+
+  test("a direct call outside the stored patterns is a JSON-RPC tool error", () => {
+    const refusal = mcpRefusal({}, toolCall("github__search_repositories"), allowed);
+    expect(refusal?.refused[0]?.reason).toContain("github__search_repositories is refused");
+    expect(JSON.stringify(refusal?.answer)).toContain('"isError":true');
+    expect(JSON.stringify(refusal?.answer)).toContain("sand: Do not try another way");
+  });
+
+  test("call_tool checks its inner tool against the stored patterns", () => {
+    const refusal = mcpRefusal({}, toolCall("call_tool", wrap("github__search_repositories", {})), allowed);
+    expect(refusal?.refused).toEqual([{ tool: "call_tool", reason: expect.stringContaining("github__search_repositories is refused") }]);
+  });
+
+  test("a matching call and tool_search pass; no patterns deny every other tool", () => {
+    expect(mcpRefusal({}, toolCall("github__get_me"), allowed)).toBeNull();
+    expect(mcpRefusal({}, toolCall("tool_search", { query: "repositories" }), [])).toBeNull();
+    expect(mcpRefusal({}, toolCall("call_tool", wrap("github__get_me", {})), allowed)).toBeNull();
+    expect(mcpRefusal({}, toolCall("github__get_me"), [])?.refused).toHaveLength(1);
+  });
+
+  test("without enforcement, an out-of-pattern call keeps the old behavior", () => {
+    expect(mcpRefusal({}, toolCall("github__search_repositories"))).toBeNull();
+  });
+});
+
 describe("call_tool: the record of the pull requests sees the tool that it names", () => {
   test("a wrapped create is a create call with the inner arguments", () => {
     const inner = { owner: "o", repo: "r", head: `${PREFIX}x`, base: "main", draft: true };

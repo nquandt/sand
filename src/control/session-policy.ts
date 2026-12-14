@@ -212,6 +212,39 @@ export function toolRefusal(policy: SessionPolicy, calledName: string, calledArg
   return null;
 }
 
+/** Does a gateway tool name match a stored tool pattern (`*` matches any text). */
+function toolPatternMatches(pattern: string, name: string): boolean {
+  let patternIndex = 0;
+  let nameIndex = 0;
+  let starIndex = -1;
+  let retryIndex = 0;
+  while (nameIndex < name.length) {
+    if (patternIndex < pattern.length && pattern[patternIndex] !== "*" && pattern[patternIndex] === name[nameIndex]) {
+      patternIndex++;
+      nameIndex++;
+    } else if (pattern[patternIndex] === "*") {
+      starIndex = patternIndex++;
+      retryIndex = nameIndex;
+    } else if (starIndex >= 0) {
+      patternIndex = starIndex + 1;
+      nameIndex = ++retryIndex;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[patternIndex] === "*") patternIndex++;
+  return patternIndex === pattern.length;
+}
+
+/** Why the stored MCP tool patterns refuse this call, or null. `tool_search` remains available to discover tools. */
+function mcpToolPatternRefusal(calledName: string, calledArgs: Record<string, unknown>, patterns: readonly string[]): string | null {
+  const call = effectiveCall(calledName, calledArgs);
+  if (!call) return `sand: ${calledName} is refused: this session enforces MCP tool patterns, but the call does not name one tool.`;
+  if (bareToolName(call.name) === "tool_search") return null;
+  if (patterns.some((pattern) => toolPatternMatches(pattern, call.name))) return null;
+  return `sand: ${call.name} is refused: it does not match any "tools" pattern allowed by this session's MCP entry.`;
+}
+
 /** A JSON-RPC message of MCP. */
 interface RpcMessage {
   jsonrpc?: unknown;
@@ -221,11 +254,15 @@ interface RpcMessage {
 }
 
 /**
- * The refusal of an MCP request body for the policy: the answer to send instead of the call, the tools and the
- * reasons. Null: no `tools/call` in the body is refused (or the body is not JSON: it is not an MCP call, and the
- * service decides). A batch with one refused call is refused as a whole; each call gets an answer.
+ * Refuse a request body when the session policy or stored gateway tool patterns reject a `tools/call`. The answer is a
+ * JSON-RPC tool error; null means that no call is refused (or the body is not JSON, which the service decides).
  */
-export function mcpRefusal(policy: SessionPolicy, body: ArrayBuffer | Uint8Array): { answer: unknown; refused: { tool: string; reason: string }[] } | null {
+export function mcpRefusal(
+  policy: SessionPolicy | null,
+  body: ArrayBuffer | Uint8Array,
+  /** Undefined: no MCP-tool enforcement. An empty list refuses every tool except `tool_search`. */
+  allowedTools?: readonly string[],
+): { answer: unknown; refused: { tool: string; reason: string }[] } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder().decode(body));
@@ -239,7 +276,7 @@ export function mcpRefusal(policy: SessionPolicy, body: ArrayBuffer | Uint8Array
     const name = message.params?.name;
     if (typeof name !== "string") return null;
     const args = message.params?.arguments && typeof message.params.arguments === "object" ? (message.params.arguments as Record<string, unknown>) : {};
-    const reason = toolRefusal(policy, name, args);
+    const reason = (policy ? toolRefusal(policy, name, args) : null) ?? (allowedTools === undefined ? null : mcpToolPatternRefusal(name, args, allowedTools));
     if (reason) refused.push({ tool: name, reason });
     return reason;
   });

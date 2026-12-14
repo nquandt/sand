@@ -187,11 +187,13 @@ the call of the tool that it names, with the inner arguments (`effectiveCall` in
 `call_tool` that names no tool, names `call_tool` again, or has arguments that are not an object is refused when the
 session has a policy.
 
-A relay call of such a sandbox with a `content-encoding` (a compressed body, which Sand cannot read) gets 415.
+A relay call with a `content-encoding` (a compressed body, which Sand cannot read) gets 415 when a session policy or
+enforced gateway tools apply.
 Each relayed call of a sandbox with a policy also carries `x-sand-policy: <the policy as JSON>`, so that a gateway can
-apply the same rules to tools that Sand does not know. A tool whose name does not say pull request is not checked by
-Sand (for example `wit_work_item_link_write`, which links a work item to a pull request): the caller (Agent Plane)
-gives a persona with `pullRequest: "none"` no pull-request MCP server.
+apply the same rules to tools that Sand does not know. The pull-request policy does not check other tool names (for example
+`wit_work_item_link_write`, which links a work item to a pull request); a session MCP entry with `enforce: true`
+separately constrains gateway tool calls (docs/mcp.md). The caller (Agent Plane) gives a persona with
+`pullRequest: "none"` no pull-request MCP server.
 
 ## The pull requests of a session
 

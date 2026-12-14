@@ -32,6 +32,8 @@ export interface GatewayEntry extends Common {
    * as `?load=` (switchboard's toolbox); the agent finds the other tools with `tool_search`. Not there: only the search.
    */
   tools?: string[];
+  /** Refuse gateway tools outside `tools` at Sand's control-plane relay. */
+  enforce?: boolean;
 }
 
 export interface CommandEntry extends Common {
@@ -155,7 +157,7 @@ export function parseEntry(name: string, value: unknown, options: ParseOptions):
   };
   switch (kinds[0]) {
     case "gateway": {
-      known(["gateway", "path", "tools"]);
+      known(["gateway", "path", "tools", "enforce"]);
       if (typeof value.gateway !== "string" || !MCP_NAME.test(value.gateway)) throw new SandError("invalid", `${at}: "gateway" must be a gateway name`);
       const entry: GatewayEntry = { ...common, gateway: value.gateway };
       if (value.path !== undefined) {
@@ -171,6 +173,10 @@ export function parseEntry(name: string, value: unknown, options: ParseOptions):
         }
         if (tools.length > MAX_TOOL_PATTERNS) throw new SandError("invalid", `${at}: "tools" has more than ${MAX_TOOL_PATTERNS} patterns`);
         if (tools.length > 0) entry.tools = [...new Set(tools)];
+      }
+      if (value.enforce !== undefined) {
+        if (typeof value.enforce !== "boolean") throw new SandError("invalid", `${at}: "enforce" must be true or false`);
+        if (value.enforce) entry.enforce = true;
       }
       return entry;
     }

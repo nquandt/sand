@@ -10,6 +10,7 @@ import { SqliteStore } from "../src/control/store.ts";
 import { CATALOG_SCHEMA, Catalog } from "../src/engine/catalog.ts";
 import {
   API_VERSION,
+  FEATURES,
   CLIENT_HEADER,
   CONFIG_SCHEMA,
   IMAGE_VERSION,
@@ -51,7 +52,7 @@ test("the service gives its versions with no sign-in", async () => {
   const response = await (await service("0.1.0")).fetch(new Request("http://control.test/v1/version"));
   expect(response.status).toBe(200);
   expect(response.headers.get(SERVICE_HEADER)).toBe(VERSION);
-  expect(await response.json()).toEqual({ version: VERSION, api: API_VERSION, minClient: "0.1.0", image: IMAGE_VERSION, requires: REQUIRES });
+  expect(await response.json()).toEqual({ version: VERSION, api: API_VERSION, minClient: "0.1.0", image: IMAGE_VERSION, requires: REQUIRES, features: FEATURES });
 });
 
 test("the service refuses a CLI that is too old and tells the engineer to update", async () => {
