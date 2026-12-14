@@ -135,6 +135,8 @@ export interface HandoffOptions<D> {
    * writer then removes the record. A different record is not accepted. Sand: the variable SAND_DB_ACCEPT_BEHIND.
    */
   acceptBehind?: number;
+  /** The longest wait before the next restore after a refusal (`BehindHandover`); it doubles from `retryMs`. Default 60 000. */
+  behindMaxMs?: number;
   log?: (message: string) => void;
 }
 
@@ -242,6 +244,9 @@ export class Handoff<D extends Closable> {
   private wake: (() => void) | null = null;
   private readonly writerListeners = new Set<() => void>();
   private currentEpoch = 0;
+  /** The refusals (`BehindHandover`) in a row: the wait before the next restore doubles with each. */
+  private behindTries = 0;
+  private readonly behindMaxMs: number;
   /** The gate wrote the handover mark of this epoch: the record can follow a good last sync. */
   private marked = false;
 
@@ -258,6 +263,7 @@ export class Handoff<D extends Closable> {
     this.retryMs = options.retryMs ?? 1_000;
     this.holdMs = options.holdMs ?? 5_000;
     this.checkMs = options.checkMs ?? 1_000;
+    this.behindMaxMs = options.behindMaxMs ?? 60_000;
     this.log = options.log ?? ((message) => console.log(`handoff: ${message}`));
   }
 
@@ -519,6 +525,7 @@ export class Handoff<D extends Closable> {
         } else if (await this.options.lock.acquire(this.leaseSeconds)) {
           this.contended = false;
           await this.promote();
+          this.behindTries = 0;
           continue;
         } else {
           this.contended = true;
@@ -528,6 +535,13 @@ export class Handoff<D extends Closable> {
         }
       } catch (error) {
         this.log(`${error}`);
+        if (error instanceof BehindHandover) {
+          // The restore gives the same copy until a new handover or the operator: wait longer each time.
+          const wait = Math.min(this.retryMs * 2 ** ++this.behindTries, this.behindMaxMs);
+          this.log(`the next restore after a refusal is in ${wait} ms`);
+          await this.sleep(wait);
+          continue;
+        }
       }
       await this.sleep(this.retryMs);
     }

@@ -113,7 +113,7 @@ class World {
     };
   }
 
-  instance(name: string, options: { acceptBehind?: number; record?: boolean } = {}): Handoff<Database> {
+  instance(name: string, options: { acceptBehind?: number; record?: boolean; behindMaxMs?: number } = {}): Handoff<Database> {
     const dir = mkdtempSync(join(tmpdir(), "sand-handoff-record-"));
     dirs.push(dir);
     return new Handoff<Database>({
@@ -131,6 +131,7 @@ class World {
       checkMs: 1_000_000,
       holdMs: 60_000,
       acceptBehind: options.acceptBehind,
+      behindMaxMs: options.behindMaxMs,
       log: (message) => this.log(name, message),
     });
   }
@@ -221,6 +222,27 @@ test("a restore behind the record: no writer, the lease goes back, the restore i
   world.stale = null;
   await writer;
   expect(rows(await b.write())).toEqual(["one", "two"]);
+  await b.close();
+});
+
+test("a refused restore waits longer each time (up to behindMaxMs)", async () => {
+  const world = new World();
+  await writeAndStop(world, "a", ["one"]);
+  world.stale = { file: world.oldFile([]) };
+  const waits = () =>
+    world.logs.filter((line) => line.startsWith("b: the next restore after a refusal is in")).map((line) => Number(/in (\d+) ms/.exec(line)![1]));
+
+  const four = world.logged("the next restore after a refusal is in", 4);
+  const b = world.instance("b", { behindMaxMs: 40 });
+  await b.start();
+  await four;
+  // retryMs is 5: 10, 20, 40, then the maximum.
+  expect(waits().slice(0, 4)).toEqual([10, 20, 40, 40]);
+
+  const writer = world.logged("this instance is the writer");
+  world.stale = null;
+  await writer;
+  expect(rows(await b.write())).toEqual(["one"]);
   await b.close();
 });
 

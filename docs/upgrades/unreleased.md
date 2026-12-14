@@ -24,6 +24,11 @@ At its first good handover, the writer makes the table `handoff_position` (one r
 lock blob (docs/control-plane.md, "The handover record"). The new variable `SAND_DB_ACCEPT_BEHIND` is optional: do not
 set it in the deploy. It is only for a restore that the log reports as behind the handover record.
 
+The generated `litestream.yml` now enables the control socket of Litestream (`litestream.sock` next to the database),
+and the last sync of a writer is `litestream sync -wait` (docs/control-plane.md, "The last sync"). This is not a step
+for the operator. The rollout from 0.35.0 to this version uses the stop of 0.35.0: a writer of 0.35.0 that started less
+than 1 second before its stop can lose its writes, as before.
+
 ## After the deploy
 
 Nothing.
