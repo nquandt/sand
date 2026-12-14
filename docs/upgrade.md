@@ -128,12 +128,12 @@ To give the image to engineers who do not build it, push it to a registry that t
 tag, and let them pull it and tag it `sand-base:latest` (or give it with `--image`):
 
 ```
-docker tag sand-base:latest <registry>.azurecr.io/sand-base:<recipe>
-az acr login --name <registry>
-docker push <registry>.azurecr.io/sand-base:<recipe>
+docker tag sand-base:latest ghcr.io/<owner>/sand-base:<recipe>
+docker login ghcr.io
+docker push ghcr.io/<owner>/sand-base:<recipe>
 # on the computer of an engineer:
-docker pull <registry>.azurecr.io/sand-base:<recipe>
-docker tag <registry>.azurecr.io/sand-base:<recipe> sand-base:latest
+docker pull ghcr.io/<owner>/sand-base:<recipe>
+docker tag ghcr.io/<owner>/sand-base:<recipe> sand-base:latest
 ```
 
 A sandbox that exists keeps its image. A sandbox made after the pull gets the new recipe.
@@ -153,7 +153,7 @@ restore in a test deployment before you depend on them.
 | The `sand` programs | Container `releases` of `<storage>` | Nothing: the deploy uploads them again. |
 | The profile and the identities file | Outside the repository (the owner keeps them) | The next deploy removes the settings that are not in them. |
 | The sandboxes and their disk images | The sandbox group | Not in a backup. A restore of the database does not change them. |
-| The service images | The registry | The POC workflow keeps the newest 10 version tags of `sand-control` (`scripts/registry-cleanup.ts`). |
+| The service images | GitHub Container Registry (`ghcr.io/<owner>`) | The images stay there; no step deletes old tags. |
 
 The storage account has no blob versioning and no soft delete (`infra/control.bicep`): a deleted or replaced blob is
 gone. Keep backups outside the path `sqlite/control/`.
@@ -179,9 +179,8 @@ No, not alone.
   the service runs. A copy made while the service runs can miss files. Make the backup as a SQLite file instead (below).
 - The copy needs the same `seal-key`. Without it, the restored logins cannot be opened.
 - The copy needs the `sessions` container of the same time for the session state outside the sandboxes.
-- The older image must still be in the registry (the cleanup keeps the newest 10 version tags), or build it from the
-  older tag with `--build local`. A tag from before the change "images built in GitHub Actions" (0.23.1 and older)
-  builds with `az acr build` in its own deploy script.
+- The older image must still be in the registry (`ghcr.io/<owner>`), or build it from the older tag with
+  `--build local`. A tag from before 0.23.2 (0.23.1 and older) was built in Azure with `az acr build`; that no longer runs.
 
 ### Make a backup
 

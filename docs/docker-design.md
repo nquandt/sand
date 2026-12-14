@@ -1171,9 +1171,9 @@ relay and sets `SAND_DOCKER_TUNNEL=relay`. Not yet deployed: the first deploy is
     delegated to `Microsoft.ContainerInstance/containerGroups`). The 3 usable addresses (`.4`, `.5`, `.6` of the /29;
     `10.61.1.4` to `10.61.1.6` with the default) are computed in the Bicep (`cidrHost`);
   - the container group `<prefix>-relay`: 1 vCPU, 1 GB, Linux, restart policy `Always` (`OnFailure` since the idle
-    stop), a private IP with port 80, the image `<registry>.azurecr.io/iroh-relay:<version>` (since the idle stop
-    `iroh-relay:<version>-<digest>`, below), pulled with its own identity `<prefix>-relay-id` (AcrPull
-    on the registry only: the container never gets a token of the control plane), and `IROH_RELAY_ACCESS_TOKEN` as a
+    stop), a private IP with port 80, the image `ghcr.io/<owner>/iroh-relay:<version>` (since the idle stop
+    `iroh-relay:<version>-<digest>`, below), pulled with its own identity `<prefix>-relay-id` (the container never gets
+    a token of the control plane; the identity has no role on a registry, since the images are in GHCR), and `IROH_RELAY_ACCESS_TOKEN` as a
     secure environment variable (the Key Vault secret `relay-token`, read by the deploy script and passed as a
     `@secure` parameter, as the database password);
   - the custom role "Sand relay operator (`<prefix>`, `<resource group>`)" with only
@@ -1713,10 +1713,10 @@ The image of the builder comes from Docker Hub by default (`moby/buildkit@sha256
 `"buildkitMirror": true` (flag `--buildkit-mirror`). Then:
 
 - The job `image` of `deploy-poc.yml` copies the image with `docker buildx imagetools create` (manifests and layers,
-  no build, no ACR Task) to `<registry>.azurecr.io/moby/buildkit:v0.35.2-rootless`, once, and checks that the copy has
+  no build, no ACR Task) to `ghcr.io/<owner>/moby/buildkit:v0.35.2-rootless`, once, and checks that the copy has
   the same digest (the sha256 of the raw manifest). `--build local` does the same from the computer of the operator
   (`copyBuildkitImage` in `scripts/images.ts`).
-- The deploy gives the service `SAND_DOCKER_BUILDKIT_IMAGE=<registry>.azurecr.io/moby/buildkit@<digest>` (bicep
+- The deploy gives the service `SAND_DOCKER_BUILDKIT_IMAGE=ghcr.io/<owner>/moby/buildkit@<digest>` (bicep
   `buildkitImage`). The control plane puts it in the start frame of each dial of a Docker host (exec tunnel) and in the
   arguments of the relay server (relay tunnel); the bridge checks that it is an image by digest and gives it to the
   broker (`SAND_BROKER_BUILDKIT_IMAGE`).
@@ -1729,7 +1729,7 @@ Since recipe 29 the Azure Docker host pulls neither: it loads the builder image 
 ("The preloaded builder image"), also with the egress `deny`. The mirror counts only where there is no archive (the
 Docker backend, a Docker host with an older disk image, or another image). Not verified: the Docker host pulls with no
 registry credential, and a Docker host with the egress `deny` reaches only the hosts of its rules, so a pull of the
-mirror can fail on Azure (an ACR with no anonymous pull, or no rule for `<registry>.azurecr.io`); the builder then
+mirror can fail on Azure (a GHCR package that is not public, or no rule for `ghcr.io`); the builder then
 comes from Docker Hub, as without the mirror.
 
 ### Network namespaces in the builder

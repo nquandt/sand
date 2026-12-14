@@ -69,7 +69,7 @@ export async function writeRelayContext(context: string): Promise<string> {
 
 /**
  * The command of a local build and push (`--build local`): `docker buildx` for linux/amd64, one image manifest (no
- * provenance or SBOM attestation, thus no image index: scripts/registry-cleanup.ts deletes untagged manifests).
+ * provenance or SBOM attestation, thus no image index).
  */
 export function localBuildCommand(input: { image: string; context: string; file?: string }): string[] {
   return [
