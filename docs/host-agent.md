@@ -290,6 +290,8 @@ again).
    `delete`. A failed dial answers `502`, and a failed delete keeps the record. "Not found" from the agent is a
    success only when the record is not `creating`. The sandbox of a revoked computer is a local sandbox (section
    4.5): "Delete" removes only the record. A delete also removes the row of `computer_sandboxes`.
+6. A park of the session (E8a, `docs/elicitation.md`, section 3.5) stops the sandbox through the agent (`stop`), as
+   for a cloud sandbox. The answer starts it again (`start`, then `agent`), and the new bridge continues the prompt.
 
 ## 8. The threat model
 
@@ -336,7 +338,6 @@ plane dials the agent, and the agent calls with the token.
 - A move to or from a computer. The UI keeps the CLI command for a move to Docker.
 - The control of a sandbox that `sand new` made. Only the sandboxes of the agent are in its list.
 - The clone of repositories, MCP servers, instructions, a policy and labels for a new sandbox on a computer.
-- A stop of a computer sandbox after a park (E8a): the sandbox stays on.
 - The local agent on macOS with Intel (no build of the iroh library).
 - An own relay. All iroh tools use the public relays of n0 for now.
 - A test of iroh through a company network that blocks UDP (`docs/ui-architecture.md`, section 10, "not verified").

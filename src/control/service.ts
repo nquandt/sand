@@ -4840,6 +4840,9 @@ export class ControlPlane {
         if (caller.kind === "service" && (await this.store.getSandbox(user.id, sandboxId))?.via !== caller.service.appId) {
           throw new HttpError(404, "not_found", "no such sandbox");
         }
+        // A sandbox on a computer (docs/host-agent.md, section 7): the agent of the computer stops it.
+        const computer = await this.store.computerOfSandbox(user.id, sandboxId);
+        if (computer) return this.stopComputerSandbox(caller, user, sandboxId, computer);
         await this.changeState(caller, user, sandboxId, "stop", null);
       },
     };
