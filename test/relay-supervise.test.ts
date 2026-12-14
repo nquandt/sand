@@ -37,13 +37,15 @@ async function supervise(options: { idle: number; check: number; tables: Record<
   for (const [at, text] of Object.entries(options.tables)) writeFileSync(p(`tcp.${at}`), text);
   writeFileSync(
     p("sleep.sh"),
-    `t=$(cat ${p("clock")}); t=$((t + $1)); echo $t > ${p("clock")}; if [ -f ${p("tcp")}.$t ]; then cp ${p("tcp")}.$t ${p("tcp")}; fi\n`,
+    // "read", not "$(cat ...)": no process more for each check.
+    `read t < ${p("clock")}; t=$((t + $1)); echo $t > ${p("clock")}; if [ -f ${p("tcp")}.$t ]; then cp ${p("tcp")}.$t ${p("tcp")}; fi\n`,
   );
   writeFileSync(
     p("relay.sh"),
     options.relayExit !== undefined
       ? `echo start >> ${p("relay.log")}; exit ${options.relayExit}\n`
-      : `trap 'echo term >> ${p("relay.log")}; exit 0' TERM\necho start >> ${p("relay.log")}\nwhile :; do sleep 1 & wait $!; done\n`,
+      : // One sleep for the whole run (a sleep of 1 s in a loop started a process each second); the trap ends it.
+        `trap 'kill $s 2>/dev/null; echo term >> ${p("relay.log")}; exit 0' TERM\necho start >> ${p("relay.log")}\nsleep 100000 & s=$!\nwait $s\n`,
   );
   const child = Bun.spawn(["sh", SCRIPT], {
     env: {
@@ -69,12 +71,13 @@ async function supervise(options: { idle: number; check: number; tables: Record<
   return { code, stdout, stderr, at: Number(readFileSync(p("clock"), "utf8").trim()), relayLog };
 }
 
-// Each check starts a few processes (sh, cat, awk): about 0.3 s on Windows (Git Bash), little on Linux.
+// Each check starts about six processes (sh, cat, awk): about 0.3 s on Windows (Git Bash), and more on a busy computer.
+// The tests use few checks (a check period of 30 s with the virtual clock): seven checks did not end in 30 s there.
 setDefaultTimeout(REAL_PROCESSES_TIMEOUT);
 
 describe("the relay supervisor", () => {
   test("with no client connection it stops the relay after the idle time and exits 0", async () => {
-    const result = await supervise({ idle: 60, check: 15, tables: { 0: table() } });
+    const result = await supervise({ idle: 60, check: 30, tables: { 0: table() } });
     expect(result.code).toBe(0);
     expect(result.at).toBe(60);
     expect(result.relayLog).toEqual(["start", "term"]);
@@ -82,20 +85,21 @@ describe("the relay supervisor", () => {
   });
 
   test("a client connection keeps it; the idle time counts from the last check that saw one", async () => {
-    // A client from 30 s to 60 s: the last check that sees it is at 45 s, thus the stop is at 45 + 60.
+    // A client from 30 s to 60 s: the last check that sees it is at 30 s, thus the stop is at 30 + 60 (not at 60, the
+    // idle time from the start, and not at 120, the idle time from the first check with no client). Three checks.
     const result = await supervise({
       idle: 60,
-      check: 15,
+      check: 30,
       tables: { 0: table(), 30: table(row(2, "0050", "01")), 60: table() },
     });
     expect(result.code).toBe(0);
-    expect(result.at).toBe(105);
+    expect(result.at).toBe(90);
     expect(result.relayLog).toEqual(["start", "term"]);
   });
 
   test("listening sockets, closing connections and other ports are not clients", async () => {
     // 06 TIME_WAIT on the relay port, 01 on the metrics port 9090 (0x2382): no client of the relay.
-    const result = await supervise({ idle: 60, check: 15, tables: { 0: table(row(2, "0050", "06"), row(3, "2382", "01")) } });
+    const result = await supervise({ idle: 60, check: 30, tables: { 0: table(row(2, "0050", "06"), row(3, "2382", "01")) } });
     expect(result.code).toBe(0);
     expect(result.at).toBe(60);
   });
