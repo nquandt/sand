@@ -98,10 +98,11 @@ test("pull, cp, code and ssh-proxy need a sandbox that runs, and start it only w
     expect(await state()).toBe("stopped");
   }
   expect((await sand("cp", "box:/tmp/x", ".")).stderr).toContain('Run "sand start box", or add --start');
-  // --start starts the sandbox, then the copy goes on (the fake backend has no connection program).
+  // --start starts the sandbox, then the copy goes on: with no connection program, through the file API of the
+  // backend (the fake backend runs no copy script).
   const started = await sand("cp", "box:/tmp/x", ".", "--start");
   expect(started.stderr).toContain('Starting "box" (--start)');
-  expect(started.stderr).toContain("unsupported");
+  expect(started.stderr).toContain("the copy failed: fake sh");
   expect(await state()).toBe("running");
   expect((await sand("delete", "box")).exitCode).toBe(0);
 }, 60_000);

@@ -419,7 +419,7 @@ interface NotifyChannel {
 }
 ```
 
-Only the Teams channel is built. Slack, Discord and ntfy later add an implementation of `NotifyChannel`.
+Only the Teams channel is built (`TeamsNotifications` in `src/control/notify.ts`; the code has no `NotifyChannel` interface yet). Slack, Discord and ntfy later add an implementation of `NotifyChannel`.
 
 **Configuration.**
 

@@ -1,6 +1,6 @@
 # Agent host: sandboxes and sessions owned by an agent
 
-Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0; section 15, a host that acts for a person (R-7): unreleased). Accepted 2026-12-04. The decisions of the review are in section 12. Section 13 gives
+Status: **built**, released in 0.18.0 and changed since (section 14: 0.23.0; section 15, a host that acts for a person (R-7): 0.33.0). Accepted 2026-12-04. The decisions of the review are in section 12. Section 13 gives
 the settings, the admin path and the clarifications of the build. Cross-product decisions: platform
 [ADR 0006](https://github.com/nquandt/platform/blob/main/docs/adr/0006-private-work-is-the-person-shared-work-is-the-agent.md)
 and [ADR 0007](https://github.com/nquandt/platform/blob/main/docs/adr/0007-agent-plane-owns-agents.md), and

@@ -114,7 +114,7 @@ Closed to services: `/v1/admin/*`, `/v1/logins/*`, `/v1/services/*` (a service c
 
 ## Agent host
 
-Status: built (released in 0.18.0; the person path R-7 is unreleased). Design: [agent-host.md](agent-host.md).
+Status: built (released in 0.18.0; the person path R-7 in 0.33.0). Design: [agent-host.md](agent-host.md).
 
 An agent host (Agent Plane) is a service that owns sandboxes and chat sessions for agent identities. The owner of these records is `agent:<identity>`, not a person. The rules above for a person do not apply to the host. These rules apply:
 
@@ -133,7 +133,7 @@ An agent host (Agent Plane) is a service that owns sandboxes and chat sessions f
 
 ### An agent host that acts for a person (R-7)
 
-Built, unreleased. Design and contract: [agent-host.md](agent-host.md), section 15 (platform ADR 0015, gap 2).
+Built, released in 0.33.0. Design and contract: [agent-host.md](agent-host.md), section 15 (platform ADR 0015, gap 2).
 
 - A host with `"modes": ["agent-host", "app"]` that sends `x-sand-on-behalf-of: <object ID>` (and no `x-sand-owner`) acts for that person: the person owns the session, the sandbox and the usage, and pays with their own logins. `hostCaller` dispatches on the owner headers, `carrierCaller` checks the person path (`src/control/service.ts:2675`, `:2719`). A host without the mode `app` gets 403, as before.
 - `x-via: service:<app ID>[,...]` (ADR 0015, decision 2) is read only from an agent host; Sand drops it from every other caller (a person, a sandbox, a delegated token, a service with `Sand.Service`). Its first service is the origin. **The grant that must hold is the person's grant to the origin**, not to the host (`grantProblem`, `src/control/service.ts:2610`); without `x-via` the host is the origin and needs the grant itself, and `GET /v1/services` lists a host with the mode `app` so that the person can grant it.
@@ -223,7 +223,7 @@ The schema change is additive (new nullable columns, a new table), idempotent on
 
 ## Open questions
 
-1. Delegated tokens of unknown clients: done as `SAND_PERSON_CLIENTS` (optional). Open: the list of client IDs per tenant for the work rollout.
+1. Delegated tokens of unknown clients: done as `SAND_PERSON_CLIENTS` (required when `SAND_SERVICES` is not empty). Open: the list of client IDs per tenant for the work rollout.
 2. Grant expiry: done (default 90 days, `SAND_SERVICE_GRANT_DAYS`). Open: a notice to the person before a grant ends.
 3. Reads across the person's records. A service sees only its own sessions and sandboxes. A later need (for example usage per service, A8) adds a filtered read, not the person's full view.
 4. The payer of background model use. A sandbox of a service uses the person's model logins through the gateway, as a sandbox of the person does. A service payer (a Foundry deployment) is a separate decision. Direction (2026-12-11): [inference-gateway.md](inference-gateway.md) and [ADR 0001](adr/0001-one-login-inference-gateway.md). A service payer is an endpoint assigned to the service, and a service with `inference: true` may call the gateway for a person (a later change to rule 4).

@@ -38,8 +38,10 @@ describe.skipIf(!baseImageIsAvailable())("workspace copy and pull on docker", ()
     return text(result.stdout).trimEnd();
   };
 
+  // The test deletes the sandbox at its end (about 12 docker commands: more than the 5 s of a hook on a busy computer).
+  // The hook deletes it only when the test failed before.
   afterAll(async () => {
-    await engine.delete(name).catch(() => {});
+    if (engine.list().some((record) => record.name === name)) await engine.delete(name).catch(() => {});
     rmSync(repo, { recursive: true, force: true });
   });
 
@@ -135,5 +137,9 @@ describe.skipIf(!baseImageIsAvailable())("workspace copy and pull on docker", ()
     } finally {
       rmSync(second, { recursive: true, force: true });
     }
+
+    // The delete removes the container and its volumes.
+    await engine.delete(name);
+    expect(engine.list().some((record) => record.name === name)).toBe(false);
   }, 120_000);
 });

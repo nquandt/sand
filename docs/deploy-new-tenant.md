@@ -139,13 +139,17 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
 
 4. Images: no Azure registry is made. The images go to `ghcr.io/<owner>` (GitHub Container Registry). Nothing to run here
    unless you use `--build local`: then sign in once with `docker login ghcr.io` (a token with `write:packages`).
+   The service (and the relay of `--docker-relay`) pulls its image with no credential: the packages `sand-control`
+   (and `iroh-relay`) must be public. GitHub makes a new package private. After the first push, open the package on
+   GitHub (Package settings, "Change visibility") and make it public. Else the new revision cannot pull its image.
 
-5. Make the sandbox group. Do it before step 3.7 if you use cloud sandboxes (the usual case).
+5. Make the sandbox group. Do it before step 3.6 if you use cloud sandboxes (the usual case). `mise install` in the
+   checkout gives the `aca` CLI at the version of `mise.toml`.
 
 6. Deploy the base resources and the control plane. This first deploy has no identities and no GitHub options.
 
    ```
-   bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry ghcr.io/<owner> --sandbox-group <sandbox group> --allowed-users '["<engineer object ID>"]' --build local
+   bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry ghcr.io/<owner> --sandbox-group <sandbox group> --base-image-if-needed --allowed-users '["<engineer object ID>"]' --admin-users '["<your object ID>"]' --build local
    ```
 
    The deploy does not build images in Azure (no ACR Task). The service image `sand-control:<tag>` must be in the
@@ -154,8 +158,15 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
    (linux/amd64) and pushes it after `docker login ghcr.io`; this needs Docker with buildx. With a GitHub Actions workflow
    (`.github/workflows/deploy-poc.yml`, job `image`, and `docs/deploy-github-actions.md`), CI builds and pushes the
    image of each tag, and the deploy only checks that it is there. Without the image and without `--build local`, the
-   script stops before any change and says how to get the image. With `--docker-relay`, the same holds for the relay
+   script stops before any change to Azure resources and says how to get the image. (The Entra app registrations come
+   before this check: a new tenant keeps them, and the next deploy uses them.) With `--docker-relay`, the same holds for the relay
    image `iroh-relay:<version>-<digest>`.
+
+   `--base-image-if-needed` makes the disk image of the sandboxes in the same deploy (section 4 tells more). A person in
+   `--admin-users` can admit more engineers on the web page (Settings, "Users") with no new deploy. To get an object ID:
+   `az ad signed-in-user show --query id -o tsv` (you) or `az ad user show --id <user name> --query id -o tsv`. In
+   Windows PowerShell 5.1 a JSON value in an argument loses its quotes: use a `--config` profile there
+   ([configuration.md](configuration.md)).
 
    Every deployment now requires `--allowed-users`, a nonempty JSON array of admitted Entra object IDs, or `allowedUsers` in a `--config` deployment profile. Repeat the complete list on redeploy. The service denies all other users and their sandbox credentials. Existing POC registration reuse and optional budgets are described in [control-plane.md](control-plane.md#owner-managed-poc-deployment).
 
@@ -234,7 +245,7 @@ Or `"dockerRelay": true` and `"relayAddressSpace": "10.61.0.0/16"` in the profil
 3. makes, in the region of the sandbox group: the VNet `<prefix>-vnet` (the subnet `sandboxes`, a /24 delegated to
    `Microsoft.App/environments`, with the NSG `<prefix>-sandboxes-nsg`; the subnet `relay`, a /29 delegated to
    `Microsoft.ContainerInstance/containerGroups`), the container group `<prefix>-relay` (1 vCPU, 1 GB, a private IP,
-   port 80, restart policy `OnFailure`) with its pull identity `<prefix>-relay-id`, the custom role "Sand relay operator" (read, start, stop of
+   port 80, restart policy `OnFailure`; it pulls the public image with no credential), the custom role "Sand relay operator" (read, start, stop of
    the container group only) for the control plane, and the VNet connection `<prefix>-relay` of the sandbox group;
 4. sets on the service `SAND_DOCKER_TUNNEL=relay`, `SAND_DOCKER_RELAY_URL`, `SAND_DOCKER_RELAY_ADDRESSES`,
    `SAND_DOCKER_RELAY_TOKEN` (a Key Vault reference), `SAND_DOCKER_RELAY_ID` and `SAND_AZURE_VNET_CONNECTION`.
@@ -347,7 +358,7 @@ Do these steps on each computer of an engineer. The platform engineer does them 
    bun link
    ```
 
-   Or use the page of the control plane (section "Install sand on a computer") and see `docs/guide.md`.
+   Or use the page of the control plane (Settings, section "The sand CLI") and see `docs/guide.md`.
 
 2. Give the address of the control plane to the CLI.
 
@@ -368,10 +379,11 @@ Do these steps on each computer of an engineer. The platform engineer does them 
 4. Check the sign-in and the connection.
 
    ```
-   sand version
+   sand login
    ```
 
-   Expected result: the version of `sand`, and a line `control plane: sand <version> ...`.
+   Expected result: the lines `Control plane: <address>` and `Signed in as: <your account>`. (`sand version` does
+   not check the sign-in: the control plane gives its version with no sign-in.)
 
 ## 6. Blueprints, agent identities, and the identities file
 
@@ -830,7 +842,7 @@ Use this list if you remove the deployment. The deletion commands are not in the
 | Federated credential on each blueprint | The script (`--identities`) | `<prefix>-control` |
 | Role of the service on the sandbox group | The script | "Container Apps SandboxGroup Data Owner" |
 | Role of the service on the App key | The script (`--github-app-key`) | "Key Vault Crypto User" on the key |
-| The relay for Docker (`--docker-relay`) | The Bicep file | `<prefix>-vnet`, `<prefix>-sandboxes-nsg`, `<prefix>-relay` (container group and VNet connection of the sandbox group), `<prefix>-relay-id`, the role "Sand relay operator (<prefix>, <resource group>)", the secret `relay-token`, the image `iroh-relay:<version>-<digest>` |
+| The relay for Docker (`--docker-relay`) | The Bicep file | `<prefix>-vnet`, `<prefix>-sandboxes-nsg`, `<prefix>-relay` (container group and VNet connection of the sandbox group), the role "Sand relay operator (<prefix>, <resource group>)", the secret `relay-token`, the image `iroh-relay:<version>-<digest>` |
 | Managed identity, Key Vault, Log Analytics workspace, Container Apps environment, storage account, Container App | The Bicep file | `<prefix>-control-id`, `<prefix>-kv-<unique>`, `<prefix>-logs`, `<prefix>-env`, `<prefix>st<unique>`, `<prefix>-control` |
 | Role assignments of the Bicep file | The Bicep file | On the vault and the storage account |
 | Container image of the service | CI (`deploy-poc.yml`, job `image`) or `--build local` | `sand-control:<version>` (a release tag) or `sand-control:<commit>` in `ghcr.io/<owner>` |

@@ -11,7 +11,7 @@ COPY sand-relay/src ./src
 # The toolchain of rust-toolchain.toml (rustup installs it). A static musl binary.
 RUN cargo build --release --locked && cp target/release/sand-relay /usr/local/bin/sand-relay
 
-FROM alpine:3.20
+FROM alpine:3.24
 COPY --from=build /usr/local/bin/sand-relay /usr/local/bin/sand-relay
 COPY relay-supervise /usr/local/bin/relay-supervise
 RUN chmod 0755 /usr/local/bin/relay-supervise

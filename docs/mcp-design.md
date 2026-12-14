@@ -1,6 +1,7 @@
 # MCP servers in a sandbox (design, for review)
 
-Status: proposal. Nothing on this page is built yet. It covers requirements MCP-1 and MCP-3 of
+Status: built. Steps 1 and 2 of section 11 are built; step 3 (the bundled gateway) was removed in
+0.19.0. The user page is `docs/mcp.md`. It covers requirements MCP-1 and MCP-3 of
 `docs/requirements.md` (section 3.10) and keeps MCP-4. MCP-2 is a later step (see "Not in this design").
 
 ## Goals
@@ -34,7 +35,7 @@ none or more than one of them is refused.
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `gateway` | string | yes | The `name` of a gateway in `SAND_GATEWAYS` (section 3). The bundled gateway is `default`. |
+| `gateway` | string | yes | The `name` of a gateway in `SAND_GATEWAYS` (section 3). The gateway of the deploy profile key `gateway` is `default`. |
 | `path` | string | no | The path under the gateway. Default: the `mcpPath` of the gateway. Starts with `/`; no `..`, no query. |
 
 What sand writes for the harness: `{ "type": "http", "url": "<control>/relay/<gateway><path>" }`. A URL only. The

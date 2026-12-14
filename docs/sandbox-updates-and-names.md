@@ -1,6 +1,6 @@
 # Updates of running sandboxes, and names (design)
 
-Status: direction accepted on 2026-12-07. Slices 1, 2, 3 and 6 are built (see "Built"). The boundary in
+Status: direction accepted on 2026-12-07. Slices 1 to 6 are built (see "Built" and "Slices"). The boundary in
 part 3 is platform ADR 0011 ("Sand is for sandboxes").
 
 The problem: a fix in the bridge (for example sand#195, the OMP `ask` form) is in the base image. A sandbox gets it

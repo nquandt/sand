@@ -266,6 +266,7 @@ async function graphPatch(objectId: string, body: unknown): Promise<void> {
 
 type App = {
   appId: string;
+  displayName: string;
   id: string;
   signInAudience?: string;
   appRoles?: { id: string; allowedMemberTypes: string[]; description: string; displayName: string; isEnabled: boolean; value: string }[];
@@ -281,7 +282,8 @@ type App = {
 
 async function ensureApp(name: string): Promise<App> {
   const find = async () =>
-    (JSON.parse(await az(["ad", "app", "list", "--display-name", name, "-o", "json"])) as App[])[0];
+    // `--display-name` matches the start of the name: take the app with this exact name.
+    (JSON.parse(await az(["ad", "app", "list", "--display-name", name, "-o", "json"])) as App[]).find((app) => app.displayName === name);
   let app = await find();
   if (!app) {
     await az(["ad", "app", "create", "--display-name", name, "--sign-in-audience", "AzureADMyOrg", "-o", "none"]);
