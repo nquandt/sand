@@ -1,7 +1,7 @@
 // The mock API. The UI uses only the `SandApi` interface. A later phase replaces `MockApi` with the
 // real `client-runtime` (REST commands with clientRequestId, and the SSE stream of section 9).
 import type {
-  AdminUser, AgentRequest, ApprovalMode, Backend, BridgeStart, Item, StartedLogin, ModelChoices, PromptFailure, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, NewSessionInput, QueuedPrompt, RequestDecision, SearchHit,
+  AdminUser, AgentRequest, ApprovalMode, Backend, BridgeStart, Computer, Item, StartedLogin, ModelChoices, PromptFailure, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, NewSessionInput, QueuedPrompt, RequestDecision, SearchHit,
   SessionSnapshot, SessionSummary, StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers, Usage,
 } from "@sand/client-core/types.ts";
 import { ApiError, type ServiceGrant, type ServiceList, type NotifyEvent, type TeamsNotifySettings } from "@sand/client-core/api.ts";
@@ -162,6 +162,18 @@ export class MockApi implements SandApi {
   }
 
   listBackends() { return delay(BACKENDS); }
+
+  /** The computers of the local agent of the mock: one online, one offline. */
+  private computers: Computer[] = [
+    { id: "cmp_00000000000000000001", name: "nq-desktop", platform: "windows", version: "0.34.0", online: true, checkedAt: new Date().toISOString(), lastSeenAt: new Date(Date.now() - 30_000).toISOString(), createdAt: new Date(Date.now() - 7 * 86_400_000).toISOString() },
+    { id: "cmp_00000000000000000002", name: "nq-laptop", platform: "darwin", version: "0.34.0", online: false, checkedAt: new Date().toISOString(), lastSeenAt: new Date(Date.now() - 2 * 86_400_000).toISOString(), createdAt: new Date(Date.now() - 30 * 86_400_000).toISOString(), detail: "the computer did not answer in 5 s" },
+  ];
+  listComputers() { return delay({ available: true, computers: this.computers.map((c) => ({ ...c })) }); }
+  async revokeComputer(id: string): Promise<void> {
+    if (!this.computers.some((c) => c.id === id)) throw new ApiError(404, "not_found", "no such computer");
+    this.computers = this.computers.filter((c) => c.id !== id);
+    await delay(undefined, 60);
+  }
   listSandboxes(): Promise<SandboxChoice[]> {
     return this.getSandboxes().then((o) => o.sandboxes.map(({ id, name, backend, state, reachable, chatSessionId }) => ({ id, name, backend, state, reachable, chatSessionId })));
   }
@@ -522,7 +534,8 @@ export class MockApi implements SandApi {
       const sandboxId = `sbx_${name}${id}`;
       r.sandboxId = sandboxId;
       rec.summary.sandboxId = sandboxId;
-      this.sandboxes.push({ id: sandboxId, name, backend: BACKENDS[2]!, location: "westeurope", state: "starting", reachable: false, chatSessionId: id, owned: true, hasAgent: false, updatedAt: now, createdAt: now, labels: {}, repos: input.repos, harness: input.harness });
+      const computer = input.computerId ? this.computers.find((c) => c.id === input.computerId) : undefined;
+      this.sandboxes.push({ id: sandboxId, name, backend: computer ? BACKENDS[0]! : BACKENDS[2]!, location: computer?.name ?? "westeurope", state: "starting", reachable: false, chatSessionId: id, owned: true, hasAgent: false, updatedAt: now, createdAt: now, labels: {}, repos: input.repos, harness: input.harness });
       this.upsert(r, { kind: "user_message", id: this.id(r, "user"), text: input.prompt });
       this.upsert(r, { kind: "notice", id: this.id(r, "notice"), text: `Making the sandbox ${name}.`, level: "info" });
       this.notifyList();

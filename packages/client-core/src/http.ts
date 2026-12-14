@@ -5,7 +5,7 @@ import type {
   ModelChoices,
   ApprovalMode,
   RepositoryCheck,
-  Account, AdminUser, Backend, BridgeStart, StartedLogin, NewSessionInput, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, OpenRequest, SearchHit, SessionSnapshot, SessionSummary,
+  Account, AdminUser, Backend, BridgeStart, Computer, StartedLogin, NewSessionInput, ProviderLogin, ReleaseDownload, ReleaseInfo, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, OpenRequest, SearchHit, SessionSnapshot, SessionSummary,
   StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers,
 } from "./types.ts";
 import { ApiError, type PromptReceipt, type PromptWaitAnswer, type RepositoryList, type SandApi, type SessionFilter, type ServiceGrant, type ServiceList, type TeamsNotifySettings, type NotifyEvent } from "./api.ts";
@@ -251,7 +251,13 @@ export class HttpApi implements SandApi {
     const answer = await this.json<{ sandboxes: { backend: string }[]; cloud: { backend: string; location?: string } | null }>("GET", "/v1/sandboxes");
     const names = new Set(answer.sandboxes.map((s) => s.backend));
     if (answer.cloud) names.add(answer.cloud.backend);
-    return [...names].sort().map(toBackend);
+    // Each computer of the local agent is a Docker backend that is online while the control plane reaches it.
+    const { computers } = await this.listComputers().catch(() => ({ computers: [] as Computer[] }));
+    const local = computers.map((c): Backend => ({
+      id: `computer:${c.id}`, kind: "docker", label: `${c.name} (local agent)`, state: c.online ? "online" : "offline",
+      ...(c.online ? {} : { detail: c.lastSeenAt ? `Last seen ${new Date(c.lastSeenAt).toLocaleString()}` : c.detail ?? "Not reached" }),
+    }));
+    return [...[...names].sort().map(toBackend), ...local];
   }
 
   async listSandboxes(): Promise<SandboxChoice[]> {
@@ -370,7 +376,9 @@ export class HttpApi implements SandApi {
       harness: input.harness,
       backend: input.backendId,
       ...(input.sandboxId ? { sandboxId: input.sandboxId, startBridge: true } : {}),
-      ...(input.newSandbox ? { sandbox: { new: input.sandboxName ? { name: input.sandboxName } : {} } } : {}),
+      ...(input.newSandbox
+        ? { sandbox: { new: { ...(input.sandboxName ? { name: input.sandboxName } : {}), ...(input.computerId ? { computer: input.computerId } : {}) } } }
+        : {}),
       repos: input.repositoryBindings?.map(({ repo, baseBranch, ref }) => ({ repo, ...(ref ? { ref } : baseBranch ? { baseBranch } : {}) })) ?? input.repos.map((repo) => ({ repo })),
       ...(input.prompt.trim() ? { prompt: input.prompt } : {}),
       ...(input.environment ? { environment: input.environment } : {}),
@@ -519,6 +527,20 @@ export class HttpApi implements SandApi {
 
   async revokeService(appId: string): Promise<void> {
     await this.json("DELETE", `/v1/services/${encodeURIComponent(appId)}/grant`);
+  }
+
+  async listComputers(): Promise<{ available: boolean; computers: Computer[] }> {
+    try {
+      return await this.json<{ available: boolean; computers: Computer[] }>("GET", "/v1/computers");
+    } catch (error) {
+      // A control plane before the local agent has no such path.
+      if (error instanceof ApiError && error.status === 404) return { available: false, computers: [] };
+      throw error;
+    }
+  }
+
+  async revokeComputer(id: string): Promise<void> {
+    await this.json("DELETE", `/v1/computers/${encodeURIComponent(id)}`);
   }
 
   async getNotifySettings(): Promise<TeamsNotifySettings> {

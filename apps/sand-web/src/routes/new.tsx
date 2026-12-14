@@ -3,6 +3,8 @@
 //   shows the progress, and the prompt starts when the agent is ready.
 // - A sandbox with a chat: the prompt goes to that chat. A prompt for a stopped cloud sandbox starts it.
 // - A sandbox with a link and no chat: POST /v1/sessions with `sandboxId` and `startBridge`.
+// - Where "New Docker sandbox on <computer>" (docs/host-agent.md, section 7): POST /v1/sessions with
+//   `sandbox.new.computer`; the local agent of the computer makes the sandbox. Only online computers show.
 // Preview.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -20,6 +22,8 @@ import { checkState, needsCheck, OUTSIDE_LIST_LINE, outsideList, repoBindings, r
 
 /** The value of the Where selector for a new cloud sandbox. A sandbox ID never has this value. */
 const NEW = "new";
+/** The start of the value of the Where selector for a new sandbox on a computer of the local agent. */
+const ON = "computer:";
 
 const modelKey = (harness: string) => `sand.model.${harness}`;
 /** The model that the person chose for a harness the last time. Local storage can be blocked. */
@@ -36,6 +40,8 @@ export function NewSessionPage() {
   const repoList = useAsync(() => api.listRepositories().catch(() => null), []);
   const repos = repoList?.repositories ?? null;
   const harnesses = useAsync(() => api.listHarnesses(), []);
+  const computerList = useAsync(() => api.listComputers().catch(() => null), []);
+  const computers = (computerList?.computers ?? []).filter((c) => c.online);
   const account = useAsync(() => api.getAccount(), []);
   const { sandbox: preset } = useSearch({ from: "/new" });
   const [where, setWhere] = useState<string | null>(preset ?? null);
@@ -58,8 +64,9 @@ export function NewSessionPage() {
   const sandboxes = overview?.sandboxes ?? [];
   const usable = (s: SandboxInfo) => s.chatSessionId !== null || s.reachable;
   // The default: a new cloud sandbox. With no cloud: the first sandbox that can take the prompt.
-  const chosen = where ?? (cloud ? NEW : sandboxes.find(usable)?.id ?? null);
-  const sandbox = chosen && chosen !== NEW ? sandboxes.find((s) => s.id === chosen) ?? null : null;
+  const chosen = where ?? (cloud ? NEW : sandboxes.find(usable)?.id ?? (computers[0] ? `${ON}${computers[0].id}` : null));
+  const computer = chosen?.startsWith(ON) ? computers.find((c) => `${ON}${c.id}` === chosen) ?? null : null;
+  const sandbox = chosen && chosen !== NEW && !computer ? sandboxes.find((s) => s.id === chosen) ?? null : null;
   const isNew = chosen === NEW && cloud !== null;
   const fixedAgent = sandbox !== null && sandbox.chatSessionId !== null;
   const activeChatId = sandbox?.chatSessionId ?? null;
@@ -89,7 +96,7 @@ export function NewSessionPage() {
   const noModel = !fixedAgent && modelList !== undefined && modelList !== null && available.length === 0;
   const listed = useMemo(() => repos ?? [], [repos]);
   const reposOk = !isNew || reposReady(selRepos, listed, checks);
-  const ready = !busy && !noModel && reposOk && prompt.trim() !== "" && (isNew || (sandbox !== null && usable(sandbox))) && (!fixedAgent || existingApproval?.mode !== undefined);
+  const ready = !busy && !noModel && reposOk && prompt.trim() !== "" && (isNew || computer !== null || (sandbox !== null && usable(sandbox))) && (!fixedAgent || existingApproval?.mode !== undefined);
 
   // A typed key or URL (also an Azure DevOps address) is accepted when the control plane says that it is reachable.
   useEffect(() => {
@@ -127,6 +134,13 @@ export function NewSessionPage() {
       if (isNew) {
         const { id } = await api.createSession({
           newSandbox: true, backendId: cloud!.backend, harness, repos: selRepos, repositoryBindings: repoBindings(selRepos, refs),
+          environment: "", prompt: text, approvalMode, ...(model ? { model } : {}),
+        });
+        return open(id);
+      }
+      if (computer) {
+        const { id } = await api.createSession({
+          newSandbox: true, computerId: computer.id, backendId: "docker", harness, repos: [],
           environment: "", prompt: text, approvalMode, ...(model ? { model } : {}),
         });
         return open(id);
@@ -175,12 +189,14 @@ export function NewSessionPage() {
 
   const hint = isNew
     ? "A new cloud sandbox starts for this chat. This takes about one minute. The chat opens now and shows the progress."
+    : computer
+      ? `The local agent of ${computer.name} makes a Docker sandbox for this chat. The chat opens now and shows the progress.`
     : sandbox?.chatSessionId
       ? `The prompt goes to the chat of ${sandbox.name}.${sandbox.state === "stopped" || sandbox.state === "idle" ? " The sandbox starts first." : ""}`
       : sandbox
         ? `A new chat starts in ${sandbox.name}.`
         : overview && !cloud && sandboxes.length === 0
-          ? "You have no sandbox. Make one with \"sand new <name>\", then run \"sand agent <name>\"."
+          ? "You have no sandbox. Make one with \"sand new <name>\", then run \"sand agent <name>\". Or run \"sand host enable\" on your computer: the web app can then make sandboxes there."
           : "";
   const WhereIcon = isNew || sandbox?.backend.kind === "azure" ? Cloud : Container;
 
@@ -232,6 +248,7 @@ export function NewSessionPage() {
                 <select aria-label="Where" value={chosen ?? ""} onChange={(e) => setWhere(e.target.value)} className={chipSelect}>
                   {!chosen && <option value="">Choose a sandbox</option>}
                   {cloud && <option value={NEW}>New cloud sandbox</option>}
+                  {computers.map((c) => <option key={c.id} value={`${ON}${c.id}`}>New Docker sandbox on {c.name}</option>)}
                   {sandboxes.length > 0 && (
                     <optgroup label="Your sandboxes">
                       {sandboxes.map((s) => (

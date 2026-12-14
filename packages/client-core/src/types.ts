@@ -118,6 +118,25 @@ export interface Backend {
   detail?: string;
 }
 
+/**
+ * A computer of the local agent of the person (docs/host-agent.md): `sand host enable` registered it. `online`: the
+ * control plane reached its agent now.
+ */
+export interface Computer {
+  id: string;
+  name: string;
+  platform: "windows" | "darwin" | "linux";
+  version: string;
+  online: boolean;
+  /** The time of the last check of the online state (ISO). Null: no check. */
+  checkedAt: string | null;
+  /** The time of the last heartbeat of the agent (ISO). Null: none yet. */
+  lastSeenAt: string | null;
+  createdAt: string;
+  /** Why the computer is offline. */
+  detail?: string;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;
@@ -288,6 +307,11 @@ export interface NewSessionInput {
   newSandbox?: boolean;
   /** Name requested for a newly-created cloud sandbox. */
   sandboxName?: string;
+  /**
+   * With `newSandbox`: make a Docker sandbox on this computer of the local agent (docs/host-agent.md), not a cloud
+   * sandbox. `backendId` is then "docker", and `repos` must be empty.
+   */
+  computerId?: string;
   repos: string[];
   /**
    * Ordered project bindings preserve an optional branch override. `ref` (a branch, a tag or a commit ID) is the
