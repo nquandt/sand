@@ -15,7 +15,7 @@
  *   arguments name the same repository.
  */
 import { repoKey } from "@sand/repo-key";
-import { pullRequestTool } from "./session-policy.ts";
+import { effectiveCall, pullRequestTool } from "./session-policy.ts";
 
 /** A create or an update of a pull request in a request body. */
 export interface PullRequestCall {
@@ -63,10 +63,12 @@ export function pullRequestCalls(body: ArrayBuffer | Uint8Array | undefined): Ma
     const key = idKey(message.id);
     const name = message.params.name;
     if (key === null || typeof name !== "string") continue;
-    const args = isObject(message.params.arguments) ? message.params.arguments : {};
-    const kind = pullRequestTool(name, args)?.kind;
+    // A call through the meta-tool `call_tool` of a gateway is the call of the tool that it names.
+    const call = effectiveCall(name, isObject(message.params.arguments) ? message.params.arguments : {});
+    if (!call) continue;
+    const kind = pullRequestTool(call.name, call.args)?.kind;
     if (kind !== "create" && kind !== "update") continue;
-    calls.set(key, { tool: name, kind, args });
+    calls.set(key, { tool: call.name, kind, args: call.args });
   }
   return calls;
 }

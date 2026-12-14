@@ -181,6 +181,12 @@ The policy:
   `create_or_update_file`, `delete_file`, `create_branch`, `repo_create_branch`, `repo_file_write`) are refused; with
   `push-branch` their `branch` (or `branchName`) must be under the prefix.
 
+**A call through `call_tool`.** An MCP gateway can give the meta-tool `call_tool({ name, arguments })`, which calls
+the tool `name` (Switchboard does). For the policy, and for the record of the pull requests (below), such a call is
+the call of the tool that it names, with the inner arguments (`effectiveCall` in `src/control/session-policy.ts`). A
+`call_tool` that names no tool, names `call_tool` again, or has arguments that are not an object is refused when the
+session has a policy.
+
 A relay call of such a sandbox with a `content-encoding` (a compressed body, which Sand cannot read) gets 415.
 Each relayed call of a sandbox with a policy also carries `x-sand-policy: <the policy as JSON>`, so that a gateway can
 apply the same rules to tools that Sand does not know. A tool whose name does not say pull request is not checked by

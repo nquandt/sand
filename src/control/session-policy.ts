@@ -167,8 +167,34 @@ function pullRequestRefusal(policy: SessionPolicy["pullRequest"], name: string, 
   return null;
 }
 
-/** Why the policy refuses this tool call, or null. `args`: the arguments of the call. */
-export function toolRefusal(policy: SessionPolicy, name: string, args: Record<string, unknown>): string | null {
+/** The meta-tool of an MCP gateway that calls a different tool: `call_tool({ name, arguments })`. */
+const CALL_TOOL = "call_tool";
+
+/**
+ * The tool that a `tools/call` really calls. An MCP gateway can give a meta-tool `call_tool(name, arguments)` that
+ * calls any tool by its name; the policy and the record of the pull requests must see that tool, not the meta-tool.
+ * Null: a `call_tool` that names no tool, names `call_tool` again, or has arguments that are not an object. The
+ * gateway refuses such a call; the policy refuses it also (it cannot know the tool).
+ */
+export function effectiveCall(name: string, args: Record<string, unknown>): { name: string; args: Record<string, unknown> } | null {
+  if (bareToolName(name) !== CALL_TOOL) return { name, args };
+  const inner = args.name;
+  if (typeof inner !== "string" || bareToolName(inner) === CALL_TOOL) return null;
+  const innerArgs = args.arguments;
+  if (innerArgs === undefined) return { name: inner, args: {} };
+  if (!innerArgs || typeof innerArgs !== "object" || Array.isArray(innerArgs)) return null;
+  return { name: inner, args: innerArgs as Record<string, unknown> };
+}
+
+/**
+ * Why the policy refuses this tool call, or null. `args`: the arguments of the call. A call through the meta-tool
+ * `call_tool` is the call of the tool that it names (`effectiveCall`).
+ */
+export function toolRefusal(policy: SessionPolicy, calledName: string, calledArgs: Record<string, unknown>): string | null {
+  if (policy.pullRequest === undefined && policy.git === undefined) return null;
+  const call = effectiveCall(calledName, calledArgs);
+  if (!call) return `sand: ${calledName} is refused: this session has a policy, and the call does not name one tool with an object of arguments.`;
+  const { name, args } = call;
   const tool = bareToolName(name);
   if (policy.pullRequest !== undefined) {
     const pr = pullRequestTool(name, args);
