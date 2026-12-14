@@ -409,6 +409,18 @@ describe("computers of the local agent", () => {
       ]);
     });
 
+    test("an image of the request goes to the agent; a cloud sandbox takes no image", async () => {
+      const started = link.bridgeStarted();
+      const made = await create({}, { image: "ghcr.io/acme/dev:1" });
+      expect(made.status).toBe(201);
+      await started;
+      expect(dialer.calls.map(({ op, args }) => [op, args])).toEqual([
+        ["create", { sandboxId: made.body.sandbox.sandboxId, name: "fix-login", harness: "omp", image: "ghcr.io/acme/dev:1" }],
+      ]);
+      expect((await create({}, { image: "--privileged" })).status).toBe(400);
+      expect((await create({ sandbox: { new: { image: "ghcr.io/acme/dev:1" } } })).body.error.message).toContain('"image" is only for a new sandbox on a computer');
+    });
+
     test("the agent sets only the state, the endpoint and the credentials of the record; the endpoint one time", async () => {
       const started = link.bridgeStarted();
       const made = await create();
