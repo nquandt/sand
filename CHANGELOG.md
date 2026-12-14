@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+- Fix: session routes decode path parameters once. Request IDs with encoded characters work; invalid path encoding returns 400.
+
 
 - Security: `mcp.servers.<name>.enforce: true` makes the relay refuse gateway tool calls outside the session's stored `tools` patterns, including calls through `call_tool`; changing `?load=` cannot widen access. Default `false`; `GET /v1/version` advertises `mcp-tool-enforcement`.
 

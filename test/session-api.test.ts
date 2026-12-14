@@ -368,6 +368,40 @@ describe("session API", () => {
     expect((await call("GET", `/v1/sessions/${id}/requests?status=resolved`, alice)).status).toBe(400);
   });
 
+  test("request IDs with encoded path characters are answered once", async () => {
+    const { id, bridge } = await withBridge();
+    bridge.manual = true;
+    const sent = await prompt(id, "wait for requests");
+    const promptId = sent.body.prompt.id as string;
+    const requestIds = ["request/with/slash", "request with space", "request%2Ftext"];
+    const opened: AdapterEvent[] = requestIds.map((requestId) => ({
+      type: "request.opened",
+      request: {
+        id: requestId,
+        kind: "question",
+        title: "Pick",
+        questions: [{ id: "pick", text: "Pick", options: ["yes", "no"], multiSelect: false }],
+      },
+    }));
+    await bridge.emit([{ type: "turn.started", turnId: `turn_${promptId}`, origin: "prompt", promptId }, ...opened], promptId);
+
+    for (const [index, requestId] of requestIds.entries()) {
+      const answered = await call("POST", `/v1/sessions/${id}/requests/${encodeURIComponent(requestId)}`, alice, {
+        clientRequestId: `encoded-request-${index}`,
+        resolution: { type: "answer", values: [["yes"]] },
+      });
+      expect(answered.status).toBe(200);
+      expect(answered.body.resolved).toBe(requestId);
+    }
+  });
+
+  test("bad encoding in a session path returns 400 invalid", async () => {
+    const { id } = await withBridge();
+    const response = await call("POST", `/v1/sessions/${id}/requests/%ZZ`, alice, {});
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe("invalid");
+  });
+
   test("an answer made without a bridge is sent once after same-process hello", async () => {
     const { id, bridge, token } = await withBridge();
     bridge.manual = true;
