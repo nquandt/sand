@@ -432,6 +432,29 @@ export function patchLabels(current: Record<string, string>, change: unknown): R
   return next;
 }
 
+/**
+ * A pull request that the session opened (docs/git.md, "The pull requests of a session"). The control plane records it
+ * from the answer of the Git host to a successful create tool call through the MCP relay; never from the text of the
+ * agent. `repository` is a key of `@sand/repo-key`; `head` and `base` are branch names (no `refs/heads/`). `draft`,
+ * `head` and `base` are null when the answer did not give them.
+ */
+export const SessionPullRequest = z.object({
+  host: z.string(),
+  repository: z.string(),
+  number: z.number().int().positive(),
+  url: z.string(),
+  head: z.string().nullable(),
+  base: z.string().nullable(),
+  draft: z.boolean().nullable(),
+  sandboxId: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SessionPullRequest = z.infer<typeof SessionPullRequest>;
+
+/** The most pull requests that the control plane records for one session. */
+export const MAX_SESSION_PULL_REQUESTS = 100;
+
 export const Session = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -491,6 +514,11 @@ export const Session = z.object({
    * the agent waits for the answers of the prompt `promptId`. The status is `paused`; an answer resumes it. Null: not parked.
    */
   parked: z.object({ at: z.string(), promptId: z.string() }).nullable().default(null),
+  /**
+   * The pull requests that the session opened, the oldest first (docs/git.md, "The pull requests of a session"). Sand
+   * saw the answer of the Git host to each create; the text of the agent is not a source. An older control plane: [].
+   */
+  pullRequests: z.array(SessionPullRequest).default([]),
 });
 export type Session = z.infer<typeof Session>;
 

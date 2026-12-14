@@ -187,6 +187,81 @@ apply the same rules to tools that Sand does not know. A tool whose name does no
 Sand (for example `wit_work_item_link_write`, which links a work item to a pull request): the caller (Agent Plane)
 gives a persona with `pullRequest: "none"` no pull-request MCP server.
 
+## The pull requests of a session
+
+Sand records each pull request that a session opens. A service (Orchestra, Agent Plane, Footing) can then show "this
+run opened pull request X" and does not read the text of the agent.
+
+**Where Sand sees it.** The agent opens a pull request with an MCP tool through `/relay/<name>` (a gateway or a
+service relay; above). The answer of the Git host comes back through the control plane. The control plane reads the
+answer only for a `tools/call` (also in a batch) whose tool is a Create or an Update in the list of the policy (above:
+`pullRequestTool`), for example `create_pull_request`, `update_pull_request`, and `repo_pull_request_write` with
+`action` `create` or `update`. It reads a JSON answer and an event stream (`text/event-stream`), at most
+4 MiB (`OBSERVE_LIMIT`). The bytes go to the sandbox unchanged. Code: `src/control/pull-requests.ts`, called from the
+relay in `src/control/service.ts`.
+
+**What counts.** Only a JSON-RPC `result` with the same `id` as the call, with an HTTP status 2xx and no `isError`.
+The result is `structuredContent`, or the first text part that is a JSON object.
+
+- GitHub (`github.com` and a GitHub Enterprise Server): the address `html_url` (or `_links.html.href`, or the REST
+  `url` `https://api.github.com/repos/<owner>/<repo>/pulls/<n>`) must be `https://<host>/<owner>/<repo>/pull/<n>`.
+  The address gives the host, the repository and the number. `number`, when the answer has it, must be the same.
+  `head.ref`, `base.ref` and `draft` come from the answer. The GitHub MCP server can give a short answer
+  `{ "id", "url" }`: then `head`, `base` and `draft` come from the arguments of the same call (`head`, `base`, `draft`),
+  which the host accepted, and only when its `owner` and `repo` are the repository of the address. Else they are null.
+- Azure DevOps: `pullRequestId`, and the repository from `repository.webUrl`, or from the organization of
+  `repository.url` (or `url`) with `repository.project.name` and `repository.name`. An answer that gives only the
+  name of the repository and of the project (`@azure-devops/mcp` 2.11.1 gives `repository` and `project` as names)
+  counts when exactly one Azure DevOps repository of the session has
+  that name (and that project): in `policy.repositories`, `repos` or `usedRepos`. `sourceRefName`, `targetRefName` and `isDraft` come
+  from the answer. The address is `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>`.
+
+Sand never takes the number, the address or the repository from the arguments or the text of the agent. A result that
+does not name its repository records nothing.
+
+**What Sand keeps.** Table `session_pull_requests`: the session (the chat session of the sandbox at the call), the
+sandbox, the host, the repository key, the number, the address, `head`, `base`, `draft`, the time of the create and of
+the last update. One row for each session, repository and number; at most 100 for a session
+(`MAX_SESSION_PULL_REQUESTS`). A later create answer for the same pull request and an update answer change `head`,
+`base` and `draft` (a value that the answer does not give stays). An update of a pull request that the session did not
+open records nothing. A new row gets the audit record `pull_request.opened` (`sandboxId`, `sessionId`, `service`,
+`tool`, `host`, `repository`, `number`).
+
+**Who sees it.** The session shows `pullRequests` on `GET /v1/sessions/<id>` and in `GET /v1/sessions`, the oldest
+first. The usual access rules apply: the owner, and a service for the sessions that it made (`via`). A new row also
+writes the row `pull_request.opened` in the event feed of the service that made the session (`GET /v1/events`), only
+with `include=pull_requests` ([service-callers.md](service-callers.md#the-paths-a-service-can-use)). `sand sessions
+show <id>` shows one line for each, and `--json` gives the session with `pullRequests`.
+
+```json
+{
+  "pullRequests": [
+    {
+      "host": "github.com",
+      "repository": "octo/app",
+      "number": 7,
+      "url": "https://github.com/octo/app/pull/7",
+      "head": "agent/builder/fix",
+      "base": "main",
+      "draft": true,
+      "sandboxId": "<sandbox ID>",
+      "createdAt": "2026-12-14T10:00:00.000Z",
+      "updatedAt": "2026-12-14T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+**Limits.** Sand does not see these pull requests:
+
+- A pull request that a person or another program opens outside the relay (the web page of the host, a token outside
+  the sandbox), and a call to an MCP server that the sandbox reaches directly, not through `/relay/<name>`.
+- A pull request that `git push` opens with push options or a server hook: the Git proxy sees the push, not a pull
+  request.
+- A tool that is not a Create or an Update in the list of the policy (for example the Copilot tools that open a
+  pull request, and an auto-complete update), an answer with no JSON object, an answer larger than 4 MiB before the result, and a compressed request body.
+- A merge, a close or a change of the state. The row keeps no state.
+
 ## Who the Git host sees
 
 The token is a user token of a GitHub App ("user-to-server"). The permissions are those that the engineer has and the App has, in the repositories where an administrator installed the App. GitHub shows the engineer as the person who pushed. No engineer makes a personal access token, and no shared service token exists.
