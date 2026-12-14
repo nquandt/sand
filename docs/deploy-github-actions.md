@@ -59,7 +59,7 @@ because only that deploy adds the SPA redirect addresses.
 
    | Name | Value |
    | --- | --- |
-   | `SAND_POC_PROFILE` | The whole JSON of your profile (for example `~/.sand/poc-deploy.json`). The workflow removes `releaseDir` and `identities`, because their paths are on your computer. |
+   | `SAND_POC_PROFILE` | The whole JSON of your profile (for example `~/.sand/poc-deploy.json`). The workflow removes `releaseDir` and `identities`, because their paths are on your computer, and sets `registry` to `ghcr.io/<owner>` (the owner of the repository). |
    | `SAND_POC_IDENTITIES` | Optional. The JSON of the identities file (`--identities`). With no value, the deploy removes the agent identities (as a deploy with no `--identities` does). |
 
    ```bash
@@ -104,7 +104,8 @@ a registry (no ACR Task). The job `image` runs on a GitHub-hosted runner (`ubunt
 environment `poc`: it logs in to `ghcr.io` with `docker/login-action` and the `GITHUB_TOKEN`, and builds and
 pushes with `docker/build-push-action` (linux/amd64, layer cache in the GitHub Actions cache). It pushes
 `sand-control:<version>` when the tag is not in the registry, and `iroh-relay:<version>-<digest>` when the profile has
-`dockerRelay` and the tag is not there. The deploy job needs it and then only checks that the images are there. The
+`dockerRelay` and the tag is not there. When the profile has `buildkitMirror`, it copies the pinned BuildKit image
+by digest into the registry (no build). The deploy job needs it and then only checks that the images are there. The
 platform builds the disk image from the source, so the deploy job needs no Docker.
 
 The deploy signs in to Azure again during the run. The federated assertion of the OIDC login lives about 5 minutes,

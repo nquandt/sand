@@ -62,6 +62,17 @@ The storage account is the one of the store (SQLite with Litestream).
 | `GET /bridge/v1/program` | Sandbox token | The chat bridge of the release: `version`, `sha256`, `size`, `minImage`, and `omp` (`version`, `sha256`, `size`) when the tool store has the pinned OMP. 404: the release has neither. |
 | `GET /bridge/v1/program/file` | Sandbox token | The bytes of the bridge. `sand-bridge-start` downloads it (docs/sandbox-updates-and-names.md, part 1). |
 | `GET /bridge/v1/omp/file` | Sandbox token | The bytes of the pinned OMP from the tool store. `sand-bridge-start` downloads it through `/bridge/*`, which the egress proxy always passes. |
+| `POST /v1/release/<target>/ticket` | Entra | A download ticket for that program. It is good for 10 minutes. |
+| `GET /v1/setup` | No | The `control` and `entra` values for the `config.json` of a new CLI. They are public IDs. |
+
+A terminal command (`curl`) and a browser download cannot send the Entra token. Thus the page gets a ticket,
+and the address `GET /v1/release/<target>?ticket=<ticket>` needs no other sign-in.
+The ticket is sealed with the key of the service and is for one target only. The service keeps no memory of it.
+
+The service gives only the release of its own version.
+A CLI that is too old for the service (status 426 on the other paths) can use the release paths. That is how it gets the new version.
+
+Settings of the service: `SAND_RELEASE_ACCOUNT` and `SAND_RELEASE_CONTAINER` (Blob Storage), or `SAND_RELEASE_DIR` (a folder, for tests).
 
 ### Vetted tools
 
@@ -74,17 +85,6 @@ are in the release container at `tools/<tool>/<version>/<file>` (`toolPath`), on
 - To move to a new OMP: test it, then change `OMP_RELEASE` (version and SHA-256) and release. The next deploy uploads
   it one time; running sandboxes get it at their next bridge update.
 - Without the pinned version in the store, sandboxes use the OMP of their image.
-| `POST /v1/release/<target>/ticket` | Entra | A download ticket for that program. It is good for 10 minutes. |
-| `GET /v1/setup` | No | The `control` and `entra` values for the `config.json` of a new CLI. They are public IDs. |
-
-A terminal command (`curl`) and a browser download cannot send the Entra token. Thus the page gets a ticket,
-and the address `GET /v1/release/<target>?ticket=<ticket>` needs no other sign-in.
-The ticket is sealed with the key of the service and is for one target only. The service keeps no memory of it.
-
-The service gives only the release of its own version.
-A CLI that is too old for the service (status 426 on the other paths) can use the release paths. That is how it gets the new version.
-
-Settings of the service: `SAND_RELEASE_ACCOUNT` and `SAND_RELEASE_CONTAINER` (Blob Storage), or `SAND_RELEASE_DIR` (a folder, for tests).
 
 ## The installation on a computer
 
@@ -104,7 +104,7 @@ with the same arguments. An update does not change the loader. Thus an update re
 An engineer needs only the address of the control plane and a work account. The steps for the engineer are in `docs/guide.md`.
 
 1. The engineer opens the page of the control plane and signs in.
-2. The section "Install sand on a computer" gives one terminal command for the system of the engineer.
+2. The section "The sand CLI" of Settings gives one terminal command for the system of the engineer.
 3. The command downloads the program with a ticket, and then it runs `<program> install --control <address> --path`.
 
 `install` does these steps:
@@ -142,7 +142,7 @@ If step 3 or step 4 fails, the installed version does not change.
 
 There is no automatic update. The CLI writes a note when the control plane is newer, and the engineer decides when.
 
-A CLI that runs from a Git checkout is different: its `sand update` does `git pull --ff-only` and `bun install --frozen-lockfile`.
+A CLI that runs from a Git checkout is different: its `sand update` does `git fetch`, then `git merge --ff-only` of the upstream branch, and `bun install --frozen-lockfile`.
 
 ## The compatibility window
 

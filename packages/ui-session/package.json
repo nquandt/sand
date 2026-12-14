@@ -8,15 +8,15 @@
     "./*": "./src/*"
   },
   "dependencies": {
-    "@pierre/diffs": "1.7.1",
+    "@pierre/diffs": "1.7.3",
     "@sand/client-core": "workspace:*",
-    "@tanstack/react-virtual": "3.14.28",
+    "@tanstack/react-virtual": "3.14.34",
     "clsx": "^2.1.1",
-    "dompurify": "3.5.0",
-    "lucide-react": "^1.80.0",
-    "marked": "18.3.0",
-    "remend": "1.5.1",
-    "tailwind-merge": "^3.7.1"
+    "dompurify": "3.5.1",
+    "lucide-react": "^1.91.0",
+    "marked": "18.4.1",
+    "remend": "1.5.2",
+    "tailwind-merge": "^3.7.3"
   },
   "peerDependencies": {
     "react": "19.3.1",

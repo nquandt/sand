@@ -1,6 +1,6 @@
 # Session state outside the sandbox
 
-Status: design for the work in progress (issue #81 follow-up). Parts A and B are built; parts C and D are not built.
+Status: parts A, B, C, D1 and D2 are built (section 7). Section 5 lists the steps of the move that are not built yet.
 
 ## 1. Decision
 
@@ -186,10 +186,10 @@ A purge that removes the kept state is a separate, explicit operation. Archive d
 - `sand delete` still removes the record and archives the chat session.
 - **Automatic retirement.** Every 15 minutes the control plane (the writer) retires each cloud sandbox with no
   activity for 48 hours (`SAND_AUTO_RETIRE_HOURS`; `0` turns it off). Activity is an event of the chat session (a
-  prompt, a turn, a notice), a prompt in the queue or in progress, or an open terminal (`sand code`, `sand ssh`,
+  prompt, a turn, a notice), a prompt in the queue or in progress, or an open terminal (`sand code`, `sand attach`,
   `sand agent`: its keep-alive). The retirement is the same as `sand retire` with no `--interrupt`, and the notice
   names the time of the last activity. A sandbox whose chat session has no checkpoint, or that has no chat session,
-  is not retired automatically. A local (Docker) sandbox is never retired automatically: the control plane cannot remove
+  is not retired automatically. A sandbox with `sand keep` is not retired automatically. A local (Docker) sandbox is never retired automatically: the control plane cannot remove
   compute on a person's computer. An archived sandbox is retired too, 48 hours after its archive or its last activity;
   its chat session stays archived and comes back with new compute after a restore (or `sand start`). The audit entry `sandbox.retire` has `automatic: true` and `idleSince`. With no
   `SAND_PUBLIC_URL`, the sweep waits for the first request after a start of the service (it needs the address).
