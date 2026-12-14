@@ -1,7 +1,7 @@
 # Repositories in a sandbox (design)
 
-Status: slices R1, R2, R4 (see "Built: R1, R2, R4" in section 6) and R13 (section 4) are built; the rest is a proposal. It answers the
-question "can a sandbox get an arbitrary Git repository?". It uses the rules of `git.md` (the sandbox holds no Git
+Status: slices R1, R2, R4 (see "Built: R1, R2, R4" in section 6), R13 (section 4) and the run policy of S7
+(section 8) are built; the rest is a proposal. It answers the question "can a sandbox get an arbitrary Git repository?". It uses the rules of `git.md` (the sandbox holds no Git
 token), the items S1 and S7 of platform ADR 0013 (typed agent runs), and the grant model of platform ADR 0012 (a
 connection to a sandbox is a grant).
 
@@ -366,19 +366,19 @@ requests, the grants, `sand approve`) are built; the card in the session (A3) is
 Platform ADR 0015 (decision 4, gap 1) adds a list for each sandbox on top of the list of the deployment: the
 session policy `policy.repositories` ([git.md](git.md#the-policy-of-a-session)).
 
-- The field: at most 20 repository keys of `@sand/repo-key` (`src/contract/session.ts:195`), one repository each, no
-  wildcard or owner prefix, checked by `sessionPolicyProblem` (`src/contract/session.ts:219`). It is stored with the
-  policy of the sandbox (`sandbox_policies.repositories`, `src/control/sessions/schema.ts:179`).
+- The field: at most 20 repository keys of `@sand/repo-key` (`src/contract/session.ts:238`), one repository each, no
+  wildcard or owner prefix, checked by `sessionPolicyProblem` (`src/contract/session.ts:262`). It is stored with the
+  policy of the sandbox (`sandbox_policies.repositories`, `src/control/sessions/schema.ts:194`).
 - The Git proxy: after the list of the deployment and before the approvals (`proxyDecision`,
-  `src/control/git-access.ts:400-407`). A key outside it is refused for read and write with no request; audit
-  `git.refused`, `reason: "not_in_run_policy"`, with `sessionId` (`src/control/service.ts:2251-2263`).
-- A clone at create (`repos`) must be in the list, else 400 (`src/control/sessions/api.ts:988-991`).
+  `src/control/git-access.ts:403-408`). A key outside it is refused for read and write with no request; audit
+  `git.refused`, `reason: "not_in_run_policy"`, with `sessionId` (`src/control/service.ts:2333-2341`).
+- A clone at create (`repos`) must be in the list, else 400 (`src/control/sessions/api.ts:1235-1238`).
 - Required (with `git`) on a session with a sandbox that an agent host makes for a person, 400 `policy_required`
-  (`src/control/sessions/api.ts:935`). An app-only service has a window: since 0.32.0 a missing policy gives 201,
-  `x-sand-deprecation: policy-required-next-minor` and the audit record `session.policy_missing`; it goes on in
-  0.33.0, and a later release makes it 400 (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:114`). Optional
-  for a person's own session and for an agent owner.
-- A later policy (`PATCH /v1/sessions/<id>`) can only narrow it (`policyWidening`, `src/contract/session.ts:257`).
+  (`src/control/sessions/api.ts:1175-1176`). An app-only service has a window: since 0.32.0 a missing policy gives
+  201, `x-sand-deprecation: policy-required-next-minor` and the audit record `session.policy_missing`; it goes on in
+  0.33.0 and 0.34.0, and a later release makes it 400 (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:234`).
+  Optional for a person's own session and for an agent owner.
+- A later policy (`PATCH /v1/sessions/<id>`) can only narrow it (`policyWidening`, `src/contract/session.ts:300`).
 - Not covered: a sandbox made with `sand new` or `POST /v1/sandboxes` has no session policy; the MCP tools of a
   gateway (`github__*`) are not checked against the list by Sand (the relay sends the policy as `x-sand-policy`, so
   the gateway can).

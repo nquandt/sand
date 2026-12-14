@@ -20,7 +20,7 @@ The Sand web app uses the responsive skeleton in `@sand/ui-session`.
 ## Compatibility
 
 `GET /v1/version` (no sign-in) gives the deployed version, the API version of Sand and what this version needs from
-the other products: `{ "version": "0.30.0", "api": 1, "minClient": "...", "image": 32, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
+the other products: `{ "version": "0.34.0", "api": 1, "minClient": "...", "image": 40, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
 
 What Sand needs from the other products:
 
@@ -42,9 +42,10 @@ break and the consumers that it affects, each consumer has an open pull request,
 
 ## Release and deploy
 
-Sand deploys alone (platform ADR 0008): everything it runs on is in the resource group `rg-sand`, with its own registry
-(`<registry>`). A tag `v<version>` (the version in `package.json` and `CHANGELOG.md`) runs `release.yml`: the tests, the
-GitHub Release, and the deploy to the POC (`deploy-poc.yml`), which builds the image `sand-control:<version>`. A manual
+Sand deploys alone (platform ADR 0008): everything it runs on is in the resource group `rg-sand`. Its images are in
+GitHub Container Registry (`ghcr.io/<owner>`). A tag `v<version>` (the version in `package.json` and `CHANGELOG.md`) runs `release.yml`: the tests, the
+GitHub Release, and the deploy to the POC (`deploy-poc.yml`), which builds the image `sand-control:<version>` and pushes it
+to GitHub Container Registry. A manual
 run of deploy-poc on a tag deploys that version again. See [docs/release.md](docs/release.md) and
 [docs/deploy-github-actions.md](docs/deploy-github-actions.md).
 
