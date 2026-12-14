@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { computerName, hostPlatform, parseImages } from "../src/cli/host.ts";
-import { agentArgv, installService, launchdPlist, removeService, servicePlan, systemdUnit, systemdWord, windowsArg, windowsTask } from "../src/host/service.ts";
+import { agentControlUrl, computerName, enableNotes, hostPlatform, hostUnsupported, parseImages, revokedSteps } from "../src/cli/host.ts";
+import { agentArgv, installService, launchdPlist, removeService, retireService, servicePlan, systemdEnvironment, systemdUnit, systemdWord, windowsArg, windowsTask } from "../src/host/service.ts";
 
 /** The service of the person for the local agent (docs/host-agent.md, section 6): the generated text and commands. */
 
@@ -109,10 +109,11 @@ describe("the service of the local agent", () => {
     expect(plan.remove).toEqual([["launchctl", "bootout", "gui/501/dev.sand.host"]]);
   });
 
-  test("Linux: a systemd user unit, quoted, restart only after a failure", () => {
+  test("Linux: a systemd user unit, quoted, restart only after a failure and at most 5 in 10 minutes", () => {
     expect(systemdUnit(linux)).toBe(`[Unit]
 Description=sand host: the local agent of sand (docs/host-agent.md)
-After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -125,6 +126,9 @@ RestartSec=10
 WantedBy=default.target
 `);
     expect(systemdWord('a"b\\c%d$e')).toBe('"a\\"b\\\\c%%d$$e"');
+    // Environment= does not expand "$": a PATH with "$" stays as it is.
+    expect(systemdEnvironment('PATH=/opt/$x:/a"b%c')).toBe('"PATH=/opt/$x:/a\\"b%%c"');
+    expect(systemdUnit({ ...linux, path: "/opt/$x/bin" })).toContain('Environment="PATH=/opt/$x/bin"\n');
     const plan = servicePlan("linux", linux);
     expect(plan.files[0]!.path.replace(/\\/g, "/")).toBe("/home/ann/.config/systemd/user/sand-host.service");
     expect(plan.install).toEqual([
@@ -133,6 +137,30 @@ WantedBy=default.target
       ["systemctl", "--user", "restart", "sand-host.service"],
     ]);
     expect(plan.status).toEqual(["systemctl", "--user", "is-enabled", "sand-host.service"]);
+    // After a revoke the agent disables the unit with no stop of itself.
+    expect(plan.retire).toEqual([["systemctl", "--user", "disable", "sand-host.service"]]);
+  });
+
+  test("retire (after a revoke): Windows deletes the task, macOS only the file; then the files go", async () => {
+    const { mkdtempSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    expect(servicePlan("windows", windows).retire).toEqual([["schtasks", "/Delete", "/TN", "sand host", "/F"]]);
+    expect(servicePlan("darwin", mac).retire).toEqual([]);
+    const dir = mkdtempSync(join(tmpdir(), "sand-retire-"));
+    try {
+      const file = join(dir, "sand-host.service");
+      writeFileSync(file, "x");
+      const ran: string[][] = [];
+      await retireService({ files: [{ path: file, text: "x" }], install: [], remove: [], retire: [["systemctl", "--user", "disable", "u"]], status: [] }, async (argv) => {
+        ran.push(argv);
+        return { exitCode: 1, output: "no unit" };
+      });
+      expect(ran).toEqual([["systemctl", "--user", "disable", "u"]]);
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("install writes the files and runs the commands; a failed command stops it, except a bootout", async () => {
@@ -170,5 +198,41 @@ WantedBy=default.target
     expect(() => computerName("a\nb")).toThrow();
     expect(hostPlatform("win32")).toBe("windows");
     expect(hostPlatform("freebsd")).toBeNull();
+  });
+});
+
+describe("sand host enable: the checks and the notes", () => {
+  test("the control plane: https, or http on this computer only", () => {
+    expect(agentControlUrl("https://sand.example.com")).toBe("https://sand.example.com");
+    expect(agentControlUrl("http://localhost:8787")).toBe("http://localhost:8787");
+    expect(agentControlUrl("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787");
+    expect(agentControlUrl("http://[::1]:8787")).toBe("http://[::1]:8787");
+    expect(() => agentControlUrl("http://sand.example.com")).toThrow("https");
+    expect(() => agentControlUrl("http://10.0.0.5:8787")).toThrow("https");
+    expect(() => agentControlUrl("ftp://localhost")).toThrow("https");
+  });
+
+  test("macOS with Intel is refused with the reason; Linux gets the note of loginctl enable-linger", () => {
+    expect(hostUnsupported("darwin", "x64")).toContain("macOS with Intel");
+    expect(hostUnsupported("darwin", "arm64")).toBeNull();
+    expect(hostUnsupported("linux", "x64")).toBeNull();
+    expect(hostUnsupported("win32", "x64")).toBeNull();
+    expect(enableNotes("linux", "ann")).toEqual([expect.stringContaining("loginctl enable-linger ann")]);
+    expect(enableNotes("windows", "ann")).toEqual([]);
+    expect(enableNotes("darwin", "ann")).toEqual([]);
+  });
+
+  test("the steps of a revoke: stop the sandboxes, then the service, then the files; a failed step does not stop the rest", async () => {
+    const steps: string[] = [];
+    await revokedSteps({
+      stopAll: async () => {
+        steps.push("stop");
+        throw new Error("no docker");
+      },
+      retire: async () => void steps.push("retire"),
+      forget: () => void steps.push("forget"),
+      log: (line) => void steps.push(`log: ${line}`),
+    });
+    expect(steps).toEqual(["stop", "log: the stop of the sandboxes failed: no docker", "retire", "forget"]);
   });
 });

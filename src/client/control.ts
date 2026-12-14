@@ -396,8 +396,13 @@ export class ControlClient {
     return (await this.call<{ endpoint: string | null }>("GET", "/v1/link")).endpoint;
   }
 
+  /** A challenge for the registration of a computer (docs/host-agent.md, section 4.4): the agent key signs it. */
+  async computerChallenge(): Promise<string> {
+    return (await this.call<{ challenge: string }>("POST", "/v1/computers/challenge", {})).challenge;
+  }
+
   /** Register this computer for the local agent (docs/host-agent.md, section 4.4). The token is in this answer only. */
-  registerComputer(input: { name: string; endpoint: string; platform: string; version: string }) {
+  registerComputer(input: { name: string; endpoint: string; platform: string; version: string; challenge: string; signature: string }) {
     return this.call<{ computer: { id: string; name: string }; token: string; controlEndpoint: string }>("POST", "/v1/computers", input);
   }
 

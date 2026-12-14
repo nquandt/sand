@@ -2,7 +2,10 @@
  * The operations of the local agent on the Docker engine of the computer (docs/host-agent.md, section 3.3). The list
  * is fixed here: the control plane gives an operation and its checked arguments, never a Docker argument.
  */
-import { DEFAULT_IMAGE, SandError, type BackendKind, type SandboxRecord } from "../contract/types.ts";
+import { CLONE_PRELUDE, cloneSteps, type RepositoryCheck } from "../contract/repo-spec.ts";
+import { DEFAULT_IMAGE, SandError, type BackendKind, type ResourceLimits, type SandboxRecord } from "../contract/types.ts";
+import { writeInstructions } from "../control/instructions.ts";
+import { cloneTargets } from "../cli/repo-options.ts";
 import type { Engine } from "../engine/engine.ts";
 import { getHarness } from "../harness/registry.ts";
 import { COMPUTER_LABEL, HostError, MAX_SANDBOXES, type HostArgs, type HostErrorCode, type HostOp, type HostResult, type SandboxResult } from "./protocol.ts";
@@ -29,15 +32,32 @@ export interface HostOpsOptions {
   connect(record: SandboxRecord): Promise<string | null>;
   /** Tell the control plane the state of a sandbox (`PUT /v1/sandboxes/<id>`), with the endpoint when it is known. */
   report(record: SandboxRecord, endpoint?: string | null): Promise<void>;
+  /** Where the Git proxy clones a repository (`GET /v1/repositories/check`), as for `sand new --repo`. */
+  checkRepository(repo: string): Promise<RepositoryCheck>;
+  log?(line: string): void;
 }
+
+/**
+ * The size of a sandbox of the agent: fixed, not from the control plane. The Docker backend gives no limit to a
+ * sandbox with no `limits`; a control plane must not use all the CPU and memory of the computer.
+ */
+export const HOST_LIMITS: Required<Pick<ResourceLimits, "cpus" | "memoryMb">> = { cpus: 2, memoryMb: 4096 };
+
+/** The egress of a sandbox of the agent (docs/host-agent.md, section 8): why it is "open". */
+export const HOST_EGRESS = { mode: "open", allowHosts: [] } as const;
 
 /** The images that a new agent allows: the default image of `sand new` and the images of `--image`. */
 export function imageList(extra: readonly string[]): string[] {
   return [...new Set([DEFAULT_IMAGE, ...extra])];
 }
 
+/** A create that a delete cancelled: the create removes its sandbox and fails. */
+class Cancelled extends Error {}
+
 export class HostOps {
   private readonly backend: BackendKind;
+  /** The creates that run now: the sandbox ID to "a delete came". */
+  private readonly creating = new Map<string, { cancelled: boolean }>();
 
   constructor(private readonly options: HostOpsOptions) {
     this.backend = options.backend ?? "docker";
@@ -79,6 +99,21 @@ export class HostOps {
     }
   }
 
+  /** After a revoke: stop each sandbox of the agent that runs. The workspaces stay; the person deletes them. */
+  async stopAll(): Promise<string[]> {
+    const stopped: string[] = [];
+    for (const record of this.own()) {
+      if (record.state !== "running") continue;
+      try {
+        await this.options.engine.stop(record.id);
+        stopped.push(record.id);
+      } catch (error) {
+        this.options.log?.(`the stop of ${record.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return stopped;
+  }
+
   /** The sandbox of an ID, only when this agent made it. A sandbox of `sand new` is "not found". */
   private mine(sandboxId: string): SandboxRecord {
     const record = this.own().find((entry) => entry.id === sandboxId);
@@ -97,19 +132,73 @@ export class HostOps {
     }
     if (!chat) throw new HostError("refused", `the harness "${args.harness}" has no chat session`);
     if (this.own().length >= MAX_SANDBOXES) throw new HostError("conflict", `this computer has ${MAX_SANDBOXES} sandboxes of the local agent; delete one first`);
-    if (this.options.engine.list().some((record) => record.id === args.sandboxId)) throw new HostError("conflict", `a sandbox with the ID ${args.sandboxId} exists`);
-    const record = await this.options.engine.create(
-      {
-        name: args.name,
-        backend: this.backend,
-        image,
-        harness: args.harness,
-        ...(this.options.credentials ? { credentials: this.options.credentials } : {}),
-        labels: { [COMPUTER_LABEL]: this.options.computerId },
-      },
-      { id: args.sandboxId },
-    );
-    return this.connect(record);
+    if (this.creating.has(args.sandboxId) || this.options.engine.list().some((record) => record.id === args.sandboxId)) {
+      throw new HostError("conflict", `a sandbox with the ID ${args.sandboxId} exists`);
+    }
+    const state = { cancelled: false };
+    this.creating.set(args.sandboxId, state);
+    let made = false;
+    try {
+      // The repositories first: a repository that the person cannot clone fails before the container.
+      const clones = args.repos?.length ? await cloneTargets(args.repos, (repo) => this.options.checkRepository(repo)) : [];
+      const check = () => {
+        if (state.cancelled) throw new Cancelled(`the control plane deleted the sandbox ${args.sandboxId} during its create`);
+      };
+      check();
+      made = true;
+      const record = await this.options.engine.create(
+        {
+          name: args.name,
+          backend: this.backend,
+          image,
+          harness: args.harness,
+          ...(this.options.credentials ? { credentials: this.options.credentials } : {}),
+          limits: { ...HOST_LIMITS },
+          egress: { mode: HOST_EGRESS.mode, allowHosts: [] },
+          // The label of the computer last: the control plane cannot set it.
+          labels: { ...(args.labels ?? {}), [COMPUTER_LABEL]: this.options.computerId },
+        },
+        { id: args.sandboxId },
+      );
+      check();
+      if (record.state !== "running") throw new HostError("bad_state", `the new sandbox ${record.id} is ${record.state}`);
+      const endpoint = await this.options.connect(record);
+      check();
+      if (args.instructions) {
+        await writeInstructions(
+          { putFile: (path, data, mode) => this.options.engine.putFile(record.id, path, data, mode), getFile: (path) => this.options.engine.getFile(record.id, path) },
+          args.instructions,
+        );
+      }
+      // The same commands as `sand new --repo`: a fixed shell text, then each field as one argument.
+      for (const { spec, url } of clones) {
+        for (const step of cloneSteps(url, spec)) {
+          check();
+          const result = await this.options.engine.exec(record.id, { argv: ["sh", "-c", CLONE_PRELUDE, "sh", ...step], cwd: "/tmp" });
+          if (result.exitCode !== 0) {
+            const reason = new TextDecoder().decode(result.stderr).trim().split("\n").at(-1) || `exit code ${result.exitCode}`;
+            throw new HostError("backend", `the clone of ${spec.repo} failed: ${reason}`);
+          }
+        }
+      }
+      check();
+      await this.options.report(record, endpoint);
+      check();
+      return { sandboxId: record.id, state: record.state, endpoint };
+    } catch (error) {
+      // A create that did not finish leaves no container: the control plane has a failed record only.
+      if (made) {
+        await this.options.engine.delete(args.sandboxId).catch((failure: unknown) => {
+          if (!(failure instanceof SandError && failure.code === "not_found")) {
+            this.options.log?.(`the sandbox ${args.sandboxId} of a failed create was not deleted: ${failure instanceof Error ? failure.message : String(failure)}`);
+          }
+        });
+      }
+      if (error instanceof Cancelled) throw new HostError("conflict", error.message);
+      throw error;
+    } finally {
+      this.creating.delete(args.sandboxId);
+    }
   }
 
   private async start(sandboxId: string): Promise<SandboxResult> {
@@ -127,6 +216,12 @@ export class HostOps {
   }
 
   private async remove(sandboxId: string): Promise<SandboxResult> {
+    // A create that runs now: it removes its sandbox at its next step (a delete after a time-out of the control plane).
+    const running = this.creating.get(sandboxId);
+    if (running) {
+      running.cancelled = true;
+      return { sandboxId, state: "deleted" };
+    }
     const record = this.mine(sandboxId);
     await this.options.engine.delete(record.id);
     return { sandboxId, state: "deleted" };

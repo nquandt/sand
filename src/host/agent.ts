@@ -5,6 +5,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { userInfo } from "node:os";
 import {
   bytesOf,
   COMPUTER_ID,
@@ -36,11 +37,33 @@ export interface ComputerFile {
   images: string[];
 }
 
-/** Write a file that only the person can read (mode 0600; on Windows the profile folder protects it). */
+/**
+ * Windows: the command that gives only the person rights on a file. It removes the inherited rights: a `SAND_HOME`
+ * outside the profile (for example `C:\sand`) gives the group Users read rights by default.
+ */
+export function privateAclCommand(path: string, user: string): string[] {
+  return ["icacls", path, "/inheritance:r", "/grant:r", `${user}:F`];
+}
+
+/** The `DOMAIN\user` of this process on Windows. */
+export function windowsUser(env: Record<string, string | undefined> = process.env, name: string = userInfo().username): string {
+  return env.USERDOMAIN ? `${env.USERDOMAIN}\\${name}` : name;
+}
+
+/** Write a file that only the person can read: mode 0600, and on Windows an ACL of the person only, before the text. */
 function writePrivate(path: string, text: string): void {
   const next = `${path}.new`;
-  writeFileSync(next, text, { mode: 0o600 });
+  writeFileSync(next, "", { mode: 0o600 });
   chmodSync(next, 0o600);
+  if (process.platform === "win32") {
+    const argv = privateAclCommand(next, windowsUser());
+    const result = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) {
+      rmSync(next, { force: true });
+      throw new Error(`"${argv.join(" ")}" failed (exit code ${result.exitCode}): ${`${result.stdout}${result.stderr}`.trim()}`);
+    }
+  }
+  writeFileSync(next, text);
   renameSync(next, path);
 }
 
@@ -95,18 +118,57 @@ export function hostLog(home: string, now: () => Date = () => new Date()): (line
 
 // ------------------------------------------------------------------------------------------- the requests
 
+/** The most connections that the agent serves at the same time. A connection over the limit is refused. */
+export const MAX_CONNECTIONS = 16;
+/** The time from a new connection to the end of its request. */
+export const REQUEST_MS = 30_000;
+/** The time from the answer to the close of the connection by the control plane. */
+export const CLOSE_MS = 30_000;
+
+/** A timer of the agent; a test gives its own clock. */
+export type HostTimer = (ms: number, done: () => void) => { cancel(): void };
+const realTimer: HostTimer = (ms, done) => {
+  const handle = setTimeout(done, ms);
+  return { cancel: () => clearTimeout(handle) };
+};
+
 export interface HostAgentOptions {
   ops: HostOps;
+  /** The ID of this computer: each request must name it. */
+  computerId(): string;
   /** The endpoint ID that the agent accepts now (the heartbeat can change it). */
   controlEndpoint(): string;
-  /** After the answer to `revoked`: delete the token and stop. */
-  revoked(): void;
+  /** After the answer to `revoked`: stop the sandboxes of the agent, delete the token, and stop. */
+  revoked(): void | Promise<void>;
   log(line: string): void;
+  timer?: HostTimer;
+}
+
+/** The value of `work`, or a failure after `ms` on the timer. */
+function within<T>(timer: HostTimer, ms: number, what: string, work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const deadline = timer(ms, () => reject(new Error(`${what} took more than ${ms / 1000} s`)));
+    work.then(
+      (value) => {
+        deadline.cancel();
+        resolve(value);
+      },
+      (error: unknown) => {
+        deadline.cancel();
+        reject(error);
+      },
+    );
+  });
 }
 
 /** The checks and the work of the agent, with no transport: the tests call it directly. */
 export class HostAgent {
-  constructor(private readonly options: HostAgentOptions) {}
+  private readonly timer: HostTimer;
+  private active = 0;
+
+  constructor(private readonly options: HostAgentOptions) {
+    this.timer = options.timer ?? realTimer;
+  }
 
   /** True: the connection is from the control plane. Each other connection is closed before a byte is read. */
   accepts(remoteId: string): boolean {
@@ -119,6 +181,8 @@ export class HostAgent {
     try {
       const request = decodeRequest(bytes);
       op = request.op;
+      // The endpoint ID of the agent is public: the request must be for the registration of this computer.
+      if (request.computer !== this.options.computerId()) throw new HostError("refused", `the request is for the computer ${request.computer}, not for this computer`);
       const result = await this.options.ops.run(request.op, request.args as never);
       if (op !== "ping") this.options.log(`${[op, describe(request.args)].filter(Boolean).join(" ")}: ok`);
       return { reply: encodeReply({ v: 1, ok: true, result }), revoked: op === "revoked" };
@@ -139,20 +203,23 @@ export class HostAgent {
     }
     let revoked = false;
     try {
-      const stream = await connection.acceptBi();
-      const bytes = new Uint8Array(await stream.recv.readToEnd(MAX_HOST_MESSAGE));
+      // A connection that sends no request in time is closed (the close also ends the read).
+      const { stream, bytes } = await within(this.timer, REQUEST_MS, "the request", (async () => {
+        const stream = await connection.acceptBi();
+        return { stream, bytes: new Uint8Array(await stream.recv.readToEnd(MAX_HOST_MESSAGE)) };
+      })());
       const answer = await this.handle(bytes);
       revoked = answer.revoked;
       await stream.send.writeAll([...answer.reply]);
       await stream.send.finish();
       // The control plane closes the connection when it has the answer.
-      await connection.closed();
+      await within(this.timer, CLOSE_MS, "the close", connection.closed());
     } catch (error) {
       this.options.log(`a connection failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       connection.close(0n, []);
     }
-    if (revoked) this.options.revoked();
+    if (revoked) await this.options.revoked();
   }
 
   /** Accept connections until the endpoint closes. */
@@ -160,12 +227,20 @@ export class HostAgent {
     for (;;) {
       const incoming = await endpoint.acceptNext();
       if (!incoming) return;
+      if (this.active >= MAX_CONNECTIONS) {
+        this.options.log(`refused a connection: ${MAX_CONNECTIONS} connections are open`);
+        void incoming.refuse().catch(() => {});
+        continue;
+      }
+      this.active += 1;
       void (async () => {
         try {
-          const connection = await (await incoming.accept()).connect();
+          const connection = await within(this.timer, REQUEST_MS, "the handshake", (async () => (await incoming.accept()).connect())());
           await this.serve(connection);
         } catch (error) {
           this.options.log(`a connection did not open: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          this.active -= 1;
         }
       })();
     }
