@@ -27,7 +27,7 @@ Write down each value before you start. Do not put the values of a real tenant i
 | `<subscription>` | The ID of the Azure subscription of the control plane. | The organization. |
 | `<resource group>` | The resource group of the control plane. The script makes no resource group: it must exist. | You choose the name. |
 | `<region>` | The region of the resource group. | You choose. The sandbox group must be in a region that has Azure Container Apps Sandboxes (Not confirmed: check before use which regions). |
-| `<registry>` | The name of the Azure container registry. It must be in `<resource group>`. The script does not make it. | You choose the name. |
+| `<registry>` | The image registry, `ghcr.io/<owner>` (GitHub Container Registry, the owner of the repository). Nothing is made in Azure for it. | The GitHub owner of the repository. |
 | `<prefix>` | The start of the names of the resources. Default `sand`. | You choose, or keep the default. |
 | `<app name>` | The name of the Entra app registration of the API. The CLI app is `<app name>-cli`. Default `sand-control-plane`. | You choose, or keep the default. |
 | `<sandbox group>` | The name of the sandbox group (Azure Container Apps Sandboxes). | You choose the name. |
@@ -83,10 +83,10 @@ The code and the documents do not list the roles in one place. This table comes 
 
 | Step | What happens | Role that the person needs |
 |---|---|---|
-| 3 (deploy, base resources) | The script makes resources in `<resource group>`. The Bicep file makes role assignments on the Key Vault, on the registry and on the storage account. | Azure: "Owner" on `<resource group>`. Or "Contributor" together with "User Access Administrator" (or "Role Based Access Control Administrator"). The registry is in the same resource group. |
+| 3 (deploy, base resources) | The script makes resources in `<resource group>`. The Bicep file makes role assignments on the Key Vault and on the storage account. | Azure: "Owner" on `<resource group>`. Or "Contributor" together with "User Access Administrator" (or "Role Based Access Control Administrator"). |
 | 3 (deploy, Entra) | The script makes the app registrations `<app name>` and `<app name>-cli`, sets a scope, makes service principals, and makes the service principal of the sandbox API (`az ad sp create`). | Entra: a role that can make app registrations and service principals. Not confirmed: check before use which role (candidates: "Application Developer", "Application Administrator", "Cloud Application Administrator"). The default of a tenant can forbid users to register applications. |
 | 3 (deploy, sandbox group) | The script gives the identity of the service the role "Container Apps SandboxGroup Data Owner" on the sandbox group. | Azure: a role that can make role assignments on the sandbox group ("Owner" or "User Access Administrator"). |
-| 3 (deploy, image) | The image `sand-control:<tag>` must be in the registry. CI pushes it, or `--build local` builds it with the local `docker buildx` and pushes it (`az acr login`). The deploy reads the tags. | Azure: "AcrPush" on the registry (push and read), or "Contributor"/"Owner" on it. |
+| 3 (deploy, image) | The image `sand-control:<tag>` must be in the registry (`ghcr.io/<owner>`). CI pushes it with the `GITHUB_TOKEN`, or `--build local` builds it with the local `docker buildx` and pushes it (`docker login ghcr.io`). The deploy reads the tags. | GitHub: a token that can write packages of the owner (`write:packages`) for `--build local`. CI needs none beyond its `GITHUB_TOKEN`. |
 | 3 (deploy, secrets and release) | The deployer writes the secrets in the Key Vault and the `sand` programs in Blob Storage. The Bicep file gives the deployer "Key Vault Secrets Officer" and "Storage Blob Data Contributor". | Nothing more. The role of a new vault or account can need some minutes: the script waits. |
 | 4 (disk image) | The platform builds the disk image from the source (`aca sandboxgroup disk create --source`). No registry and no identity of the sandbox group. | Azure: a role that can make disk images in the sandbox group (the deployer). |
 | 4 (sandbox group) | Make the group and the disk image. | Gap: the repository does not tell the role. |
@@ -137,26 +137,21 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
    az group create --name <resource group> --location <region>
    ```
 
-4. Make the container registry in that resource group. The script does not make it.
+4. Images: no Azure registry is made. The images go to `ghcr.io/<owner>` (GitHub Container Registry). Nothing to run here
+   unless you use `--build local`: then sign in once with `docker login ghcr.io` (a token with `write:packages`).
 
-   ```
-   az acr create --name <registry> --resource-group <resource group> --sku Standard
-   ```
-
-   The registry has a fixed price for each day. The SKU is your decision (Not confirmed: check before use which SKU your rules need).
-
-5. Make the sandbox group. Do it before step 3.7 if you use cloud sandboxes (the usual case). See step 4 for the commands.
+5. Make the sandbox group. Do it before step 3.7 if you use cloud sandboxes (the usual case).
 
 6. Deploy the base resources and the control plane. This first deploy has no identities and no GitHub options.
 
    ```
-   bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry <registry> --sandbox-group <sandbox group> --allowed-users '["<engineer object ID>"]' --build local
+   bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry ghcr.io/<owner> --sandbox-group <sandbox group> --allowed-users '["<engineer object ID>"]' --build local
    ```
 
    The deploy does not build images in Azure (no ACR Task). The service image `sand-control:<tag>` must be in the
-   registry before the first change in Azure: `<tag>` is the version for a checkout of the release tag `v<version>`,
+   registry `ghcr.io/<owner>` before the first change in Azure: `<tag>` is the version for a checkout of the release tag `v<version>`,
    else the short commit. With no CI, `--build local` builds a missing image on this computer with `docker buildx`
-   (linux/amd64) and pushes it after `az acr login`; this needs Docker with buildx. With a GitHub Actions workflow
+   (linux/amd64) and pushes it after `docker login ghcr.io`; this needs Docker with buildx. With a GitHub Actions workflow
    (`.github/workflows/deploy-poc.yml`, job `image`, and `docs/deploy-github-actions.md`), CI builds and pushes the
    image of each tag, and the deploy only checks that it is there. Without the image and without `--build local`, the
    script stops before any change and says how to get the image. With `--docker-relay`, the same holds for the relay
@@ -234,7 +229,7 @@ Or `"dockerRelay": true` and `"relayAddressSpace": "10.61.0.0/16"` in the profil
 1. makes the Key Vault secret `relay-token` (random, never printed) if it is not there;
 2. checks that the image `iroh-relay:<version>-<digest>` is in the registry (one tag for each pinned version and
    content of `images/relay`: the release of n0, checked against its sha256, and the supervisor that stops the relay
-   after 10 minutes with no client). CI builds and pushes it (job `image` of `deploy-poc.yml`); with no CI,
+   after 10 minutes with no client). CI builds and pushes it to `ghcr.io/<owner>` (job `image` of `deploy-poc.yml`); with no CI,
    `--build local` builds it with the local `docker buildx` and pushes it. No ACR Task;
 3. makes, in the region of the sandbox group: the VNet `<prefix>-vnet` (the subnet `sandboxes`, a /24 delegated to
    `Microsoft.App/environments`, with the NSG `<prefix>-sandboxes-nsg`; the subnet `relay`, a /29 delegated to
@@ -618,7 +613,7 @@ Run the deploy script again. Repeat all flags of step 3 and add these. A flag th
 Each later change of the identities file (also a change of a Git policy) needs a new deploy of this kind.
 
 ```
-bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry <registry> --sandbox-group <sandbox group> --allowed-users '["<engineer object ID>"]' --identities <identities file> --github-client-id <GitHub client ID> --github-app-id <GitHub App ID> --github-app-key <key identifier> --build local
+bun scripts/deploy-control.ts --subscription <subscription> --resource-group <resource group> --registry ghcr.io/<owner> --sandbox-group <sandbox group> --allowed-users '["<engineer object ID>"]' --identities <identities file> --github-client-id <GitHub client ID> --github-app-id <GitHub App ID> --github-app-key <key identifier> --build local
 ```
 
 The script gives these rules:
@@ -626,7 +621,7 @@ The script gives these rules:
 - `--github-app-id` and `--github-app-key` must be given together, with `--github-client-id` of the same App. Else the script stops with exit code 2.
 - The script gives the identity of the service the role "Key Vault Crypto User" on each App key (the default key and the key of each App in `gitApps`), on the key and not on the vault. The named Apps have no flags: the identities file has the data.
 - With `--identities`, the script makes a federated credential (name `<prefix>-control`) on each blueprint. The credential trusts the managed identity of the service.
-- The script checks that the service image `sand-control:<tag>` is in the registry (CI pushes it; with no CI, add `--build local`), then deploys a new revision.
+- The script checks that the service image `sand-control:<tag>` is in the registry `ghcr.io/<owner>` (CI pushes it; with no CI, add `--build local`), then deploys a new revision.
 
 If the vault is in a different subscription, the script shows an `az role assignment create` command. Give it to a person with the access.
 
@@ -837,9 +832,9 @@ Use this list if you remove the deployment. The deletion commands are not in the
 | Role of the service on the App key | The script (`--github-app-key`) | "Key Vault Crypto User" on the key |
 | The relay for Docker (`--docker-relay`) | The Bicep file | `<prefix>-vnet`, `<prefix>-sandboxes-nsg`, `<prefix>-relay` (container group and VNet connection of the sandbox group), `<prefix>-relay-id`, the role "Sand relay operator (<prefix>, <resource group>)", the secret `relay-token`, the image `iroh-relay:<version>-<digest>` |
 | Managed identity, Key Vault, Log Analytics workspace, Container Apps environment, storage account, Container App | The Bicep file | `<prefix>-control-id`, `<prefix>-kv-<unique>`, `<prefix>-logs`, `<prefix>-env`, `<prefix>st<unique>`, `<prefix>-control` |
-| Role assignments of the Bicep file | The Bicep file | On the vault, the registry and the storage account |
-| Container image of the service | CI (`deploy-poc.yml`, job `image`) or `--build local` | `sand-control:<version>` (a release tag) or `sand-control:<commit>` in `<registry>` |
-| The registry, the resource group, the sandbox group, the base image and the disk image | You (steps 3 and 4) | |
+| Role assignments of the Bicep file | The Bicep file | On the vault and the storage account |
+| Container image of the service | CI (`deploy-poc.yml`, job `image`) or `--build local` | `sand-control:<version>` (a release tag) or `sand-control:<commit>` in `ghcr.io/<owner>` |
+| The resource group, the sandbox group, the base image and the disk image | You (the steps above) | |
 | Blueprints, their service principals and agent identities | `scripts/setup-identities.ts` (step 6) | The names that you gave |
 | Azure roles of the agent identities | You (step 6, the printed commands) | |
 
@@ -855,8 +850,7 @@ The code is correct where it differs from a document. The differences found whil
 3. `docs/git.md` lists the settings of the GitHub App without "expire user authorization tokens", "Workflows: no access" and "selected repositories only". Section 8 has them from the practice of the test.
 4. The header of `scripts/deploy-control.ts` says that the sign-in needs to "change the resource group and make an app registration". The Bicep file and the script also make role assignments. They need a role that can write role assignments.
 5. The deploy script and the Bicep file have no option for `SAND_GITHUB_HOST` and `SAND_GITHUB_CLIENT_SECRET`, but `docs/git.md` and `src/control/serve.ts` describe them (`docs/git.md` describes `SAND_GITHUB_API` and the host in the same way). For `github.com` with EMU the host setting is not needed.
-6. The documents say "the registry is not made by the script" but do not say that it must be in the same resource group as the deployment. The Bicep file reads it as an existing resource of that group.
-7. `docs/git.md` says that a named App needs no device flow, but that the control plane needs `--github-client-id` for the Git proxy. The deploy script only shows a warning, and does not stop, if `gitApps` has data and `--github-client-id` is absent.
+6. `docs/git.md` says that a named App needs no device flow, but that the control plane needs `--github-client-id` for the Git proxy. The deploy script only shows a warning, and does not stop, if `gitApps` has data and `--github-client-id` is absent.
 
 ## 18. Open gaps in the repository
 

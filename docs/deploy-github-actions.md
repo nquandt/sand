@@ -31,11 +31,10 @@ because only that deploy adds the SPA redirect addresses.
    ```
 
 2. Roles of its service principal, all in the resource group of the POC (`rg-sand`) and nowhere else:
-   - "Owner" on the resource group of the POC. The deploy makes role assignments (Key Vault, storage, the registry),
-     reads the images in the registry, and changes the Container App. The job `image` pushes the images to the registry
-     and the deploy job deletes old ones ("Contributor" or "Owner" on the registry has push and delete; "AcrPush" alone
-     has no delete). "Contributor" with
-     "Role Based Access Control Administrator" is the smaller choice.
+   - "Owner" on the resource group of the POC. The deploy makes role assignments (Key Vault, storage) and changes the
+     Container App. The images are in the GitHub Container Registry (`ghcr.io/<owner>`), not in Azure: the job `image`
+     pushes them with the `GITHUB_TOKEN`. "Contributor" with "Role Based Access Control Administrator" is the smaller
+     choice.
    - The sandbox group is in the same resource group. A sandbox group in another group of the same deployment needs
      "Owner" (or "Role Based Access Control Administrator") there too; that group then belongs to Sand.
 
@@ -100,19 +99,13 @@ service-only deploy (`--no-release`).
 
 The runner needs `bun`, `aca` and the Azure CLI. `jdx/mise-action` installs `bun` and `aca` (the Azure Container Apps
 sandboxes CLI) at the versions of `mise.toml`. The Azure CLI is on the `ubuntu-24.04` image.
-The images are built by GitHub Actions, not in the registry (no ACR Task: its build time is billed for each build). The
-job `image` runs on a GitHub-hosted runner (`ubuntu-24.04`), with the same
-environment `poc` and its federated credential: it signs in with `azure/login` and `az acr login`, and builds and
+The images are built by GitHub Actions and pushed to the GitHub Container Registry (`ghcr.io/<owner>`), not built in
+a registry (no ACR Task). The job `image` runs on a GitHub-hosted runner (`ubuntu-24.04`), with the same
+environment `poc`: it logs in to `ghcr.io` with `docker/login-action` and the `GITHUB_TOKEN`, and builds and
 pushes with `docker/build-push-action` (linux/amd64, layer cache in the GitHub Actions cache). It pushes
 `sand-control:<version>` when the tag is not in the registry, and `iroh-relay:<version>-<digest>` when the profile has
 `dockerRelay` and the tag is not there. The deploy job needs it and then only checks that the images are there. The
 platform builds the disk image from the source, so the deploy job needs no Docker.
-
-Before the deploy, the step "Registry cleanup" (`scripts/registry-cleanup.ts`) keeps the registry under the 10 GB of
-the Basic SKU: it keeps the newest 10 version tags of `sand-control`, the tag being deployed and the image of the live
-app, and deletes the other tags (commit tags of branch deploys too) and the untagged manifests with
-`az acr repository delete`. It never fails the deploy. A rollback to a version older than the newest 10 needs its
-image again: run the workflow for that tag (the job `image` builds it), or deploy with `--build local`.
 
 The deploy signs in to Azure again during the run. The federated assertion of the OIDC login lives about 5 minutes,
 and some steps take longer (the upload of the programs, a new disk image). So `scripts/deploy-control.ts` makes a fresh
