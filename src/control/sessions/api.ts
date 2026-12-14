@@ -1779,9 +1779,12 @@ export class SessionApi {
     if (session.mode !== "chat" || session.source !== "bridge" || !session.currentSandboxId) return { code: "conflict", message: "only the chat session of a sandbox parks" };
     if (session.parked) return { code: "parked", message: `the session is parked since ${session.parked.at}` };
     if (!this.files) return { code: "park_unsupported", message: "this control plane keeps no session files: a park needs a checkpoint" };
-    const sandbox = host?.cloudBackend ? (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId) : undefined;
-    if (!sandbox || sandbox.backend !== host?.cloudBackend || !host.stopSandbox) {
-      return { code: "park_unsupported", message: "only a cloud sandbox of the control plane parks; a local sandbox waits in memory" };
+    const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId);
+    // A sandbox on a computer of the local agent parks too (docs/host-agent.md, section 7): the agent stops it, and
+    // the answer starts it again, as for a prompt.
+    const onComputer = sandbox?.computer !== undefined && !session.via;
+    if (!sandbox || !host?.stopSandbox || (!onComputer && (!host.cloudBackend || sandbox.backend !== host.cloudBackend))) {
+      return { code: "park_unsupported", message: "only a cloud sandbox of the control plane or a sandbox on a computer parks; a local sandbox waits in memory" };
     }
     if (!this.hub.hasBridge(id)) return { code: "no_bridge", message: "the session has no connected bridge" };
     if (!this.bridgeInfo.get(id)?.features.includes(BRIDGE_FEATURE_PARK)) {
