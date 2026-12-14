@@ -7,6 +7,7 @@ import { api, apiMode } from "@/api.ts";
 import { useAsync } from "@sand/ui-session/lib/hooks.ts";
 import { SettingsPageFrame, SettingsSection, SettingsSignOutButton } from "@sand/ui-session/components/settings-page.tsx";
 import { Badge } from "@sand/ui-session/components/ui/badge.tsx";
+import { ComputersPanel } from "@/components/computers.tsx";
 import { InstallCliPanel, InstallAppPanel, LoginsPanel, ServicesPanel, TeamsNotificationsPanel, UsersPanel } from "@/components/settings-panels.tsx";
 export function SettingsPage() {
   const account = useAsync(() => api.getAccount(), []);
@@ -52,6 +53,9 @@ export function SettingsPage() {
             </li>;
           })}
         </ul>
+      </SettingsSection>
+      <SettingsSection title="Computers" hint="Your computers with the local agent (sand host enable). The web app makes Docker sandboxes on a computer that is online. A revoke stops its agent at once.">
+        <ComputersPanel />
       </SettingsSection>
       <SettingsSection title="Sandboxes" hint="See and clean up the sandboxes that run your sessions.">
         <Link to="/sandboxes" className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 hover:bg-accent">

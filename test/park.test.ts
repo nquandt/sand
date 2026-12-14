@@ -51,10 +51,13 @@ async function until(check: () => boolean | Promise<boolean>, what: string, ms =
 }
 
 /** A session API with a fake cloud backend ("azure"): the host records the stops and starts of the sandbox. */
-async function rig(options: { via?: string } = {}) {
+async function rig(options: { via?: string; computer?: string } = {}) {
   const store = await sqliteSessionStore();
   const dir = mkdtempSync(join(tmpdir(), "sand-park-"));
-  const sandbox: TerminalSandbox = { sandboxId: SANDBOX, name: "task1", backend: "azure", state: "running", harness: "omp", ...(options.via ? { via: options.via } : {}) };
+  const sandbox: TerminalSandbox = {
+    sandboxId: SANDBOX, name: "task1", backend: options.computer ? "docker" : "azure", state: "running", harness: "omp",
+    ...(options.via ? { via: options.via } : {}), ...(options.computer ? { computer: options.computer } : {}),
+  };
   const audits: { action: string; detail: Record<string, unknown> }[] = [];
   const api = new SessionApi(store, {
     heartbeatMs: 50, recoveryIntervalMs: 60 * 60_000, files: new DirSessionFiles(dir), sandboxes: async () => [sandbox],
@@ -339,6 +342,23 @@ test("park → answer → wake → continuation: the prompt stays processing whi
   expect(done.body.session).toMatchObject({ status: "idle", parked: null });
   expect((await r.store.item(r.id, "toolu_1"))?.item).toMatchObject({ status: "canceled", error: expect.stringContaining("parked") });
   expect(await r.store.parkOf(r.id)).toBeNull();
+});
+
+test("a sandbox on a computer of the local agent parks: the stop goes to the agent, and the answer starts it again", async () => {
+  const r = await rig({ computer: "cmp_0123456789abcdef0123" });
+  const { bridge, promptId } = await r.waiting();
+  const parked = await r.call("POST", `/v1/sessions/${r.id}/park`, { clientRequestId: "park-0001" });
+  expect(parked).toMatchObject({ status: 200, body: { parked: true, promptId } });
+  await until(() => r.stops.length === 1, "the sandbox stops");
+  r.setOnStart(async () => {
+    const next = FakeBridge.restart(bridge, r.fetch, "token");
+    next.processNumber++;
+    next.manual = false;
+    await r.connect(next, true);
+  });
+  await r.call("POST", `/v1/sessions/${r.id}/requests/q1`, { clientRequestId: "answer-0001", resolution: { type: "answer", values: [["postgres"]] } });
+  await until(async () => (await r.store.prompt(r.id, promptId))?.status === "completed", "the continuation completes the prompt");
+  expect(r.starts).toEqual([SANDBOX]);
 });
 
 test("a failed park: the turn goes on, and an answer that came during the try reaches the running harness", async () => {

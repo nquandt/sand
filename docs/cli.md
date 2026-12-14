@@ -143,6 +143,14 @@ Usage:
   sand notify [--json]                     Show the safe status of your Teams notification route.
   sand notify teams set|test|off           Set the webhook from standard input, send a test,
                                            or remove your personal webhook. The URL is never shown.
+  sand host enable [--name <name>] [--image <image>[,<image>...]]
+                                           (Preview.) Register this computer with your sign-in and
+                                           run the local agent as your service (no admin rights):
+                                           the web app can then make Docker sandboxes here.
+                                           Not on macOS with Intel. On Linux the service runs while
+                                           you are signed in (loginctl enable-linger: at boot).
+  sand host disable                        Stop and remove the service, and revoke this computer.
+  sand host status [--json]                Show the registration, the service and the control plane.
   sand profile [list|show [<name>]]        List the profiles, or show one.
   sand profile use <name> | --off          Set or clear the default profile of sand new.
   sand profile set|unset <name> <key> [<value>]

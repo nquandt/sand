@@ -790,6 +790,17 @@ export const CreateSessionBody = z.object({
        */
       feeds: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/)).max(50).optional(),
       defaultFeeds: z.boolean().optional(),
+      /**
+       * A computer of the local agent of the person (docs/host-agent.md, section 7): the agent makes a Docker sandbox
+       * there. Needs `backend: "docker"`. It takes `name`, `labels`, `image`, `repos` and `instructions`; not `from`,
+       * `feeds`, `mcp` or `policy`.
+       */
+      computer: z.string().regex(/^cmp_[0-9a-f]{20}$/).optional(),
+      /**
+       * Only with `computer`: an image of the list of the agent of that computer (`sand host enable --image`). No
+       * image: the first image of the list (`sand-base:latest`). The agent refuses an image that is not in its list.
+       */
+      image: z.string().regex(/^[a-z0-9][a-z0-9._/:@-]{0,199}$/).optional(),
     }).strict(),
   }).optional(),
   /**

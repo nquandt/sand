@@ -400,7 +400,27 @@ export interface SandboxHost {
   recreateSandbox?(input: { sandboxId: string; harness: string; progress: (text: string, level: "info" | "error") => Promise<void> }): Promise<boolean>;
   /** E8a: stop a cloud sandbox (the disk stays) after a park. Not there: the sandbox stays on (Azure suspends it later). */
   stopSandbox?(sandboxId: string): Promise<void>;
+  /**
+   * Why the person cannot make a sandbox on this computer of the local agent (docs/host-agent.md, section 7): no such
+   * computer, or it is revoked. Null: it can. Not there: the service has no computers.
+   */
+  computerProblem?(computerId: string): Promise<string | null>;
+  /** Make a Docker sandbox on a computer of the local agent and connect it. The session API starts the bridge after. */
+  computerSandbox?(input: {
+    sandboxId: string;
+    name: string;
+    harness: string;
+    computer: string;
+    repos?: RepoSpec[];
+    instructions?: string;
+    labels?: Record<string, string>;
+    /** An image of the list of the agent; the agent checks it. */
+    image?: string;
+  }): Promise<{ endpoint: string | null }>;
 }
+
+/** The new sandbox of a session: known before the sandbox exists. `computer`: on a computer of the local agent. */
+type SandboxPlan = { sandboxId: string; name: string; from?: string; labels?: Record<string, string>; feeds?: { names: string[]; defaults: boolean }; computer?: string; image?: string };
 
 /** The answer about the bridge after a start. */
 export type BridgeStart = { state: "started" | "running" | "connected" } | { state: "failed"; message: string };
@@ -1110,8 +1130,27 @@ export class SessionApi {
     if (body.sandbox) {
       if (body.sandboxId) throw new SessionApiError(400, "invalid", 'give "sandbox" or "sandboxId", not the two');
       if (body.mode !== "chat") throw new SessionApiError(400, "invalid", "only a chat session can make a sandbox");
-      if (!host?.cloudBackend) throw new SessionApiError(501, "not_implemented", "this control plane makes no cloud sandboxes");
-      if (body.backend !== host.cloudBackend) throw new SessionApiError(400, "invalid", `this control plane makes sandboxes on the backend "${host.cloudBackend}", not "${body.backend}"`);
+      const computer = body.sandbox.new.computer;
+      if (computer !== undefined) {
+        // A Docker sandbox on a computer of the local agent (docs/host-agent.md, section 7).
+        if (!host?.computerSandbox || !host.computerProblem) throw new SessionApiError(501, "not_implemented", "this control plane has no computers");
+        if (body.backend !== "docker") throw new SessionApiError(400, "invalid", `a sandbox on a computer is on the backend "docker", not "${body.backend}"`);
+        // The agent does a fixed list of steps (docs/host-agent.md, section 3.3): the repositories, the instructions and
+        // the labels are typed data for it. No MCP servers, policy, feeds or start from another sandbox.
+        const { name: _name, computer: _computer, labels: _labels, image: _image, ...other } = body.sandbox.new;
+        const extra = [
+          ...Object.keys(other).filter((key) => (other as Record<string, unknown>)[key] !== undefined),
+          ...(body.mcp !== undefined ? ["mcp"] : []),
+          ...(body.policy !== undefined ? ["policy"] : []),
+        ];
+        if (extra.length > 0) throw new SessionApiError(400, "invalid", `a new sandbox on a computer takes no ${extra.join(", ")}`);
+        const problem = await host.computerProblem(computer);
+        if (problem) throw new SessionApiError(400, "invalid", problem);
+      } else {
+        if (body.sandbox.new.image !== undefined) throw new SessionApiError(400, "invalid", '"image" is only for a new sandbox on a computer ("computer")');
+        if (!host?.cloudBackend) throw new SessionApiError(501, "not_implemented", "this control plane makes no cloud sandboxes");
+        if (body.backend !== host.cloudBackend) throw new SessionApiError(400, "invalid", `this control plane makes sandboxes on the backend "${host.cloudBackend}", not "${body.backend}"`);
+      }
       let chat = false;
       try {
         chat = getHarness(body.harness).chat === true;
@@ -1197,7 +1236,7 @@ export class SessionApi {
     }
     // A new sandbox: its ID and name are known now, thus the session has its sandbox from the start.
     // A name is not unique (0.20.0, docs/sandbox-updates-and-names.md, part 3): a name in use makes a new sandbox.
-    let plan: { sandboxId: string; name: string; from?: string; labels?: Record<string, string>; feeds?: { names: string[]; defaults: boolean } } | null = null;
+    let plan: SandboxPlan | null = null;
     if (body.sandbox) {
       const { name: given, from, labels, feeds, defaultFeeds } = body.sandbox.new;
       let source: TerminalSandbox | undefined;
@@ -1219,6 +1258,8 @@ export class SessionApi {
         ...(from ? { from } : {}),
         ...(labels ? { labels } : {}),
         ...(feeds !== undefined || defaultFeeds !== undefined ? { feeds: { names: feeds ?? [], defaults: defaultFeeds ?? true } } : {}),
+        ...(body.sandbox.new.computer ? { computer: body.sandbox.new.computer } : {}),
+        ...(body.sandbox.new.computer && body.sandbox.new.image ? { image: body.sandbox.new.image } : {}),
       };
       if (plan.feeds) {
         try {
@@ -1312,7 +1353,7 @@ export class SessionApi {
     if (plan && madeNow && created.status === 201) {
       // Not in the request: a sandbox takes some minutes. The client sees the progress in the transcript.
       const answer = (await created.clone().json()) as { session: Session };
-      void this.makeSandbox(host!, answer.session, plan, body.harness, clones, {
+      void this.makeSandbox(host!, user, answer.session, plan, body.harness, clones, {
         ...(body.mcp !== undefined ? { mcp: body.mcp } : {}),
         ...(body.instructions ? { instructions: body.instructions } : {}),
       });
@@ -1341,13 +1382,31 @@ export class SessionApi {
   /** Make the sandbox of a new session. A failure shows in the transcript, and the session becomes failed. */
   private async makeSandbox(
     host: SandboxHost,
+    user: SessionUser,
     session: Session,
-    plan: { sandboxId: string; name: string; from?: string; labels?: Record<string, string>; feeds?: { names: string[]; defaults: boolean } },
+    plan: SandboxPlan,
     harness: string,
     repos: RepoSpec[],
     layer: { mcp?: unknown; instructions?: string } = {},
   ): Promise<void> {
     try {
+      if (plan.computer) {
+        // The agent of the computer makes and connects the sandbox; then the bridge starts through sand-link.
+        const made = await host.computerSandbox!({
+          sandboxId: plan.sandboxId,
+          name: plan.name,
+          harness,
+          computer: plan.computer,
+          ...(repos.length > 0 ? { repos } : {}),
+          ...(layer.instructions ? { instructions: layer.instructions } : {}),
+          ...(plan.labels ? { labels: plan.labels } : {}),
+          ...(plan.image ? { image: plan.image } : {}),
+        });
+        if (!made.endpoint) throw new Error("the sandbox has no link to the control plane");
+        const bridge = await this.startBridge(user, session);
+        if (bridge.state === "failed") throw new Error(bridge.message);
+        return;
+      }
       const progress = (text: string, level: "info" | "error") => this.notice(session.id, text, level);
       const made = await host.newSandbox({ ...plan, harness, repos, progress, ...layer });
       if (!made.endpoint) throw new Error("the sandbox has no link to the control plane");
@@ -1561,8 +1620,15 @@ export class SessionApi {
    * backend, no cloud, a sandbox of another service).
    */
   private async wakeSandbox(session: Session, userId: string, host?: SandboxHost): Promise<boolean> {
-    if (!host?.cloudBackend || session.mode !== "chat" || !session.currentSandboxId || this.hub.hasBridge(session.id)) return false;
+    if (!host || session.mode !== "chat" || !session.currentSandboxId || this.hub.hasBridge(session.id)) return false;
     const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId);
+    // A sandbox on a computer of the local agent (docs/host-agent.md, section 7): the agent starts a stopped one.
+    if (sandbox?.computer && !session.via) {
+      if (sandbox.state !== "stopped") return false;
+      void this.wake(host, session, sandbox);
+      return true;
+    }
+    if (!host.cloudBackend) return false;
     // A session of a service wakes only a sandbox of that service.
     const own = !session.via || sandbox?.via === session.via;
     if (!own || !sandbox || sandbox.backend !== host.cloudBackend) return false;
@@ -1718,9 +1784,12 @@ export class SessionApi {
     if (session.mode !== "chat" || session.source !== "bridge" || !session.currentSandboxId) return { code: "conflict", message: "only the chat session of a sandbox parks" };
     if (session.parked) return { code: "parked", message: `the session is parked since ${session.parked.at}` };
     if (!this.files) return { code: "park_unsupported", message: "this control plane keeps no session files: a park needs a checkpoint" };
-    const sandbox = host?.cloudBackend ? (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId) : undefined;
-    if (!sandbox || sandbox.backend !== host?.cloudBackend || !host.stopSandbox) {
-      return { code: "park_unsupported", message: "only a cloud sandbox of the control plane parks; a local sandbox waits in memory" };
+    const sandbox = (await this.sandboxes?.(userId))?.find((entry) => entry.sandboxId === session.currentSandboxId);
+    // A sandbox on a computer of the local agent parks too (docs/host-agent.md, section 7): the agent stops it, and
+    // the answer starts it again, as for a prompt.
+    const onComputer = sandbox?.computer !== undefined && !session.via;
+    if (!sandbox || !host?.stopSandbox || (!onComputer && (!host.cloudBackend || sandbox.backend !== host.cloudBackend))) {
+      return { code: "park_unsupported", message: "only a cloud sandbox of the control plane or a sandbox on a computer parks; a local sandbox waits in memory" };
     }
     if (!this.hub.hasBridge(id)) return { code: "no_bridge", message: "the session has no connected bridge" };
     if (!this.bridgeInfo.get(id)?.features.includes(BRIDGE_FEATURE_PARK)) {
@@ -2172,6 +2241,12 @@ export class SessionApi {
       clearTimeout(timer);
       this.waiters.delete(message.commandId);
     }
+  }
+
+  /** The chat session of a sandbox that is not archived, or null. */
+  async chatSessionOfSandbox(userId: string, sandboxId: string): Promise<Session | null> {
+    const id = await this.store.chatSessionOnSandbox(userId, sandboxId);
+    return id ? await this.store.getSession(userId, id) : null;
   }
 
   async sandboxRemoved(userId: string, sandboxId: string, options: { via?: string; reason?: string } = {}): Promise<string[]> {

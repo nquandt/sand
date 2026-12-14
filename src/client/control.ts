@@ -227,8 +227,13 @@ export class ControlClient {
   /** The token of the plain requests. It is renewed before it expires and after a 401 answer. */
   private readonly token: ReturnType<typeof renewingToken>;
 
-  constructor(private readonly settings: ControlSettings) {
-    this.token = renewingToken((fresh) => entraToken(this.settings, fresh));
+  /**
+   * `options.token`: a fixed bearer token in place of the Entra sign-in, for example the token of a computer of the
+   * local agent (docs/host-agent.md). Then `settings.clientId` is not used.
+   */
+  constructor(private readonly settings: ControlSettings, options: { token?: string } = {}) {
+    const fixed = options.token;
+    this.token = fixed ? { token: async () => fixed, onUnauthorized: () => {} } : renewingToken((fresh) => entraToken(this.settings, fresh));
   }
 
   /**
@@ -389,6 +394,21 @@ export class ControlClient {
   /** The endpoint ID of the control plane for connections to sandboxes. Null: the service opens no terminals. */
   async linkEndpoint(): Promise<string | null> {
     return (await this.call<{ endpoint: string | null }>("GET", "/v1/link")).endpoint;
+  }
+
+  /** A challenge for the registration of a computer (docs/host-agent.md, section 4.4): the agent key signs it. */
+  async computerChallenge(): Promise<string> {
+    return (await this.call<{ challenge: string }>("POST", "/v1/computers/challenge", {})).challenge;
+  }
+
+  /** Register this computer for the local agent (docs/host-agent.md, section 4.4). The token is in this answer only. */
+  registerComputer(input: { name: string; endpoint: string; platform: string; version: string; challenge: string; signature: string }) {
+    return this.call<{ computer: { id: string; name: string }; token: string; controlEndpoint: string }>("POST", "/v1/computers", input);
+  }
+
+  /** With the token of a computer: revoke this computer (`sand host disable`). */
+  async revokeOwnComputer(): Promise<void> {
+    await this.call("DELETE", "/v1/computers/self");
   }
 
   /** Make or change the record of a sandbox. The web app shows the records. Fields that are not there stay. */

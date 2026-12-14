@@ -248,6 +248,8 @@ export interface TerminalSandbox {
   via?: string | null;
   /** False: a cloud sandbox with no compute (retired, or its placement was removed). Not there: unknown. */
   compute?: boolean;
+  /** The computer of the local agent that has the sandbox (docs/host-agent.md). Not there: no computer. */
+  computer?: string;
 }
 
 /** The status of the terminal session of a sandbox. A state that sand does not know gives `paused`. */

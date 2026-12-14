@@ -1,7 +1,7 @@
 // The interface between the pages and the control plane. `MockApi` (web/src/mock/api.ts) and `HttpApi`
 // (web/src/runtime/http.ts) implement it. No DOM and no framework code.
 import type {
-  Account, AdminUser, Backend, BridgeStart, StartedLogin, ModelChoices, ProviderLogin, ReleaseDownload, ReleaseInfo, NewSessionInput, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, SearchHit, SessionSnapshot, SessionSummary,
+  Account, AdminUser, Backend, BridgeStart, Computer, StartedLogin, ModelChoices, ProviderLogin, ReleaseDownload, ReleaseInfo, NewSessionInput, SandboxChoice, SandboxInfo, SandboxOverview, RequestDecision, SearchHit, SessionSnapshot, SessionSummary,
   ApprovalMode, RepositoryCheck,
   StreamEvent, TerminalCommand, TerminalConnection, TerminalHandlers,
 } from "./types.ts";
@@ -147,6 +147,13 @@ export interface SandApi {
   grantService(appId: string): Promise<ServiceGrant>;
   /** Revoke permission, including grants for services no longer configured. */
   revokeService(appId: string): Promise<void>;
+  /**
+   * The computers of the local agent (docs/host-agent.md), with their online state. `available`: the control plane
+   * can have computers. A control plane before the local agent: none.
+   */
+  listComputers(): Promise<{ available: boolean; computers: Computer[] }>;
+  /** Revoke a computer: its token stops at once, and an online agent stops. The sandboxes on it stay. */
+  revokeComputer(id: string): Promise<void>;
   getNotifySettings(): Promise<TeamsNotifySettings>;
   putTeamsNotify(input: { url?: string; events?: NotifyEvent[]; text?: boolean }): Promise<TeamsNotifySettings>;
   testTeamsNotify(): Promise<{ status: number }>;
