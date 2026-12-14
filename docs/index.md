@@ -17,6 +17,7 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | Use a sandbox as a subagent from a script | [Turns](turns.md) |
 | Open a terminal or VS Code in a sandbox | [The connection program and the web app](web.md) |
 | Give a sandbox access to Git repositories | [Git access for sandboxes](git.md) |
+| Give a sandbox MCP servers | [MCP servers](mcp.md) |
 
 ## For the operators of a tenant
 
@@ -37,11 +38,25 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | --- | --- |
 | Know the parts and how they connect | [Architecture](architecture.md) |
 | Know the control plane | [The control plane](control-plane.md) |
-| Know the sessions and the chat | [Session architecture](session-architecture.md) |
+| Know the sessions and the chat | [Session architecture](session-architecture.md) and [Session state outside the sandbox](session-state.md) |
 | Know how the questions of an agent reach a person or a caller (design) | [Elicitation](elicitation.md) |
 | Know the web app | [The architecture of the sand UI](ui-architecture.md) |
 | Know Docker, Compose and BuildKit in a sandbox | [Docker in a sandbox](docker-design.md) |
-| Build, test, and release | [Project README](../README.md), [Monorepo layout](monorepo.md), [Releases and updates](release.md) |
+| Know the design of MCP servers in a sandbox | [MCP servers in a sandbox (design)](mcp-design.md) |
+| Know the design of Azure DevOps repositories | [Azure DevOps repositories (design)](azure-devops-design.md) |
+| Know the design of package feeds | [Package feeds and registries](package-feeds.md) |
+| Know the updates of running sandboxes, and names | [Updates of running sandboxes, and names](sandbox-updates-and-names.md) |
+| Know the repositories of a sandbox, their limits and approvals | [Repositories in a sandbox](repositories-design.md) and [Limits on repositories and approvals](repository-approvals.md) |
+| Know the inference gateway (design) | [Inference gateway](inference-gateway.md) |
+| Know the requirements | [Sandbox primitive: requirements](requirements.md) |
+| Build, test, and release | [Project README](../README.md), [Monorepo layout](monorepo.md), [CI](ci.md), [Releases and updates](release.md) |
+| Know the build plan of the UI | [The build plan of the sand UI](ui-plan.md) |
+
+## Decisions
+
+| Decision | Read |
+| --- | --- |
+| 0001: One login for every app; the inference gateway keeps the credentials and the owner pays | [ADR 0001](adr/0001-one-login-inference-gateway.md) |
 
 ## About this site
 

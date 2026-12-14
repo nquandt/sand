@@ -88,7 +88,8 @@ const jwt = (claims: Record<string, unknown>) =>
 
 async function run(args: string[], cwd = dir): Promise<{ code: number; out: string; err: string }> {
   // No prompt and no credential helper: a test never opens a password dialog (Git for Windows) or uses a real login.
-  const child = Bun.spawn(["git", "-c", "credential.helper=", "-c", "core.askPass=", ...args], {
+  // No automatic maintenance: a commit or a fetch starts "git maintenance run --auto", a process more.
+  const child = Bun.spawn(["git", "-c", "credential.helper=", "-c", "core.askPass=", "-c", "maintenance.auto=false", "-c", "gc.auto=0", ...args], {
     cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     env: {
       ...process.env,
@@ -358,9 +359,16 @@ test("a host with no public client gives the reason of Entra, not a device code"
   await expect(strict.startLogin({})).rejects.toThrow("no Entra token");
 });
 
-test("git in the sandbox clones and pushes ADO repositories with every URL form and only the sandbox token", async () => {
-  const token = await sandboxGitconfig("alice", "ado1");
-  const work = join(dir, "work");
+/**
+ * Git in the sandbox through the proxy, in three tests on one clone (each Git command is a few programs: one test with
+ * all of them did not end in its time limit on a busy computer).
+ */
+let adoToken = "";
+const adoWork = () => join(dir, "work");
+
+test("git in the sandbox clones an ADO repository with the URL of the Clone button, and the first push makes main", async () => {
+  adoToken = await sandboxGitconfig("alice", "ado1");
+  const work = adoWork();
   // The URL of the "Clone" button of ADO: with the organization as the user name, and a project with a space.
   const clone = await run(["clone", "https://contoso@dev.azure.com/contoso/My%20Project/_git/app", work]);
   expect(clone.err).not.toContain("fatal");
@@ -370,7 +378,10 @@ test("git in the sandbox clones and pushes ADO repositories with every URL form 
   expect((await run(["commit", "-m", "First"], work)).code).toBe(0);
   // An empty repository has no protected branch: the first push can make main.
   expect((await run(["push", "origin", "HEAD:main"], work)).code).toBe(0);
+}, GIT_TEST_TIMEOUT);
 
+test("git in the sandbox: main is protected now, and a push to another branch works", async () => {
+  const work = adoWork();
   // The repository is not empty now: main is protected.
   writeFileSync(join(work, "file.txt"), "second\n");
   expect((await run(["commit", "-am", "Second"], work)).code).toBe(0);
@@ -378,7 +389,10 @@ test("git in the sandbox clones and pushes ADO repositories with every URL form 
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain("protected branch");
   expect((await run(["push", "origin", "HEAD:feature/x"], work)).code).toBe(0);
+}, GIT_TEST_TIMEOUT);
 
+test("git in the sandbox: the other URL forms work, and ADO sees only the ADO token of the engineer", async () => {
+  const token = adoToken;
   // The other forms: the old visualstudio.com form, and the SSH form (sent to HTTPS by the gitconfig).
   expect((await run(["ls-remote", "https://contoso.visualstudio.com/DefaultCollection/My%20Project/_git/app"])).out).toContain("refs/heads/feature/x");
   expect((await run(["ls-remote", "https://dev.azure.com/contoso/My%20Project/_git/app"])).out).toContain("refs/heads/main");

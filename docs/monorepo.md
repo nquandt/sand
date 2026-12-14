@@ -11,12 +11,13 @@ Status: the root `package.json` has `workspaces: ["packages/*", "apps/*", "servi
 
 - `packages/entra` (`@sand/entra`) has the Entra access-token check (`EntraVerifier`, `parseObjectIds`), moved from `src/control/identity.ts`, which re-exports it. The sand control plane uses it, and other services can use it too.
 - `packages/repo-key` (`@sand/repo-key`) normalizes repository keys for Sand sessions and for the services that bind repositories.
+- `packages/handoff` (`@sand/handoff`) has the handoff of the store: one SQLite writer and many readers, with Litestream on Azure Blob Storage and a blob lease that selects the writer. The control plane uses it (`src/control/serve.ts`).
 
 Each package exports `.` (an `index.ts`) and each file (`"./*": "./src/*"`), for example `@sand/client-core/http.ts`.
 
 The CLI and web direction is `src/cli -> @sand/client-core`, while `apps/sand-web -> @sand/ui-session -> @sand/client-core`. client-core does not import `@sand/contract` yet: its wire types are a copy of the contract (`wire.ts`), as before the move.
 
-Tailwind: the classes of `packages/ui-session` are found through `@source` in each app's `src/index.css`. The theme (the dark variant, the CSS variables, `@theme inline`, the base layer) is `packages/ui-session/src/tokens.css`; both apps import it (`@import "@sand/ui-session/tokens.css"`). sand-web's built CSS did not change with the move (the same file hash).
+Tailwind: the classes of `packages/ui-session` are found through `@source` in `apps/sand-web/src/index.css`. The theme (the dark variant, the CSS variables, `@theme inline`, the base layer) is `packages/ui-session/src/tokens.css`; the app imports it (`@import "@sand/ui-session/tokens.css"`). sand-web's built CSS did not change with the move (the same file hash).
 
 TypeScript: the root `tsconfig.json` checks `packages/client-core` with no DOM lib (`document` or `window` fails the check; Bun declares `localStorage`, so the boundary test rejects that and other DOM globals) and excludes `packages/ui-session`. `apps/sand-web/tsconfig.json` checks the app and both packages.
 
@@ -29,9 +30,11 @@ packages/
   client-core/         HTTP client, SSE, session store, token provider (no DOM)
   ui-session/          React components for sessions and sandboxes
   entra/               the Entra token check, shared (slice 4)
+  handoff/             the SQLite writer handoff of the store
+  repo-key/            repository keys
 apps/
   sand-web/            the web app (was web/)
-scripts/               deploy-control.ts
+scripts/               deploy-control.ts and the other scripts
 
 ## Import rule
 

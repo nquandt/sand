@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
   BROKER_HOST,
+  BUILD_PROXY_FILTER,
   BUILD_PROXY_SCRIPT,
   buildProxies,
   DockerBackend,
@@ -219,13 +220,24 @@ describe("docker backend: the proxy of the builds", () => {
   };
   const proxies = { httpProxy: "http://sand-proxy:3128", httpsProxy: "http://sand-proxy:3128", noProxy: "localhost,sand-docker" };
 
-  test.skipIf(!hasJq)("proxies.default is set, the other keys stay; null removes it", () => {
-    expect(JSON.parse(run('{"auths":{"ghcr.io":{}},"proxies":{"other":{"httpProxy":"x"}}}', JSON.stringify(proxies))!)).toEqual({
+  // The jq program alone: one process for each case. The whole script (sh, cat, mkdir, jq, mv: some seconds on Windows
+  // with a busy computer) runs in the two tests that need the shell part.
+  const filter = (config: string, input: string): unknown => {
+    const result = spawnSync("jq", ["-c", "--argjson", "p", input, BUILD_PROXY_FILTER], { input: config });
+    expect(result.status).toBe(0);
+    return JSON.parse(result.stdout.toString());
+  };
+
+  test.skipIf(!hasJq)("proxies.default is set, the other keys stay; null removes it and an empty proxies key", () => {
+    expect(filter('{"auths":{"ghcr.io":{}},"proxies":{"other":{"httpProxy":"x"}}}', JSON.stringify(proxies))).toEqual({
       auths: { "ghcr.io": {} },
       proxies: { other: { httpProxy: "x" }, default: proxies },
     });
+    expect(filter(`{"auths":{},"proxies":{"default":${JSON.stringify(proxies)}}}`, "null")).toEqual({ auths: {} });
+  });
+
+  test.skipIf(!hasJq)("with no config.json, the script makes one with proxies.default", () => {
     expect(JSON.parse(run("", JSON.stringify(proxies))!)).toEqual({ proxies: { default: proxies } });
-    expect(JSON.parse(run(`{"auths":{},"proxies":{"default":${JSON.stringify(proxies)}}}`, "null")!)).toEqual({ auths: {} });
   });
 
   test.skipIf(!hasJq)("a config.json that is not JSON stays as it is", () => {
