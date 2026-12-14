@@ -110,13 +110,6 @@ async function setup(services: ServiceApp[] = SERVICES, extra: Partial<ServiceOp
   return { db, store, sessions, link, gateway, service, call };
 }
 
-async function until(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 200; i++) {
-    if (await check()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("the condition did not become true");
-}
 
 describe("the allow list", () => {
   test("SAND_SERVICES: empty by default, a malformed value stops the start, app IDs are lower case", () => {
@@ -198,7 +191,8 @@ describe("service callers", () => {
     const made = await call("POST", "/v1/sessions", obo, { harness: "omp", backend: "azure", sandbox: { new: { name: "svc-box" } } });
     expect(made.status).toBe(201);
     const sandboxId = made.body.sandbox.sandboxId as string;
-    await until(async () => link.runs.length === 1);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBe(1);
 
     const sandbox = db.query<{ user_id: string; via: string | null }, [string]>("SELECT user_id, via FROM sandboxes WHERE sandbox_id = ?").get(sandboxId);
     expect(sandbox).toEqual({ user_id: ALICE, via: SERVICE });
@@ -620,35 +614,40 @@ describe("the schema change", () => {
   });
 });
 
-/** Read a stream until it ends. False: it did not end in `ms`. */
-async function ends(answer: Response, ms: number): Promise<boolean> {
+/** Read a stream until it ends. A stream that does not end fails the test at its timeout. */
+async function ends(answer: Response): Promise<true> {
   const reader = answer.body!.getReader();
-  const deadline = Date.now() + ms;
+  while (!(await reader.read()).done);
+  return true;
+}
+
+/** Read a stream until its text has `text`. False: the stream ended first. */
+async function receives(answer: Response, text: string): Promise<boolean> {
+  const reader = answer.body!.getReader();
+  const decoder = new TextDecoder();
+  let seen = "";
   for (;;) {
-    const left = deadline - Date.now();
-    if (left <= 0) {
-      void reader.cancel().catch(() => {});
-      return false;
+    const next = await reader.read();
+    if (next.done) return false;
+    seen += decoder.decode(next.value, { stream: true });
+    if (seen.includes(text)) {
+      reader.releaseLock();
+      return true;
     }
-    const next = await Promise.race([reader.read(), Bun.sleep(left).then(() => null)]);
-    if (next === null) {
-      void reader.cancel().catch(() => {});
-      return false;
-    }
-    if (next.done) return true;
   }
 }
 
 describe("the review fixes", () => {
   test("M1: a deleted sandbox of a service leaves its sessions; an ID that comes back for the person is not the service's", async () => {
-    const { db, link, call } = await setup();
+    const { db, link, service, call } = await setup();
     const obo = await userToken(ALICE, SERVICE);
     const person = await userToken(ALICE);
     const made = await call("POST", "/v1/sessions", obo, { harness: "omp", backend: "azure", sandbox: { new: { name: "svc-box" } } });
     expect(made.status).toBe(201);
     const sessionId = made.body.session.id as string;
     const sandboxId = made.body.sandbox.sandboxId as string;
-    await until(async () => link.runs.length === 1);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBe(1);
 
     // L1: a second chat session on the sandbox: a conflict with no session ID of the person.
     const again = await call("POST", "/v1/sessions", obo, { harness: "omp", backend: "azure", mode: "chat", sandboxId });
@@ -675,7 +674,7 @@ describe("the review fixes", () => {
     // A prompt does not wake the sandbox of the person.
     const prompt = await call("POST", `/v1/sessions/${sessionId}/prompts`, obo, { clientRequestId: "prompt-0001", content: "hello", intent: "queue" });
     expect(prompt.status).toBe(202);
-    await Bun.sleep(50);
+    await service.sessions!.settled();
     expect(link.runs.length).toBe(1);
     const events = db.query<{ data: string }, [string]>("SELECT data FROM events WHERE session_id = ?").all(sessionId);
     const items = db.query<{ data: string }, [string]>("SELECT data FROM items WHERE session_id = ?").all(sessionId);
@@ -729,17 +728,21 @@ describe("the review fixes", () => {
     expect(byApp.status).toBe(200);
     const byPerson = await open(person);
     expect(byPerson.status).toBe(200);
-    const closedApp = ends(byApp, 2000);
+    // The stream of the person is ready: it sent its first status.
+    expect(await receives(byPerson, "event: status")).toBe(true);
+    const closedApp = ends(byApp);
     expect((await call("DELETE", `/v1/services/${SERVICE}/grant`, person)).status).toBe(200);
     expect(await closedApp).toBe(true);
-    // The stream of the person stays.
-    expect(await ends(byPerson, 100)).toBe(false);
+    // The stream of the person stays: the prompt after the revoke sends it a status (a closed stream sends nothing).
+    const seen = receives(byPerson, "event: status");
+    expect((await call("POST", `/v1/sessions/${made.body.session.id}/prompts`, person, { clientRequestId: "prompt-after-revoke", content: "after the revoke", intent: "queue" })).status).toBe(202);
+    expect(await seen).toBe(true);
 
     // A removed person: the streams of the person and of a delegated service end.
     const obo = await userToken(ALICE, SERVICE);
     const delegated = await open(obo);
     const mine = await open(person);
-    const closed = Promise.all([ends(delegated, 2000), ends(mine, 2000)]);
+    const closed = Promise.all([ends(delegated), ends(mine)]);
     expect((await call("PUT", `/v1/admin/users/${ALICE}`, await userToken(ADMIN), { email: "a@example.test", enabled: false })).status).toBe(200);
     expect(await closed).toEqual([true, true]);
   });
@@ -756,7 +759,7 @@ describe("the review fixes", () => {
     expect(made.status).toBe(201);
     const stream = await service.fetch(new Request(`https://control.test/v1/sessions/${made.body.session.id}/stream`, { headers: { authorization: `Bearer ${short}` } }));
     expect(stream.status).toBe(200);
-    expect(await ends(stream, 4000)).toBe(true);
+    expect(await ends(stream)).toBe(true);
   });
 
   test("M3: SAND_PERSON_CLIENTS refuses a delegated token of any other app; not set, all apps as before", async () => {
@@ -877,7 +880,8 @@ describe("the second review", () => {
     expect(made.status).toBe(201);
     const sessionId = made.body.session.id as string;
     const sandboxId = made.body.sandbox.sandboxId as string;
-    await until(async () => link.runs.length === 1);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBe(1);
     // Before the move, the bridge of the service session connects.
     expect(await status(bridgeOf(service, sandboxId, sessionId))).toBe(200);
 
@@ -914,10 +918,11 @@ describe("the second review", () => {
     expect(made.status).toBe(201);
     const sessionId = made.body.session.id as string;
     const sandboxId = made.body.sandbox.sandboxId as string;
-    await until(async () => link.runs.length === 1);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBe(1);
     const open = await bridgeOf(service, sandboxId, sessionId);
     expect(open.status).toBe(200);
-    const closed = ends(open, 2000);
+    const closed = ends(open);
     expect((await call("DELETE", `/v1/services/${SERVICE}/grant`, person)).status).toBe(200);
     expect(await closed).toBe(true);
   });
@@ -931,7 +936,8 @@ describe("the second review", () => {
     const asAlice = { [ON_BEHALF_OF_HEADER]: ALICE };
     const made = await call("POST", "/v1/sessions", await appToken(APP_SERVICE), { harness: "omp", backend: "azure", sandbox: { new: { name: "nightly-box" } }, policy: RUN_POLICY }, asAlice);
     expect(made.status).toBe(201);
-    await until(async () => link.runs.length === 1);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBe(1);
     const ids = [made.body.sandbox.sandboxId as string, made.body.session.id as string] as const;
     expect(await status(bridgeOf(service, ...ids))).toBe(200);
     expect((await call("DELETE", `/v1/services/${APP_SERVICE}/grant`, person)).status).toBe(200);
@@ -1017,7 +1023,8 @@ describe("the service relay (docs/service-callers.md, Relay)", () => {
       const runs = env.link.runs.length;
       const made = await env.call("POST", "/v1/sessions", token, { harness: "omp", backend: "azure", sandbox: { new: { name } }, policy: RUN_POLICY }, headers);
       expect(made.status).toBe(201);
-      await until(async () => env.link.runs.length > runs);
+      await env.service.sessions!.settled();
+      expect(env.link.runs.length).toBeGreaterThan(runs);
       const sandboxId = made.body.sandbox.sandboxId as string;
       const entry = await env.store.getSandbox(ALICE, sandboxId);
       const rule = (cloud.rules.get(entry!.cloud!.ref) ?? []).find((item) => item.path === "/relay/*");
