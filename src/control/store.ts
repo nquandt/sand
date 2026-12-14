@@ -200,6 +200,23 @@ export interface AuditEntry {
   via?: string | null;
 }
 
+/** A computer with the local agent of sand (docs/host-agent.md, section 4.1). */
+export interface ComputerRecord {
+  id: string;
+  userId: string;
+  name: string;
+  /** The iroh endpoint ID of the agent. */
+  endpoint: string;
+  /** The SHA-256 (hex) of the computer token. */
+  tokenHash: string;
+  platform: string;
+  version: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  /** Null: the computer is not revoked. */
+  revokedAt: string | null;
+}
+
 /** The consent of a person that a service may act for them with an app-only token (docs/service-callers.md). */
 export interface ServiceGrantRecord {
   userId: string;
@@ -415,6 +432,23 @@ export interface Store {
   openConnectionGrants(userId?: string, sandboxId?: string): Promise<ConnectionGrant[]>;
   /** End a grant. The row stays. False: it had ended before. */
   revokeConnectionGrant(id: string, at: string, reason: string): Promise<boolean>;
+
+  /** The computers of the local agent (docs/host-agent.md, section 4.1). */
+  putComputer(computer: ComputerRecord): Promise<void>;
+  getComputer(id: string): Promise<ComputerRecord | null>;
+  computerByToken(tokenHash: string): Promise<ComputerRecord | null>;
+  /** The computers of a person, the oldest first. With `revoked`: also the revoked ones. */
+  listComputers(userId: string, options?: { revoked?: boolean }): Promise<ComputerRecord[]>;
+  /** Set the time of the last heartbeat, and the version and platform of the agent. */
+  touchComputer(id: string, at: string, version: string, platform: string): Promise<void>;
+  /** Revoke a computer. The row stays. False: it was revoked before. */
+  revokeComputer(id: string, at: string): Promise<boolean>;
+  /** Note that a sandbox is on a computer (the control plane asked the agent to make it). */
+  addComputerSandbox(computerId: string, userId: string, sandboxId: string): Promise<void>;
+  /** The computer of a sandbox of a person. Null: the sandbox is on no computer of the agent. */
+  computerOfSandbox(userId: string, sandboxId: string): Promise<string | null>;
+  /** The sandboxes of a person that are on a computer: sandbox ID to computer ID. */
+  computerSandboxes(userId: string): Promise<Record<string, string>>;
 }
 
 const SCHEMA = `
@@ -479,7 +513,43 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS notifications_due ON notifications (finished_at, due_at, created_at);
 CREATE INDEX IF NOT EXISTS notifications_owner_attempt ON notifications (owner, last_attempt_at);
+CREATE TABLE IF NOT EXISTS computers (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, endpoint TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, version TEXT NOT NULL,
+  created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS computers_user ON computers (user_id, created_at);
+CREATE TABLE IF NOT EXISTS computer_sandboxes (
+  user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, computer_id TEXT NOT NULL,
+  PRIMARY KEY (user_id, sandbox_id)
+);
 `;
+
+interface ComputerRow {
+  id: string;
+  user_id: string;
+  name: string;
+  endpoint: string;
+  token_hash: string;
+  platform: string;
+  version: string;
+  created_at: string;
+  last_seen_at: string | null;
+  revoked_at: string | null;
+}
+
+const toComputer = (row: ComputerRow): ComputerRecord => ({
+  id: row.id,
+  userId: row.user_id,
+  name: row.name,
+  endpoint: row.endpoint,
+  tokenHash: row.token_hash,
+  platform: row.platform,
+  version: row.version,
+  createdAt: row.created_at,
+  lastSeenAt: row.last_seen_at,
+  revokedAt: row.revoked_at,
+});
 
 /** A row of `connection_grants`. */
 export interface ConnectionGrantRow {
@@ -1092,6 +1162,72 @@ export class SqliteStore implements Store {
       .query("UPDATE service_grants SET revoked_at = ? WHERE user_id = ? AND app_id = ? AND revoked_at IS NULL")
       .run(at, userId, appId);
     return result.changes > 0;
+  }
+
+  async putComputer(computer: ComputerRecord): Promise<void> {
+    (await this.source.write())
+      .query(
+        "INSERT INTO computers (id, user_id, name, endpoint, token_hash, platform, version, created_at, last_seen_at, revoked_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, endpoint = excluded.endpoint, " +
+          "token_hash = excluded.token_hash, platform = excluded.platform, version = excluded.version, " +
+          "last_seen_at = excluded.last_seen_at, revoked_at = excluded.revoked_at",
+      )
+      .run(
+        computer.id, computer.userId, computer.name, computer.endpoint, computer.tokenHash, computer.platform, computer.version,
+        computer.createdAt, computer.lastSeenAt, computer.revokedAt,
+      );
+  }
+
+  async getComputer(id: string): Promise<ComputerRecord | null> {
+    const row = this.source.read().query<ComputerRow, [string]>("SELECT * FROM computers WHERE id = ?").get(id);
+    return row ? toComputer(row) : null;
+  }
+
+  async computerByToken(tokenHash: string): Promise<ComputerRecord | null> {
+    const row = this.source.read().query<ComputerRow, [string]>("SELECT * FROM computers WHERE token_hash = ?").get(tokenHash);
+    return row ? toComputer(row) : null;
+  }
+
+  async listComputers(userId: string, options: { revoked?: boolean } = {}): Promise<ComputerRecord[]> {
+    const where = options.revoked ? "" : " AND revoked_at IS NULL";
+    return this.source
+      .read()
+      .query<ComputerRow, [string]>(`SELECT * FROM computers WHERE user_id = ?${where} ORDER BY created_at, rowid`)
+      .all(userId)
+      .map(toComputer);
+  }
+
+  async touchComputer(id: string, at: string, version: string, platform: string): Promise<void> {
+    (await this.source.write())
+      .query("UPDATE computers SET last_seen_at = ?, version = ?, platform = ? WHERE id = ?")
+      .run(at, version, platform, id);
+  }
+
+  async revokeComputer(id: string, at: string): Promise<boolean> {
+    const result = (await this.source.write()).query("UPDATE computers SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(at, id);
+    return result.changes > 0;
+  }
+
+  async addComputerSandbox(computerId: string, userId: string, sandboxId: string): Promise<void> {
+    (await this.source.write())
+      .query("INSERT INTO computer_sandboxes (user_id, sandbox_id, computer_id) VALUES (?, ?, ?) ON CONFLICT (user_id, sandbox_id) DO NOTHING")
+      .run(userId, sandboxId, computerId);
+  }
+
+  async computerOfSandbox(userId: string, sandboxId: string): Promise<string | null> {
+    const row = this.source
+      .read()
+      .query<{ computer_id: string }, [string, string]>("SELECT computer_id FROM computer_sandboxes WHERE user_id = ? AND sandbox_id = ?")
+      .get(userId, sandboxId);
+    return row?.computer_id ?? null;
+  }
+
+  async computerSandboxes(userId: string): Promise<Record<string, string>> {
+    const rows = this.source
+      .read()
+      .query<{ sandbox_id: string; computer_id: string }, [string]>("SELECT sandbox_id, computer_id FROM computer_sandboxes WHERE user_id = ?")
+      .all(userId);
+    return Object.fromEntries(rows.map((row) => [row.sandbox_id, row.computer_id]));
   }
 
   async putConnectionGrant(grant: ConnectionGrant): Promise<void> {

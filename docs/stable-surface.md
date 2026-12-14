@@ -166,6 +166,8 @@ The operator sets these in the deploy profile. The deploy script gives them to t
 - Package feeds: `SAND_FEEDS` and its entries, `sand feeds`, `GET /v1/sandboxes/<id>/feeds`, the route
   `/feeds/forward`, and the deprecated selection (`--feed`, `--no-default-feeds`, the profile key `feeds`) (see
   `docs/package-feeds.md`).
+- The local agent: `sand host`, the protocol `sand/host/1`, `/v1/computers` and its paths, the computer token
+  (`cpt_`), the label `sand.computer`, and the field `computer` of a new sandbox of a session (see `docs/host-agent.md`).
 - The `fake` backend (for tests only).
 
 ## Internal

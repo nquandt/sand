@@ -422,6 +422,9 @@ Done:
 The goal: a person starts and stops a Docker sandbox on a workstation from the web UI, with no CLI command (`docs/ui-architecture.md`, section 10).
 This phase starts after phase 3, step 4 (the sign-in), because the registration of a workstation uses the Entra sign-in.
 
+Status: built as a preview. The design of the build is `docs/host-agent.md`. Open: the test on a network that blocks
+UDP (step 4), and a move to or from a workstation (`docs/host-agent.md`, section 10).
+
 1. Write the design of the iroh protocol of the agent (`sand/host/1`), the operations, and the identity of a workstation. The owner approves it before the build.
 2. Add `sand host enable` and `sand host disable`. They install and remove the service of the user on Windows, macOS, and Linux.
 3. Add the registration of a workstation and its token in the control plane. Add the list of workstations and the revoke button to Settings.
@@ -488,7 +491,7 @@ These items need a design review with the owner before work starts. The sequence
 - The admin surface: `/v1/admin`, `sand admin`, then a web page.
 - Notifications (web push), then the Capacitor shell for phones.
 - A desktop shell (Electron, Tauri, or a native client).
-- A local agent of sand on the workstation, so that the UI starts Docker sessions with no CLI command.
+- The local agent of sand (phase 3b, `docs/host-agent.md`): a move to or from a workstation, and the clone of repositories in a new sandbox on a workstation.
 - More backends (AKS with Agent Substrate, AWS Nitro Sandboxes) and more harnesses (Copilot CLI, Cursor CLI).
 - An identity for a service caller, so that a service can use the session API.
 - A tool that lets an agent search old transcripts from in a harness (open item 19 of the architecture).

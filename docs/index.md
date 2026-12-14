@@ -16,6 +16,7 @@ A sandbox never holds a login. The control plane gives each sandbox access to th
 | Give a task to an agent, and follow or continue its session | [Agents and sessions](agents.md) |
 | Use a sandbox as a subagent from a script | [Turns](turns.md) |
 | Open a terminal or VS Code in a sandbox | [The connection program and the web app](web.md) |
+| Make Docker sandboxes on your computer from the web app (`sand host`) | [The local agent](host-agent.md) |
 | Give a sandbox access to Git repositories | [Git access for sandboxes](git.md) |
 
 ## For the operators of a tenant

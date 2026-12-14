@@ -1,7 +1,7 @@
 import { gatewayKeyVariable, parseGateways } from "../contract/gateway.ts";
 import { parseMaxContextWindow } from "../contract/models.ts";
 import { parseMcpCatalog } from "./gateways.ts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { OmpGateway } from "./gateway.ts";
 import { type GitHost, gitReadKey, GitHubHost } from "./git.ts";
@@ -14,6 +14,7 @@ import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from ".
 import { AZURE_DEVOPS_HOST, EntraAgentTokens, parseAgentSettings, parseTokenAudienceDeny, type GitHubAppSettings } from "./agents.ts";
 import { checkAgentHosts, checkServices, EntraVerifier, parseAllowedUsers, parsePersonClients, parseServices, parseTextList, parseWebOrigins } from "./identity.ts";
 import { LinkBridge } from "./link.ts";
+import { IrohHostDialer } from "./computers.ts";
 import { CachedRelayTokens, type RelayTokenSource } from "./relay.ts";
 import { listen } from "./listen.ts";
 import type { ProviderAdapter } from "./provider.ts";
@@ -353,6 +354,8 @@ export async function serve(
     process.env.SAND_LINK_KEY || process.env.SAND_LINK_KEY_FILE
       ? await LinkBridge.start({ key: process.env.SAND_LINK_KEY || undefined, keyFile: process.env.SAND_LINK_KEY_FILE })
       : undefined;
+  // The host endpoint for the local agent on computers (docs/host-agent.md, section 4.2): its key comes from the link key.
+  const hostDialer = link ? await startHostDialer(process.env.SAND_LINK_KEY, process.env.SAND_LINK_KEY_FILE) : undefined;
   const scope = process.env.SAND_ENTRA_SCOPE ?? "sand.use";
   let cloud: AzureBackend | undefined;
   let relayGroup: RelayGroup | undefined;
@@ -470,6 +473,7 @@ export async function serve(
         : undefined,
     linkEndpoint: link?.endpoint,
     link,
+    hostDialer,
     webApp: webAppDir(),
     web: process.env.SAND_WEB_CLIENT_ID
       ? {
@@ -566,6 +570,7 @@ export async function serve(
   const server = listen(service, link, Number(process.env.PORT ?? 8080), process.env.SAND_HOST || undefined);
   console.log(`sand control plane listens on port ${server.port}`);
   if (link) console.log(`the connection endpoint of the service is ${link.endpoint}`);
+  if (hostDialer) console.log(`the host endpoint of the service (computers) is ${hostDialer.endpoint}`);
   // The platform dashboard (optional; it never throws, and the service does not wait for it). The checks use only
   // what the service knows: they call no other product.
   const platformStatus = startStatusResponder({
@@ -603,12 +608,27 @@ export async function serve(
       await Promise.race([graceful, Bun.sleep(3000)]);
       void server.stop(true);
       await link?.stop();
+      await hostDialer?.close();
       await platformStatus.close();
       await handoff?.close();
       await sessions?.db.close();
       await store.close?.();
     },
   };
+}
+
+/**
+ * Bind the host endpoint (docs/host-agent.md, section 4.2). A failure is not fatal: the service then has no computers,
+ * and the terminals work as before.
+ */
+async function startHostDialer(key: string | undefined, keyFile: string | undefined): Promise<IrohHostDialer | undefined> {
+  try {
+    const hex = key || (keyFile ? readFileSync(keyFile, "utf8").trim() : "");
+    return await IrohHostDialer.start(hex);
+  } catch (error) {
+    console.warn(`the host endpoint did not start, thus there are no computers: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
 }
 
 if (import.meta.main) {

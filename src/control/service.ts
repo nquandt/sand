@@ -55,7 +55,9 @@ import type { Sealer } from "./seal.ts";
 import { NotifyConfigurationError, NotifyDeliveryError, TeamsNotifications, type NotifyFetch } from "./notify.ts";
 import { EGRESS_GRACE_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
 import { relayGrantToken } from "./relay-token.ts";
-import type { KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
+import type { ComputerRecord, KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
+import { COMPUTER_PLATFORMS, ComputerStatus, CREATE_MS, newComputerId, newComputerToken, OPERATION_MS, PING_MS, type HostDialer } from "./computers.ts";
+import { COMPUTER_TOKEN_PREFIX, HostError, type HostArgs, type HostOp, type HostResult } from "../host/protocol.ts";
 import { grantLive } from "./store.ts";
 import { type Backend, type DockerHosts, isSettled, LOCAL_FORWARD_HEADERS, type PlacementState, type RequestRule } from "../contract/backend.ts";
 import { EGRESS_TICKET_REPLACED, type ExecRequest, type Placement, SandError, type SandboxSpec, validateSpec } from "../contract/types.ts";
@@ -202,6 +204,11 @@ export interface ServiceOptions {
    * in its sandbox (`startBridge` in `POST /v1/sessions`). Its endpoint must be `linkEndpoint`.
    */
   link?: Link;
+  /**
+   * The dial to the local agent of a computer (docs/host-agent.md). Not there: the service has no computers
+   * (`POST /v1/computers` answers 501).
+   */
+  hostDialer?: HostDialer;
   /** The Entra values of the sign-in of the web app (GET /v1/config). Not there: the web app cannot sign in. */
   web?: WebSettings;
   /** The folder of the built web app (apps/sand-web/dist). The control plane serves it under `/app/`. */
@@ -364,7 +371,8 @@ interface TokenInput {
 type ProxyMode = "cloud" | "local";
 
 type Caller =
-  | { kind: "user"; user: User }
+  /** A person. `computer`: the call came with the token of a computer of the person (docs/host-agent.md, section 4.3). */
+  | { kind: "user"; user: User; computer?: ComputerRecord }
   /**
    * A sandbox. `egress`: it came with an egress ticket (src/control/egress-ticket.ts), valid only on the paths of the
    * egress rules; the token is the record that the ticket stands for, whose secret is in no place.
@@ -481,6 +489,8 @@ const SAND_ERROR_STATUS = { not_found: 404, conflict: 409, invalid: 400, bad_sta
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 /** The most rows of one answer of GET /v1/sandboxes/<id>/activity. */
 const ACTIVITY_PAGE = 500;
+/** The most computers of the local agent that one person has, not revoked (docs/host-agent.md, section 4.4). */
+const MAX_COMPUTERS = 20;
 const OBJECT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function hashToken(token: string): Promise<string> {
@@ -596,6 +606,8 @@ export class ControlPlane {
   private readonly releases: ReleaseStore | undefined;
   private readonly sessionFiles: SessionFileStore | undefined;
   private readonly linkEndpoint: string | undefined;
+  private readonly hostDialer: HostDialer | undefined;
+  private readonly computerStatus: ComputerStatus | undefined;
   private readonly web: WebSettings | undefined;
   private readonly webApp: WebApp | undefined;
   private readonly setup: SetupSettings | undefined;
@@ -696,6 +708,8 @@ export class ControlPlane {
     this.mcpCatalog = options.mcpCatalog ?? {};
     this.plainRules = options.plainRules === true;
     this.linkEndpoint = options.linkEndpoint;
+    this.hostDialer = options.hostDialer;
+    this.computerStatus = options.hostDialer ? new ComputerStatus(options.hostDialer, () => this.now()) : undefined;
     this.web = options.web;
     this.webApp = options.webApp ? new WebApp(options.webApp) : undefined;
     this.setup = options.setup;
@@ -812,8 +826,9 @@ export class ControlPlane {
       audit: (entry) => this.store.audit({ at: this.now().toISOString(), ...entry }),
       ...this.sessionStreams,
       // The live states: the cloud provider stops an idle sandbox, and the record says "running" until a read of the states.
-      sandboxes: async (userId) =>
-        (await this.withStates(await this.store.listSandboxes(userId))).map((entry) => ({
+      sandboxes: async (userId) => {
+        const computers = await this.store.computerSandboxes(userId);
+        return (await this.withStates(await this.store.listSandboxes(userId))).map((entry) => ({
           sandboxId: entry.sandboxId,
           name: entry.name,
           backend: entry.backend,
@@ -822,7 +837,9 @@ export class ControlPlane {
           via: entry.via ?? null,
           // A record of the cloud backend with no placement: the compute was retired or removed.
           compute: this.cloud && entry.backend === this.cloud.kind ? entry.cloud !== null : undefined,
-        })),
+          ...(computers[entry.sandboxId] ? { computer: computers[entry.sandboxId] } : {}),
+        }));
+      },
       startBridge: this.sessionLink ? (userId, session) => this.startBridge(this.sessionLink!, userId, session) : this.sessionStreams?.startBridge,
       models: (userId, harness) => this.modelList(userId, harness),
       bridgeRelease: this.sessionStreams?.bridgeRelease ?? (() => this.bridgeRelease()),
@@ -1177,6 +1194,8 @@ export class ControlPlane {
 
     if (caller.kind === "service") return this.serviceRequest(request, url, parts, caller, origin);
 
+    if (area === "computers") return this.computersRequest(request, caller, id, action, method, parts.length);
+
     if (area === "services") return this.grantRequest(request, caller, id, action, parts.length);
 
     if (this.sessions && (area === "sessions" || area === "search" || area === "stream")) {
@@ -1404,6 +1423,14 @@ export class ControlPlane {
       if ((action === "stop" || action === "start") && method === "POST") {
         const user = this.userOnly(caller);
         const input = await body(request).catch(() => ({}) as Record<string, unknown>);
+        // A sandbox on a computer of the local agent (docs/host-agent.md, section 7): the agent starts or stops it.
+        const computerId = await this.store.computerOfSandbox(user.id, id);
+        if (computerId) {
+          if (action === "start") await this.startComputerSandbox(caller, user, id, computerId);
+          else await this.stopComputerSandbox(caller, user, id, computerId);
+          const changed = await this.store.getSandbox(user.id, id);
+          return json({ sandbox: changed ? this.view(changed) : null });
+        }
         // A start of a retired sandbox makes new compute; the control plane prepares it, and the bridge restores.
         // New compute in progress (a queued prompt brought the sandbox back): the start waits for it.
         const entry = action === "start" ? await this.store.getSandbox(user.id, id) : null;
@@ -2584,6 +2611,7 @@ export class ControlPlane {
     if (token === OUTSIDE_TOKEN) throw outsideError();
 
     if (token.startsWith(TOKEN_PREFIX)) return this.sandboxCaller(token);
+    if (token.startsWith(COMPUTER_TOKEN_PREFIX)) return this.computerCaller(token, request);
     if (token.startsWith(EGRESS_TICKET_PREFIX)) return this.egressCaller(token, request);
     let verified: VerifiedToken;
     try {
@@ -3046,6 +3074,224 @@ export class ControlPlane {
   }
 
   /**
+   * The caller of a computer token (docs/host-agent.md, section 4.3): the person of the computer, only on the paths of
+   * the agent, and only for the sandboxes of that computer. A revoked computer gets 401: the agent then stops.
+   */
+  private async computerCaller(token: string, request: Request): Promise<Extract<Caller, { kind: "user" }>> {
+    const computer = await this.store.computerByToken(await hashToken(token));
+    const user = computer && !computer.revokedAt ? await this.store.getUser(computer.userId) : null;
+    if (!computer || !user) throw new HttpError(401, "unauthenticated", "the computer token is not valid");
+    await this.requireAllowedUser(user.id);
+    const parts = new URL(request.url).pathname.split("/").filter(Boolean);
+    if (!(await this.computerMay(computer, request.method, parts))) {
+      throw new HttpError(403, "forbidden", "the token of a computer cannot use this path");
+    }
+    return { kind: "user", user, computer };
+  }
+
+  /** The paths of a computer token (docs/host-agent.md, section 4.3). */
+  private async computerMay(computer: ComputerRecord, method: string, parts: string[]): Promise<boolean> {
+    const [root, area, id, action, ...more] = parts;
+    if (root !== "v1" || more.length > 0) return false;
+    if (area === "computers" && id === "self") return (method === "POST" && action === "hello") || (method === "DELETE" && action === undefined);
+    if ((area === "link" || area === "logins") && id === undefined && method === "GET") return true;
+    if (area !== "sandboxes" || !id) return false;
+    const allowed = (action === undefined && (method === "GET" || method === "PUT")) ||
+      (action === "token" && method === "POST") || (action === "feeds" && method === "GET");
+    return allowed && (await this.store.computerOfSandbox(computer.userId, id)) === computer.id;
+  }
+
+  /** `/v1/computers` (docs/host-agent.md, section 4): the registration, the list, the revoke and the heartbeat. */
+  private async computersRequest(request: Request, caller: Caller, id: string | undefined, action: string | undefined, method: string, length: number): Promise<Response> {
+    const self = caller.kind === "user" ? caller.computer : undefined;
+    if (self) {
+      if (id === "self" && action === "hello" && method === "POST" && length === 4) {
+        const input = await body(request).catch(() => ({}) as Record<string, unknown>);
+        const version = typeof input.version === "string" && /^[0-9A-Za-z.+-]{1,40}$/.test(input.version) ? input.version : self.version;
+        const platform = COMPUTER_PLATFORMS.find((value) => value === input.platform) ?? self.platform;
+        await this.store.touchComputer(self.id, this.now().toISOString(), version, platform);
+        return json({ computer: { id: self.id, name: self.name }, controlEndpoint: this.hostDialer?.endpoint ?? null });
+      }
+      if (id === "self" && action === undefined && method === "DELETE" && length === 3) {
+        await this.revokeComputer(caller, self, "computer");
+        return json({ revoked: true });
+      }
+      throw new HttpError(403, "forbidden", "the token of a computer cannot use this path");
+    }
+    const user = this.userOnly(caller);
+    if (id === undefined && method === "GET" && length === 2) {
+      const list = await this.store.listComputers(user.id);
+      return json({ available: this.hostDialer !== undefined, computers: await Promise.all(list.map((computer) => this.computerView(computer))) });
+    }
+    if (id === undefined && method === "POST" && length === 2) return this.registerComputer(caller, user, await body(request));
+    if (id && id !== "self" && action === undefined && length === 3 && (method === "GET" || method === "DELETE")) {
+      const computer = await this.store.getComputer(id);
+      if (!computer || computer.userId !== user.id) throw new HttpError(404, "not_found", "no such computer");
+      if (method === "DELETE") await this.revokeComputer(caller, computer, "person");
+      return json({ computer: await this.computerView((await this.store.getComputer(id))!) });
+    }
+    throw new HttpError(404, "not_found", "no such path");
+  }
+
+  /** `POST /v1/computers` (docs/host-agent.md, section 4.4). The token is in this answer only. */
+  private async registerComputer(caller: Caller, user: User, input: Record<string, unknown>): Promise<Response> {
+    if (!this.hostDialer) throw new HttpError(501, "not_implemented", "this control plane has no link key (SAND_LINK_KEY), thus no computers");
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (name.length < 1 || name.length > 64 || /[\u0000-\u001f\u007f]/.test(name)) throw new HttpError(400, "invalid", '"name" must be a text of 1 to 64 characters');
+    if (typeof input.endpoint !== "string" || !isEndpointId(input.endpoint)) throw new HttpError(400, "invalid", '"endpoint" must be an endpoint ID (64 hexadecimal characters)');
+    const platform = COMPUTER_PLATFORMS.find((value) => value === input.platform);
+    if (!platform) throw new HttpError(400, "invalid", `"platform" must be one of: ${COMPUTER_PLATFORMS.join(", ")}`);
+    if (typeof input.version !== "string" || !/^[0-9A-Za-z.+-]{1,40}$/.test(input.version)) throw new HttpError(400, "invalid", '"version" must be a version text');
+    const live = await this.store.listComputers(user.id);
+    if (live.length >= MAX_COMPUTERS) throw new HttpError(409, "conflict", `you have ${MAX_COMPUTERS} computers; revoke one in Settings first`);
+    if (live.some((computer) => computer.endpoint === input.endpoint)) throw new HttpError(409, "conflict", "a computer with this endpoint is registered; revoke it first");
+    const token = newComputerToken();
+    const computer: ComputerRecord = {
+      id: newComputerId(),
+      userId: user.id,
+      name,
+      endpoint: input.endpoint,
+      tokenHash: await hashToken(token),
+      platform,
+      version: input.version,
+      createdAt: this.now().toISOString(),
+      lastSeenAt: null,
+      revokedAt: null,
+    };
+    await this.store.putComputer(computer);
+    await this.audit(caller, "computer.register", { computerId: computer.id, name, platform });
+    return json({ computer: this.computerFacts(computer, null), token, controlEndpoint: this.hostDialer.endpoint }, 201);
+  }
+
+  /**
+   * Revoke a computer (docs/host-agent.md, section 4.5). The token is dead at once. The person's revoke also tells an
+   * agent that is online, which then stops; an agent that is offline stops at its next heartbeat.
+   */
+  private async revokeComputer(caller: Caller, computer: ComputerRecord, by: "person" | "computer"): Promise<void> {
+    if (!(await this.store.revokeComputer(computer.id, this.now().toISOString()))) return;
+    this.computerStatus?.forget(computer.id);
+    await this.audit(caller, "computer.revoke", { computerId: computer.id, by });
+    if (by === "person") await this.computerCall(caller, computer, "revoked", {}, PING_MS).catch(() => {});
+  }
+
+  /** The record of a computer for the API, with its online state (a ping, kept for some seconds). */
+  private async computerView(computer: ComputerRecord) {
+    const state = computer.revokedAt || !this.computerStatus ? null : await this.computerStatus.of(computer);
+    return this.computerFacts(computer, state);
+  }
+
+  private computerFacts(computer: ComputerRecord, state: { online: boolean; checkedAt: string; detail?: string; docker?: string } | null) {
+    return {
+      id: computer.id,
+      name: computer.name,
+      platform: computer.platform,
+      version: computer.version,
+      createdAt: computer.createdAt,
+      lastSeenAt: computer.lastSeenAt,
+      revokedAt: computer.revokedAt,
+      online: state?.online ?? false,
+      checkedAt: state?.checkedAt ?? null,
+      ...(state?.detail ? { detail: state.detail } : {}),
+      ...(state?.docker ? { docker: state.docker } : {}),
+    };
+  }
+
+  /** A computer of the person that is not revoked, for an operation. */
+  private async liveComputer(userId: string, computerId: string): Promise<ComputerRecord> {
+    if (!this.hostDialer) throw new HttpError(501, "not_implemented", "this control plane has no computers");
+    const computer = await this.store.getComputer(computerId);
+    if (!computer || computer.userId !== userId) throw new HttpError(404, "not_found", "no such computer");
+    if (computer.revokedAt) throw new HttpError(409, "conflict", `the computer "${computer.name}" is revoked`);
+    return computer;
+  }
+
+  /** One operation on the agent of a computer, with its audit record. A failure is a HostError. */
+  private async computerCall<O extends HostOp>(caller: Caller, computer: ComputerRecord, op: O, args: HostArgs<O>, timeoutMs: number): Promise<HostResult<O>> {
+    if (!this.hostDialer) throw new HostError("unavailable", "this control plane has no computers");
+    const sandboxId = "sandboxId" in args ? (args as { sandboxId: string }).sandboxId : undefined;
+    try {
+      const result = await this.hostDialer.call(computer.endpoint, op, args, timeoutMs);
+      this.computerStatus?.note(computer.id, { online: true, checkedAt: this.now().toISOString() });
+      await this.audit(caller, "computer.op", { computerId: computer.id, op, ...(sandboxId ? { sandboxId } : {}), ok: true });
+      return result;
+    } catch (error) {
+      const failure = error instanceof HostError ? error : new HostError("backend", error instanceof Error ? error.message : String(error));
+      if (failure.code === "unavailable") this.computerStatus?.note(computer.id, { online: false, checkedAt: this.now().toISOString(), detail: failure.message });
+      await this.audit(caller, "computer.op", { computerId: computer.id, op, ...(sandboxId ? { sandboxId } : {}), ok: false, error: failure.code });
+      throw failure;
+    }
+  }
+
+  /**
+   * Make a Docker sandbox on a computer for a new session (docs/host-agent.md, section 7): the record, then `create`.
+   * The agent connects the sandbox (its record with the sand-link endpoint, the token and the settings).
+   */
+  private async computerSandbox(caller: Caller, user: User, input: { sandboxId: string; name: string; harness: string; computer: string }): Promise<{ endpoint: string | null }> {
+    const computer = await this.liveComputer(user.id, input.computer);
+    await this.store.addComputerSandbox(computer.id, user.id, input.sandboxId);
+    const now = this.now().toISOString();
+    await this.store.putSandbox({
+      userId: user.id, sandboxId: input.sandboxId, name: input.name, backend: "docker", location: computer.name, endpoint: null,
+      state: "creating", command: null, cloud: null, identity: null, credentialsOutside: false, createdAt: now, updatedAt: now,
+    });
+    this.states = undefined;
+    try {
+      await this.computerCall(caller, computer, "create", { sandboxId: input.sandboxId, name: input.name, harness: input.harness }, CREATE_MS);
+    } catch (error) {
+      const entry = await this.store.getSandbox(user.id, input.sandboxId);
+      if (entry) await this.store.putSandbox({ ...entry, state: "failed", updatedAt: this.now().toISOString() });
+      throw new Error(`the computer "${computer.name}" did not make the sandbox: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const entry = await this.store.getSandbox(user.id, input.sandboxId);
+    return { endpoint: entry?.endpoint ?? null };
+  }
+
+  /** Stop a sandbox of a computer. The agent writes the new state into the record. */
+  private async stopComputerSandbox(caller: Caller, user: User, sandboxId: string, computerId: string): Promise<void> {
+    const computer = await this.liveComputer(user.id, computerId);
+    try {
+      await this.computerCall(caller, computer, "stop", { sandboxId }, OPERATION_MS);
+    } catch (error) {
+      throw new HttpError(502, "backend", `the computer "${computer.name}" did not stop the sandbox: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    this.states = undefined;
+  }
+
+  /**
+   * Delete a sandbox of a computer on the computer, before the record goes. An offline computer: 502, and the record
+   * stays, thus the person can try again. A revoked computer: the sandbox is a local sandbox now, and only the record
+   * goes (docs/host-agent.md, section 4.5).
+   */
+  private async deleteComputerSandbox(caller: Caller, user: User, sandboxId: string): Promise<void> {
+    const computerId = await this.store.computerOfSandbox(user.id, sandboxId);
+    if (!computerId || !this.hostDialer) return;
+    const computer = await this.store.getComputer(computerId);
+    if (!computer || computer.revokedAt) return;
+    try {
+      await this.computerCall(caller, computer, "delete", { sandboxId }, OPERATION_MS);
+    } catch (error) {
+      if (error instanceof HostError && error.code === "not_found") return;
+      throw new HttpError(502, "backend", `the computer "${computer.name}" did not delete the sandbox: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    this.states = undefined;
+  }
+
+  /** Start a stopped sandbox of a computer, connect it, and start the bridge of its chat session again. */
+  private async startComputerSandbox(caller: Caller, user: User, sandboxId: string, computerId: string): Promise<void> {
+    const computer = await this.liveComputer(user.id, computerId);
+    const fail = (error: unknown) => new HttpError(502, "backend", `the computer "${computer.name}" did not start the sandbox: ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      await this.computerCall(caller, computer, "start", { sandboxId }, OPERATION_MS);
+      await this.computerCall(caller, computer, "agent", { sandboxId }, OPERATION_MS);
+    } catch (error) {
+      throw fail(error);
+    }
+    this.states = undefined;
+    const session = this.sessionLink ? await this.sessions?.chatSessionOfSandbox(user.id, sandboxId) : null;
+    if (session && this.sessionLink) await this.startBridge(this.sessionLink, user.id, session);
+  }
+
+  /**
    * The caller of an egress ticket (src/control/egress-ticket.ts): the sandbox of the record that the ticket stands
    * for, as a sandbox token would be, but only on the paths of the egress rules. Refused: another path, the end time,
    * a different placement or generation, rules that changed since (a new record), a revoke.
@@ -3327,6 +3573,13 @@ export class ControlPlane {
       if (!old) throw new HttpError(404, "not_found", "the engineer must make the record first");
       input = { endpoint: input.endpoint, state: input.state };
     }
+    // The agent of a computer (docs/host-agent.md, section 4.3): a Docker sandbox on that computer, with no identity.
+    const computer = caller.kind === "user" ? caller.computer : undefined;
+    if (computer) {
+      if (!old) throw new HttpError(404, "not_found", "the control plane must make the record first");
+      const { identity: _identity, via: _via, ...rest } = input;
+      input = { ...rest, backend: "docker", location: computer.name };
+    }
     const backendName = typeof input.backend === "string" ? input.backend : (old?.backend ?? "");
     const identity = this.boundIdentity(
       caller.user,
@@ -3405,6 +3658,7 @@ export class ControlPlane {
     if (credentialsOutside !== (old?.credentialsOutside ?? false) && !this.isCloud(entry)) {
       await this.audit(caller, "sandbox.credentials", { sandboxId, credentials: credentialsOutside ? "outside" : "inside", backend, location });
     }
+    if (computer) await this.audit(caller, "computer.sandbox", { computerId: computer.id, sandboxId, state: entry.state });
     return entry;
   }
 
@@ -4464,6 +4718,19 @@ export class ControlPlane {
         );
         return { endpoint: entry.endpoint };
       },
+      ...(this.hostDialer && caller.kind === "user" && !caller.computer
+        ? {
+            computerProblem: async (computerId: string) => {
+              try {
+                await this.liveComputer(user.id, computerId);
+                return null;
+              } catch (error) {
+                return error instanceof Error ? error.message : String(error);
+              }
+            },
+            computerSandbox: (input: { sandboxId: string; name: string; harness: string; computer: string }) => this.computerSandbox(caller, user, input),
+          }
+        : {}),
       checkMcp: (value) => {
         this.createMcp(value);
       },
@@ -4475,6 +4742,9 @@ export class ControlPlane {
         if (caller.kind === "service" && (await this.store.getSandbox(user.id, sandboxId))?.via !== caller.service.appId) {
           throw new HttpError(404, "not_found", "no such sandbox");
         }
+        // A sandbox on a computer (docs/host-agent.md, section 7): the agent of the computer starts it.
+        const computer = await this.store.computerOfSandbox(user.id, sandboxId);
+        if (computer) return this.startComputerSandbox(caller, user, sandboxId, computer);
         await this.changeState(caller, user, sandboxId, "start", origin);
       },
       recreateSandbox: async ({ sandboxId, harness, progress }) => {
@@ -4760,6 +5030,7 @@ export class ControlPlane {
    * later sandbox with the same ID is not theirs (docs/service-callers.md).
    */
   private async deleteSandbox(caller: Caller, user: User, id: string): Promise<number> {
+    await this.deleteComputerSandbox(caller, user, id);
     await this.removePlacement(caller, user, id, false);
     const revoked = await this.store.revokeSandbox(user.id, id, this.now().toISOString());
     const removed = await this.store.deleteSandbox(user.id, id);
@@ -5620,6 +5891,7 @@ export class ControlPlane {
 
   private actorOf(caller: Caller): string {
     if (caller.kind === "sandbox") return `sandbox:${caller.token.sandboxId}`;
+    if (caller.kind === "user" && caller.computer) return `computer:${caller.computer.id}`;
     // An agent host: the actor that the host named, else the agent owner (docs/agent-host.md). For a person (R-7): the
     // actor that the host named, else the person.
     if (caller.kind === "service" && caller.host) return caller.host.actor ?? caller.user.id;

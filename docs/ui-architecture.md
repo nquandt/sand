@@ -569,18 +569,19 @@ running processes, ignored files, open ports, shell history, and a turn in progr
 
 - Cloud to cloud and Docker to cloud: the control plane can do the full move.
 - Cloud to Docker: the control plane cannot start a container on a workstation.
-  The `sand` CLI on the workstation does that step. The UI shows the command, or a later local agent of sand does the step.
+  The `sand` CLI on the workstation does that step. The UI shows the command. The local agent (`docs/host-agent.md`) can make a new Docker sandbox on the workstation, but a move to it is not built.
 - A workstation that is off shows its sessions as "not reachable", with the last state that the control plane has.
 
 ### The local agent on a workstation
 
 Today the `sand` CLI makes and starts the Docker sandboxes. The web UI can only use a Docker sandbox that runs and has a `sand-link` endpoint (`sand agent <name>`).
-The local agent lets the UI start, stop, and move Docker sandboxes with no CLI command. It is not built.
+The local agent lets the UI make, start, stop, and delete Docker sandboxes with no CLI command. It is built as a preview: the design of the build is `docs/host-agent.md`. A move to or from a workstation is not built.
 
 - [decided] The agent runs as a service of the user: a scheduled task at sign-in on Windows, a launchd agent on macOS, `systemd --user` on Linux.
   It needs no administrator rights. The user turns it on (for example `sand host enable`) and off. A computer with no agent works as it does today.
 - [decided] The connection uses iroh, as `sand-link` does in a sandbox. The agent is an iroh endpoint with its own protocol (ALPN, for example `sand/host/1`),
   and the control plane connects to it with its `Link` client. The workstation needs no open port: iroh connects directly where it can, else through a relay.
+  - [decided] 2026-12-13, the build: the control plane and the agent use the iroh library (`@number0/iroh`), not the `Link` client. `sand-link` dials only `sand/terminal/1`, and it is not in the release of `sand` for computers. The reasons are in `docs/host-agent.md`, section 3.1.
   The agent allows only the endpoint of the control plane, as the allow file of `sand-link` does.
   The control plane shows the Docker backend of the workstation as "online" while it can reach the endpoint.
   - [not verified] iroh works on a company network that blocks UDP. The relay then carries the traffic over HTTPS.
@@ -591,7 +592,7 @@ The local agent lets the UI start, stop, and move Docker sandboxes with no CLI c
   There is no personal login and no manual PAT on the workstation. The person can revoke a workstation in Settings.
 - [decided] Local sandboxes continue to work with no control plane (DEC-6 in `docs/requirements.md`). The agent only adds the start from the web.
 
-Until the agent exists, the UI shows the CLI command for a Docker sandbox that does not run.
+Until an agent of the person is online, the UI shows the CLI command for a Docker sandbox that does not run.
 
 OMP and Claude Code resume from session files that were copied to a new sandbox with a different host name and a different user ID.
 Spike 0.3 tested this (`docs/research/spike-native-resume.md`). `sand move` restores the session from its last checkpoint (`docs/session-state.md`, section 5); it copies no archive.

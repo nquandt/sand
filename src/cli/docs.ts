@@ -9,6 +9,7 @@ import guide from "../../docs/guide.md" with { type: "text" };
 import agents from "../../docs/agents.md" with { type: "text" };
 import turns from "../../docs/turns.md" with { type: "text" };
 import web from "../../docs/web.md" with { type: "text" };
+import host from "../../docs/host-agent.md" with { type: "text" };
 import git from "../../docs/git.md" with { type: "text" };
 import configuration from "../../docs/configuration.md" with { type: "text" };
 import mcp from "../../docs/mcp.md" with { type: "text" };
@@ -35,6 +36,7 @@ const PAGES: { name: string; file: string; text: string }[] = [
   { name: "agents", file: "agents.md", text: agents },
   { name: "turns", file: "turns.md", text: turns },
   { name: "web", file: "web.md", text: web },
+  { name: "host", file: "host-agent.md", text: host },
   { name: "git", file: "git.md", text: git },
   { name: "configuration", file: "configuration.md", text: configuration },
   { name: "mcp", file: "mcp.md", text: mcp },
@@ -102,7 +104,7 @@ const COMMAND_TOPIC: Record<string, string> = {
   signin: "guide", signout: "guide", login: "guide", logout: "guide", install: "guide", update: "guide",
   version: "guide", list: "guide", show: "guide", stop: "guide", start: "guide", suspend: "guide", retire: "guide", keep: "guide", roll: "guide", delete: "guide",
   move: "guide", usage: "guide",
-  mcp: "mcp", profile: "mcp", gateway: "mcp",
+  mcp: "mcp", profile: "mcp", gateway: "mcp", host: "host",
   config: "configuration", identities: "configuration", services: "configuration", image: "configuration",
 };
 
