@@ -227,6 +227,8 @@ export interface HostEndpoint {
 }
 export interface HostIncoming {
   accept(): Promise<{ connect(): Promise<HostConnection> }>;
+  /** Refuse the connection (the agent has too many). */
+  refuse(): Promise<void>;
 }
 export interface HostConnection {
   remoteId(): { toString(): string };

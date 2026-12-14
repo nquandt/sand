@@ -33,6 +33,11 @@ export interface ServicePlan {
   install: string[][];
   /** The commands that stop and remove the service, in order. A failure of one is not fatal. */
   remove: string[][];
+  /**
+   * The commands that the agent itself runs after a revoke, before it stops with exit code 0: they take the service
+   * out without a stop of the agent (the next sign-in does not start it). Then the files go.
+   */
+  retire: string[][];
   /** The command that tells if the service is there. Exit code 0: installed. */
   status: string[];
 }
@@ -129,6 +134,8 @@ function windowsPlan(target: ServiceTarget): ServicePlan {
       ["schtasks", "/End", "/TN", TASK_NAME],
       ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
     ],
+    // The task that runs now goes on until the agent stops.
+    retire: [["schtasks", "/Delete", "/TN", TASK_NAME, "/F"]],
     status: ["schtasks", "/Query", "/TN", TASK_NAME],
   };
 }
@@ -184,27 +191,45 @@ function darwinPlan(target: ServiceTarget): ServicePlan {
       ["launchctl", "bootstrap", domain, file],
     ],
     remove: [["launchctl", "bootout", `${domain}/${LAUNCHD_LABEL}`]],
+    // A `bootout` stops the agent itself: only the file goes. Exit code 0 is no failure (no restart), and with no file
+    // the next sign-in does not load it.
+    retire: [],
     status: ["launchctl", "print", `${domain}/${LAUNCHD_LABEL}`],
   };
 }
 
 // ------------------------------------------------------------------------------------------------ Linux
 
-/** One word of a systemd command line or setting: in double quotes, with `\`, `"`, `%` and `$` escaped. */
+/**
+ * One word of `ExecStart=`: in double quotes, with `\`, `"`, `%` and `$` escaped. systemd expands `$NAME` in a
+ * command line, thus `$` becomes `$$`.
+ */
 export function systemdWord(value: string): string {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, "$$$$")}"`;
 }
 
-/** The user unit: at the start of the session of the person; a restart only after a failure. */
+/**
+ * One value of `Environment=`: in double quotes, with `\`, `"` and `%` escaped. systemd does not expand `$` there: a
+ * `$$` would stay two characters.
+ */
+export function systemdEnvironment(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`;
+}
+
+/**
+ * The user unit: at the start of the session of the person; a restart only after a failure, at most 5 in 10 minutes.
+ * No `After=network-online.target`: a user unit cannot wait for a system target (the agent waits for the network).
+ */
 export function systemdUnit(target: ServiceTarget): string {
   return `[Unit]
 Description=sand host: the local agent of sand (docs/host-agent.md)
-After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=${target.argv.map(systemdWord).join(" ")}
-${target.path ? `Environment=${systemdWord(`PATH=${target.path}`)}\n` : ""}Restart=on-failure
+${target.path ? `Environment=${systemdEnvironment(`PATH=${target.path}`)}\n` : ""}Restart=on-failure
 RestartSec=10
 
 [Install]
@@ -225,6 +250,8 @@ function linuxPlan(target: ServiceTarget): ServicePlan {
       ["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT],
       ["systemctl", "--user", "daemon-reload"],
     ],
+    // No `--now`: that stops the agent itself. Exit code 0 is no failure (no restart).
+    retire: [["systemctl", "--user", "disable", SYSTEMD_UNIT]],
     status: ["systemctl", "--user", "is-enabled", SYSTEMD_UNIT],
   };
 }
@@ -254,6 +281,12 @@ export async function installService(plan: ServicePlan, run: CommandRunner = run
 /** Run the remove commands and delete the files. A command that fails (nothing to remove) is not fatal. */
 export async function removeService(plan: ServicePlan, run: CommandRunner = runCommand): Promise<void> {
   for (const argv of plan.remove) await run(argv);
+  for (const file of plan.files) rmSync(file.path, { force: true });
+}
+
+/** After a revoke, in the agent: take the service out with no stop of the agent, then delete the files. */
+export async function retireService(plan: ServicePlan, run: CommandRunner = runCommand): Promise<void> {
+  for (const argv of plan.retire) await run(argv).catch(() => {});
   for (const file of plan.files) rmSync(file.path, { force: true });
 }
 

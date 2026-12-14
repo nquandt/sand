@@ -14,8 +14,8 @@ import type { Engine } from "../engine/engine.ts";
 import { VERSION } from "../version.ts";
 import { agentKey, bindAgent, forgetComputer, heartbeat, HEARTBEAT_MS, HostAgent, hostDir, hostLog, readComputer, writeComputer } from "../host/agent.ts";
 import { HostOps, imageList } from "../host/ops.ts";
-import { loadHostIroh, type HostIroh } from "../host/protocol.ts";
-import { agentArgv, installService, removeService, serviceInstalled, servicePlan, type ServicePlatform } from "../host/service.ts";
+import { endpointOfKey, loadHostIroh, signRegistration, type HostIroh } from "../host/protocol.ts";
+import { agentArgv, installService, removeService, retireService, serviceInstalled, servicePlan, type ServicePlatform } from "../host/service.ts";
 import { defaultLocalCredentials } from "./usage.ts";
 
 export interface HostCommandContext {
@@ -43,6 +43,39 @@ export function parseImages(value: string | undefined): string[] {
     if (!/^[A-Za-z0-9][A-Za-z0-9._\/:@-]{0,254}$/.test(image)) throw new SandError("invalid", `--image: "${image}" is not an image name`);
   }
   return list;
+}
+
+/**
+ * The address of the control plane for the agent: https, or http to this computer only (a local control plane). The
+ * token of the computer goes in each heartbeat.
+ */
+export function agentControlUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new SandError("invalid", `the address of the control plane "${value}" is not a URL`);
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || /^127\./.test(url.hostname);
+  if (url.protocol === "https:" || (url.protocol === "http:" && loopback)) return value;
+  throw new SandError("invalid", `the local agent needs a control plane on https (or http on this computer only), not ${url.protocol}//${url.host}`);
+}
+
+/**
+ * Why the local agent cannot run on this computer. Null: it can. macOS with Intel: the iroh library has no build for
+ * it (docs/host-agent.md, section 10).
+ */
+export function hostUnsupported(platform: string = osPlatform(), arch: string = process.arch): string | null {
+  if (platform === "darwin" && arch === "x64") return "the local agent does not run on macOS with Intel: the iroh library has no build for it. Use a Mac with Apple silicon, Linux or Windows";
+  return null;
+}
+
+/** What `sand host enable` says after the install, for this platform. */
+export function enableNotes(platform: ServicePlatform, user: string): string[] {
+  if (platform !== "linux") return [];
+  return [
+    `Note: on Linux the service runs while ${user} is signed in. To run it at boot with no sign-in (a server), run: loginctl enable-linger ${user}`,
+  ];
 }
 
 /** The name of a new computer: --name, else the host name. */
@@ -77,6 +110,9 @@ export async function hostCommand(sub: string | undefined, context: HostCommandC
 async function enable(platform: ServicePlatform, context: HostCommandContext): Promise<number> {
   const { home, settings, control, values } = context;
   if (!settings || !control) throw new SandError("invalid", 'the local agent needs a control plane: set "control.url" in config.json ("sand config")');
+  const unsupported = hostUnsupported();
+  if (unsupported) throw new SandError("unsupported", unsupported);
+  agentControlUrl(control.url);
   const images = imageList(parseImages(values.image));
   // The agent needs the iroh library and a Docker engine: check both before the registration.
   await loadHostIroh().catch((error: unknown) => {
@@ -93,13 +129,32 @@ async function enable(platform: ServicePlatform, context: HostCommandContext): P
     writeComputer(home, { ...known.computer, images });
     console.log(`This computer is registered as "${known.computer.name}" (${known.computer.id}).`);
   } else {
+    if (known && good !== "revoked") {
+      // Another control plane: the old registration ends there too (its token is about to go). Best effort.
+      try {
+        await new ControlClient({ url: known.computer.control, clientId: "" }, { token: known.token }).revokeOwnComputer();
+        console.log(`Revoked the old registration "${known.computer.name}" (${known.computer.id}) at ${known.computer.control}.`);
+      } catch (error) {
+        console.error(`sand: warning: the old registration "${known.computer.name}" (${known.computer.id}) at ${known.computer.control} stays: ${error instanceof Error ? error.message : String(error)}. Revoke it in Settings of that web app.`);
+      }
+    }
     if (known) forgetComputer(home);
     const key = agentKey(home);
     const iroh = await loadHostIroh();
     const endpoint = await bindAgent(iroh, key);
     const id = endpoint.id().toString();
     await endpoint.close();
-    const answer = await control.registerComputer({ name: computerName(values.name), endpoint: id, platform, version: VERSION });
+    if (id !== endpointOfKey(key)) throw new SandError("backend", "the endpoint ID of the iroh library is not the public key of the agent key");
+    // The proof of the key (section 4.4): the challenge of the control plane, signed with the agent key.
+    const challenge = await control.computerChallenge();
+    const answer = await control.registerComputer({
+      name: computerName(values.name),
+      endpoint: id,
+      platform,
+      version: VERSION,
+      challenge,
+      signature: signRegistration(key, challenge, id),
+    });
     computerId = answer.computer.id;
     writeComputer(home, { id: answer.computer.id, name: answer.computer.name, control: control.url, controlEndpoint: answer.controlEndpoint, images }, answer.token);
     console.log(`Registered this computer as "${answer.computer.name}" (${answer.computer.id}).`);
@@ -108,6 +163,7 @@ async function enable(platform: ServicePlatform, context: HostCommandContext): P
   await installService(plan);
   console.log(`The local agent runs as a service of ${userInfo().username} and starts at each sign-in. Its log: ${join(hostDir(home), "host.log")}`);
   console.log(`The web app can now make Docker sandboxes on this computer (${computerId}). Stop it with "sand host disable".`);
+  for (const note of enableNotes(platform, userInfo().username)) console.log(note);
   return 0;
 }
 
@@ -149,6 +205,20 @@ async function status(platform: ServicePlatform, context: HostCommandContext): P
   return 0;
 }
 
+/**
+ * The steps of the agent after a revoke (docs/host-agent.md, section 4.5): stop its sandboxes (the control plane
+ * revoked their tokens; their workspaces stay), take the service out, delete the token, the record and the key.
+ */
+export async function revokedSteps(parts: { stopAll(): Promise<string[]>; retire(): Promise<void>; forget(): void; log(line: string): void }): Promise<void> {
+  const stopped = await parts.stopAll().catch((error: unknown) => {
+    parts.log(`the stop of the sandboxes failed: ${error instanceof Error ? error.message : String(error)}`);
+    return [] as string[];
+  });
+  if (stopped.length > 0) parts.log(`stopped the sandboxes ${stopped.join(", ")}`);
+  await parts.retire().catch((error: unknown) => parts.log(`the service was not removed: ${error instanceof Error ? error.message : String(error)}`));
+  parts.forget();
+}
+
 /** The agent: the service runs this. Exit code 0 after a revoke (the service does not start it again). */
 async function run(platform: ServicePlatform, context: HostCommandContext, load: () => Promise<HostIroh> = loadHostIroh): Promise<number> {
   const { home, engine, docker } = context;
@@ -163,8 +233,12 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
   const facts = { version: VERSION, platform };
   const first = await heartbeat(computer.control, known.token, facts);
   if (first.kind === "revoked") {
+    const ops = new HostOps({
+      engine, computerId: computer.id, images: computer.images, version: VERSION, platform,
+      docker: async () => "ok", connect: async () => null, report: async () => {}, checkRepository: async () => { throw new Error("revoked"); }, log,
+    });
+    await revokedSteps({ stopAll: () => ops.stopAll(), retire: () => retireService(servicePlan(platform, serviceTarget(home))), forget: () => forgetComputer(home), log });
     log("the control plane revoked this computer; the agent stops");
-    forgetComputer(home);
     return 0;
   }
   if (first.kind === "ok" && first.controlEndpoint && first.controlEndpoint !== computer.controlEndpoint) {
@@ -179,6 +253,8 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
   const ops = new HostOps({
     engine,
     computerId: computer.id,
+    checkRepository: (repo) => control.checkRepository(repo),
+    log,
     images: computer.images,
     credentials: defaultLocalCredentials(computer.control),
     version: VERSION,
@@ -206,9 +282,8 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
       return ensureLink(engine, record.id, await linkOf());
     },
     report: async (record: SandboxRecord, endpoint?: string | null) => {
+      // The control plane takes only the state, the endpoint (one time) and the credentials from the agent.
       await control.putSandbox(record.id, {
-        name: record.name,
-        backend: "docker",
         state: record.state,
         ...(endpoint !== undefined ? { endpoint } : {}),
         ...(record.spec.credentials ? { credentials: record.spec.credentials } : {}),
@@ -227,21 +302,30 @@ async function run(platform: ServicePlatform, context: HostCommandContext, load:
     clearInterval(timer);
     await endpoint.close().catch(() => {});
   };
+  let revoking = false;
+  /** A revoke (the dial `revoked` or a 401 at the heartbeat): section 4.5. */
+  const revoke = async () => {
+    if (revoking) return;
+    revoking = true;
+    await revokedSteps({
+      stopAll: () => ops.stopAll(),
+      retire: () => retireService(servicePlan(platform, serviceTarget(home))),
+      forget: () => forgetComputer(home),
+      log,
+    });
+    await stop("the control plane revoked this computer; the agent stops");
+  };
   const agent = new HostAgent({
     ops,
+    computerId: () => computer.id,
     controlEndpoint: () => computer.controlEndpoint,
-    revoked: () => {
-      forgetComputer(home);
-      void stop("the control plane revoked this computer; the agent stops");
-    },
+    revoked: revoke,
     log,
   });
   const timer = setInterval(() => {
     void heartbeat(computer.control, known.token, facts).then((result) => {
-      if (result.kind === "revoked") {
-        forgetComputer(home);
-        void stop("the control plane revoked this computer; the agent stops");
-      } else if (result.kind === "ok" && result.controlEndpoint && result.controlEndpoint !== computer.controlEndpoint) {
+      if (result.kind === "revoked") void revoke();
+      else if (result.kind === "ok" && result.controlEndpoint && result.controlEndpoint !== computer.controlEndpoint) {
         computer = { ...computer, controlEndpoint: result.controlEndpoint };
         writeComputer(home, computer);
         log(`the control plane has a new host endpoint: ${result.controlEndpoint}`);
