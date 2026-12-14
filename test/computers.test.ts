@@ -407,6 +407,8 @@ describe("computers of the local agent", () => {
       expect(dialer.calls.map(({ op, args }) => [op, args])).toEqual([
         ["create", { sandboxId, name: "fix-login", harness: "omp", instructions: "Use pnpm.", labels: { team: "web" } }],
       ]);
+      // The record of the control plane has the labels too (the list of the web app).
+      expect((await call("GET", `/v1/sandboxes/${sandboxId}`)).body.sandbox.labels).toEqual({ team: "web" });
     });
 
     test("an image of the request goes to the agent; a cloud sandbox takes no image", async () => {
