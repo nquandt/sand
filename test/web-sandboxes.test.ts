@@ -13,6 +13,7 @@ import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
 import { frame, FrameReader } from "../src/link/frames.ts";
 import { HttpApi } from "@sand/client-core/http.ts";
+import { Changes } from "./changes.ts";
 
 const ENDPOINT = "ab".repeat(32);
 
@@ -32,6 +33,7 @@ class EchoLink implements Link {
     const reader = new FrameReader();
     return {
       write: (bytes: Uint8Array) => {
+        queueMicrotask(changes.bump);
         for (const { kind, data } of reader.push(bytes)) {
           const text = new TextDecoder().decode(data);
           if (kind === "s") handlers.data(frame("d", new TextEncoder().encode(`started ${text}`)));
@@ -104,13 +106,8 @@ afterAll(() => {
   void server.stop(true);
 });
 
-async function until(check: () => boolean, what: string, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
+/** Each frame of the link and each call of the terminal handlers: the waits of the terminal tests look again after each one. */
+const changes = new Changes();
 
 describe("the Sandboxes page", () => {
   test("make, stop, start, and delete a cloud sandbox; a sandbox of a computer is not owned", async () => {
@@ -232,11 +229,11 @@ describe("the terminal", () => {
       get text() { return text; },
       events,
       handlers: {
-        onOpen: () => events.push("open"),
-        onData: (bytes: Uint8Array) => { text += decoder.decode(bytes); },
-        onExit: (code: number) => events.push(`exit ${code}`),
-        onError: (message: string) => events.push(`error ${message}`),
-        onClose: () => events.push("close"),
+        onOpen: () => void (events.push("open"), changes.bump()),
+        onData: (bytes: Uint8Array) => void ((text += decoder.decode(bytes)), changes.bump()),
+        onExit: (code: number) => void (events.push(`exit ${code}`), changes.bump()),
+        onError: (message: string) => void (events.push(`error ${message}`), changes.bump()),
+        onClose: () => void (events.push("close"), changes.bump()),
       },
     };
   };
@@ -244,25 +241,25 @@ describe("the terminal", () => {
   test("a shell: start with the size, input, resize, and the exit code", async () => {
     const out = output();
     const term = api.openTerminal("sbx_local", "shell", { cols: 100, rows: 30 }, out.handlers);
-    await until(() => out.text.includes("started"), "the start");
+    await changes.when(() => out.text.includes("started"));
     expect(out.events).toEqual(["open"]);
     expect(out.text).toContain("bash");
     term.send("hello");
-    await until(() => out.text.includes("hello"), "the echo");
+    await changes.when(() => out.text.includes("hello"));
     term.resize(120, 40);
-    await until(() => link.sizes.some(([c, r]) => c === 120 && r === 40), "the resize");
+    await changes.when(() => link.sizes.some(([c, r]) => c === 120 && r === 40));
     term.send("exit");
-    await until(() => out.events.includes("close"), "the close");
+    await changes.when(() => out.events.includes("close"));
     expect(out.events).toEqual(["open", "exit 3", "close"]);
   });
 
   test("the agent command of the sandbox; close() from the page", async () => {
     const out = output();
     const term = api.openTerminal("sbx_local", "agent", { cols: 80, rows: 24 }, out.handlers);
-    await until(() => out.text.includes("started"), "the start");
+    await changes.when(() => out.text.includes("started"));
     expect(out.text).toContain("sand-session");
     term.close();
-    await until(() => out.events.includes("close"), "the close");
+    await changes.when(() => out.events.includes("close"));
     expect(out.events).toEqual(["open", "close"]);
   });
 
@@ -271,7 +268,7 @@ describe("the terminal", () => {
     let sockets = 0;
     const other = new HttpApi({ baseUrl: base, token: async () => "alice", webSocket: (url) => { sockets++; return new WebSocket(url); } });
     other.openTerminal("sbx_none", "shell", { cols: 80, rows: 24 }, out.handlers);
-    await until(() => out.events.includes("close"), "the close");
+    await changes.when(() => out.events.includes("close"));
     expect(out.events[0]).toMatch(/^error /);
     expect(sockets).toBe(0);
   });

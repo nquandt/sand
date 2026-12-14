@@ -100,16 +100,27 @@ export function whenActive(gate: ActivityGate, signal?: AbortSignal): Promise<vo
   });
 }
 
+/** The timers of `startPoll`: the timers of the runtime. A test gives its own clock. */
+const RUNTIME_TIMERS: Pick<PageEnvironment, "setTimer" | "clearTimer"> = {
+  setTimer: (run, ms) => setTimeout(run, ms),
+  clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
 /**
  * A poll that follows the gate: `run` now, then again `delayMs()` after each end, only while the gate is open.
  * When the gate closes, the timer stops; when it opens, `run` goes at once. Returns the function that stops the poll.
  */
-export function startPoll(gate: ActivityGate, run: () => Promise<unknown>, delayMs: () => number): () => void {
+export function startPoll(
+  gate: ActivityGate,
+  run: () => Promise<unknown>,
+  delayMs: () => number,
+  timers: Pick<PageEnvironment, "setTimer" | "clearTimer"> = RUNTIME_TIMERS,
+): () => void {
   let stopped = false;
   let running = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: unknown;
   const clear = () => {
-    if (timer !== undefined) clearTimeout(timer);
+    if (timer !== undefined) timers.clearTimer(timer);
     timer = undefined;
   };
   const tick = async () => {
@@ -123,7 +134,7 @@ export function startPoll(gate: ActivityGate, run: () => Promise<unknown>, delay
     } finally {
       running = false;
     }
-    if (!stopped && gate.active()) timer = setTimeout(() => void tick(), delayMs());
+    if (!stopped && gate.active()) timer = timers.setTimer(() => void tick(), delayMs());
   };
   const off = gate.subscribe(() => {
     if (gate.active()) void tick();

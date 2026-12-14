@@ -13,6 +13,7 @@ import { SqliteStore } from "../src/control/store.ts";
 import { SessionStore } from "@sand/client-core/store.ts";
 import type { StreamEvent } from "@sand/client-core/types.ts";
 import { HttpApi } from "@sand/client-core/http.ts";
+import { Changes, watchHub, watchStore } from "./changes.ts";
 import { FakeBridge } from "./fake-bridge.ts";
 import { FakeLink } from "./fake-link.ts";
 
@@ -36,14 +37,6 @@ beforeAll(async () => {
       .sign(privateKey);
 });
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
-
 describe("web client runtime", () => {
   let store: SqliteStore;
   let sessions: ServerSessions;
@@ -59,12 +52,17 @@ describe("web client runtime", () => {
   let loseNextPromptAnswer: boolean;
   const stops: (() => void)[] = [];
   const bridges: FakeBridge[] = [];
+  /** Each answer and each stream chunk to the client, each change of the control plane, each event of a page. */
+  let changes: Changes;
+  /** The signals of the stream requests of the client. */
+  let streamSignals: AbortSignal[];
 
   const transport = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     sent.push(`${request.method} ${url.pathname}`);
     if (request.method === "POST" && url.pathname === "/v1/sessions") sessionBodies.push(await request.clone().json());
-    const response = await service.fetch(request);
+    if (url.pathname.endsWith("/stream")) streamSignals.push(request.signal);
+    const response = await service.fetch(request).finally(changes.bump);
     if (request.method === "POST" && url.pathname.endsWith("/prompts") && loseNextPromptAnswer) {
       loseNextPromptAnswer = false;
       throw new TypeError("network error: the answer went missing");
@@ -72,7 +70,12 @@ describe("web client runtime", () => {
     if (!response.headers.get("content-type")?.startsWith("text/event-stream") || !response.body) return response;
     const cut = new AbortController();
     open.push(cut);
-    const pipe = new TransformStream<Uint8Array, Uint8Array>();
+    const pipe = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        controller.enqueue(chunk);
+        changes.bump();
+      },
+    });
     void response.body.pipeTo(pipe.writable, { signal: cut.signal }).catch(() => {});
     return new Response(pipe.readable, { status: response.status, headers: response.headers });
   };
@@ -96,10 +99,14 @@ describe("web client runtime", () => {
       sealer: await AesSealer.fromBase64(AesSealer.newKey()),
       providers: [],
     });
+    watchStore(sessions, changes);
+    watchHub(service.sessions!.hub, changes);
     alice = await userToken(ALICE);
   }
 
   beforeEach(async () => {
+    changes = new Changes();
+    streamSignals = [];
     open = [];
     sent = [];
     loseNextPromptAnswer = false;
@@ -124,6 +131,7 @@ describe("web client runtime", () => {
     const token = `sbt_${crypto.randomUUID().replaceAll("-", "")}`;
     await store.putSandboxToken({ hash: await hashToken(token), userId: ALICE, sandboxId, parentHash: null, createdAt: new Date().toISOString(), revokedAt: null });
     const bridge = new FakeBridge(service.fetch, id, token, script);
+    bridge.changes = changes;
     bridges.push(bridge);
     await bridge.connect();
     return id;
@@ -140,7 +148,7 @@ describe("web client runtime", () => {
     expect(snap).toBeDefined();
     const page = new SessionStore(snap!);
     const events: StreamEvent[] = [];
-    stops.push(api.subscribe(id, page.lastSeq, (e) => { events.push(e); page.apply(e); }));
+    stops.push(api.subscribe(id, page.lastSeq, (e) => { events.push(e); page.apply(e); changes.bump(); }));
     return { page, events };
   }
 
@@ -150,14 +158,14 @@ describe("web client runtime", () => {
     const api = client();
     const id = await withBridge(api);
     const { page, events } = await openPage(api, id);
-    await until(() => events.some((e) => e.type === "status"), "the first status frame");
+    await changes.when(() => events.some((e) => e.type === "status"));
 
     await api.sendPrompt(id, "list the files", "queue");
-    await until(() => texts(page).includes("done: list the files") && page.session.status === "idle", "the end of the turn");
+    await changes.when(() => texts(page).includes("done: list the files") && page.session.status === "idle");
     expect(texts(page)).toEqual(["list the files", "done: list the files"]);
     expect(page.queue).toEqual([]);
     expect(events.some((e) => e.type === "queue.changed" && e.queue.some((p) => p.status === "processing"))).toBe(true);
-    await until(() => page.session.attention === "review", "the attention after the turn");
+    await changes.when(() => page.session.attention === "review");
 
     // The list: the session is there, with the unread turn.
     const [row] = await api.listSessions();
@@ -180,12 +188,12 @@ describe("web client runtime", () => {
     });
     const { page, events } = await openPage(api, id);
     await api.sendPrompt(id, "go", "queue");
-    await until(() => texts(page).includes("first part"), "the first part");
+    await changes.when(() => texts(page).includes("first part"));
 
     const streamsBefore = sent.filter((s) => s.startsWith("GET") && s.endsWith("/stream")).length;
     drop();
     release();
-    await until(() => texts(page).includes("second part") && page.session.status === "idle", "the rest of the turn after the reconnect");
+    await changes.when(() => texts(page).includes("second part") && page.session.status === "idle");
     expect(sent.filter((s) => s.startsWith("GET") && s.endsWith("/stream")).length).toBeGreaterThan(streamsBefore);
 
     const seqs = events.flatMap((e) => ("seq" in e ? [e.seq] : []));
@@ -209,7 +217,7 @@ describe("web client runtime", () => {
     });
     const { page } = await openPage(api, id);
     await api.sendPrompt(id, "clean", "queue");
-    await until(() => page.requests.length === 1 && page.session.attention === "approval", "the approval on the page");
+    await changes.when(() => page.requests.length === 1 && page.session.attention === "approval");
     expect(page.requests[0]).toMatchObject({ id: "r1", toolCallItemId: "tc1" });
 
     // A new page (a reload) gets the open request in the snapshot.
@@ -217,7 +225,7 @@ describe("web client runtime", () => {
     expect(reload?.requests.map((r) => r.id)).toEqual(["r1"]);
 
     await api.answerRequest(id, "r1", { type: "allow_once" });
-    await until(() => page.requests.length === 0 && page.session.status === "idle", "the end of the turn after the answer");
+    await changes.when(() => page.requests.length === 0 && page.session.status === "idle");
     const tool = page.items.get("tc1");
     expect(tool?.kind === "tool_call" && tool.status).toBe("completed");
   });
@@ -229,8 +237,13 @@ describe("web client runtime", () => {
     loseNextPromptAnswer = true;
     await api.sendPrompt(id, "only once", "queue");
     expect(sent.filter((s) => s === `POST /v1/sessions/${id}/prompts`).length).toBe(2);
-    await until(() => texts(page).includes("done: only once") && page.session.status === "idle", "the turn");
-    await Bun.sleep(30);
+    await changes.when(() => texts(page).includes("done: only once") && page.session.status === "idle");
+    // The control plane has one prompt: no second turn waits or runs, and the transcript has the text one time.
+    await service.sessions!.settled();
+    const snap = await api.getSession(id);
+    expect(snap?.queue).toEqual([]);
+    expect(await sessions.processingPrompt(id)).toBeNull();
+    expect(snap?.items.filter((it) => "text" in it && it.text === "only once")).toHaveLength(1);
     expect(texts(page).filter((t) => t === "only once")).toHaveLength(1);
   });
 
@@ -239,29 +252,32 @@ describe("web client runtime", () => {
     const api = client();
     const id = await withBridge(api);
     await api.sendPrompt(id, "one", "queue");
-    await until(async () => (await api.getSession(id))?.session.status === "idle" && (await sessions.processingPrompt(id)) === null, "the turn");
+    await changes.when(async () => (await sessions.sessionById(id))?.status === "idle" && (await sessions.processingPrompt(id)) === null);
 
     const got: StreamEvent[] = [];
-    stops.push(api.subscribe(id, 0, (e) => got.push(e)));
-    await until(() => got.some((e) => e.type === "resync"), "the resync");
-    const streams = sent.filter((s) => s.endsWith("/stream")).length;
-    await Bun.sleep(60);
-    // After resync the client does not connect again by itself: the page loads a new snapshot.
-    expect(sent.filter((s) => s.endsWith("/stream")).length).toBe(streams);
+    stops.push(api.subscribe(id, 0, (e) => { got.push(e); changes.bump(); }));
+    await changes.when(() => got.some((e) => e.type === "resync"));
+    // After resync the client does not connect again by itself: the page loads a new snapshot. The resync stopped the
+    // whole stream (its signal), and a stopped stream makes no new connection.
+    expect(sent.filter((s) => s.endsWith("/stream")).length).toBe(1);
+    expect(streamSignals.at(-1)!.aborted).toBe(true);
     const snap = await api.getSession(id);
     expect(snap?.items.map((it) => ("text" in it ? it.text : it.id))).toEqual(["one", "done: one"]);
   });
 
   test("the list stream calls back for a change; search marks the match with [[ ]]", async () => {
     const api = client();
-    let changes = 0;
-    stops.push(api.subscribeList(() => changes++));
-    await until(() => sent.includes("GET /v1/stream"), "the list stream");
+    let listChanges = 0;
+    stops.push(api.subscribeList(() => {
+      listChanges++;
+      changes.bump();
+    }));
+    await changes.when(() => sent.includes("GET /v1/stream"));
     const id = await withBridge(api);
-    await until(() => changes > 0, "a change of the list");
+    await changes.when(() => listChanges > 0);
 
     await api.sendPrompt(id, "find the zebra", "queue");
-    await until(async () => (await api.searchTranscripts("zebra")).length > 0, "the search index");
+    await changes.when(async () => (await api.searchTranscripts("zebra")).length > 0);
     const hits = await api.searchTranscripts("zebra");
     expect(hits[0]?.sessionId).toBe(id);
     expect(hits[0]?.snippet).toContain("[[zebra]]");

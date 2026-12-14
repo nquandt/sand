@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { HttpApi } from "@sand/client-core/http.ts";
 import { EntraSignIn, SignInError, type SignInEnv } from "@sand/client-core/signin.ts";
+import { Changes } from "./changes.ts";
 
 const CONFIG = { tenantId: "t1", clientId: "c1", scope: "api://api1/sand.use" };
 const REDIRECT = "https://sand.example.com/app/";
@@ -17,25 +18,29 @@ function setup(answers: Array<{ status?: number; body: unknown }> = []) {
   const storage = new MemoryStorage();
   const requests: Array<{ url: string; form: URLSearchParams }> = [];
   const pages: string[] = [];
+  /** Each page that the sign-in goes to. */
+  const changes = new Changes();
   let now = 1_000_000;
   const env: SignInEnv = {
     storage,
     redirectUri: REDIRECT,
     now: () => now,
-    navigate: (url) => pages.push(url),
+    navigate: (url) => void (pages.push(url), changes.bump()),
     fetch: async (url, init) => {
       requests.push({ url, form: new URLSearchParams(init.body as URLSearchParams) });
       const next = answers.shift() ?? { status: 500, body: {} };
       return new Response(JSON.stringify(next.body), { status: next.status ?? 200 });
     },
   };
-  return { sign: new EntraSignIn(CONFIG, env), storage, requests, pages, tick: (ms: number) => { now += ms; } };
+  return { sign: new EntraSignIn(CONFIG, env), storage, requests, pages, changes, tick: (ms: number) => { now += ms; } };
 }
 
 /** Starts a sign-in and gives the state that Entra sends back. */
 async function begin(s: ReturnType<typeof setup>): Promise<{ state: string; challenge: string }> {
+  const before = s.pages.length;
   void s.sign.start();
-  await Bun.sleep(0);
+  // The start computes the challenge (async), then goes to the authorize page.
+  await s.changes.when(() => s.pages.length > before);
   const url = new URL(s.pages.at(-1)!);
   return { state: url.searchParams.get("state")!, challenge: url.searchParams.get("code_challenge")! };
 }
@@ -189,7 +194,7 @@ describe("EntraSignIn", () => {
     await s.sign.complete(`?code=k1&state=${state}`);
     const pages = s.pages.length;
     expect(s.sign.restart()).toBe(true);
-    await Bun.sleep(0);
+    await s.changes.when(() => s.pages.length > pages);
     expect(s.pages.length).toBe(pages + 1);
     expect(s.sign.signedIn).toBe(false);
     s.tick(60_000);

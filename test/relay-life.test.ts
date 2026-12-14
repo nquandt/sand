@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Changes } from "./changes.ts";
 import { AciRelayGroup, aciState, RelayLife, RelayUnavailable, type RelayGroup, type RelayGroupState } from "../src/control/relay-life.ts";
 
 // The life cycle of the relay (docs/docker-design.md, "Slice 3 of the relay: built") with a fake container group: the
@@ -53,6 +54,10 @@ function setup(options: { grants?: () => number; active?: () => boolean; startTi
   let clock = 1_000_000;
   let grants = 0;
   const lines: string[] = [];
+  /** Each wait of a poll. A test can hold the polls (`holdPolls`) to look at the relay during a start. */
+  const changes = new Changes();
+  let polls = 0;
+  let held: PromiseWithResolvers<void> | null = null;
   const life = new RelayLife({
     group,
     url: "http://10.61.1.4",
@@ -64,7 +69,9 @@ function setup(options: { grants?: () => number; active?: () => boolean; startTi
     now: () => clock,
     sleep: async (ms) => {
       clock += ms;
-      await Bun.sleep(0);
+      polls += 1;
+      changes.bump();
+      if (held) await held.promise;
     },
     log: (line) => lines.push(line),
   });
@@ -74,12 +81,17 @@ function setup(options: { grants?: () => number; active?: () => boolean; startTi
     lines,
     setGrants: (value: number) => (grants = value),
     advance: (ms: number) => (clock += ms),
+    /** Hold each poll until the function that this gives back is called; `polls()` counts the waits. */
+    holdPolls: () => {
+      const gate = (held = Promise.withResolvers<void>());
+      return () => {
+        held = null;
+        gate.resolve();
+      };
+    },
+    polls: () => polls,
+    changes,
   };
-}
-
-/** Let the stops that a release or a grant end sent (in the background) finish. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Bun.sleep(0);
 }
 
 describe("the relay life cycle", () => {
@@ -118,12 +130,12 @@ describe("the relay life cycle", () => {
     const hold = await life.hold();
     setGrants(1);
     hold.release();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(0);
     expect(life.phase).toBe("running");
     setGrants(0);
     await life.maybeStop();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(1);
     expect(life.phase).toBe("stopped");
   });
@@ -132,23 +144,26 @@ describe("the relay life cycle", () => {
     const { group, life } = setup();
     const hold = await life.hold();
     hold.release();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(1);
   });
 
   test("never a stop while starting: a grant end during the start waits for Running", async () => {
-    const { group, life } = setup();
+    const { group, life, holdPolls, polls, changes } = setup();
     group.startReads = 3;
+    const go = holdPolls();
     const pending = life.hold();
-    await Bun.sleep(0);
+    // The start sent, the first poll waits.
+    await changes.when(() => polls() === 1);
     expect(life.phase).toBe("starting");
     await life.maybeStop();
     await life.sweep();
     expect(group.count("stop")).toBe(0);
+    go();
     const hold = await pending;
     expect(group.wedged).toBe(false);
     hold.release();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(1);
     expect(group.wedged).toBe(false);
   });
@@ -163,20 +178,23 @@ describe("the relay life cycle", () => {
   });
 
   test("a connect during a stop waits for the stop, then starts the relay again (a new address)", async () => {
-    const { group, life } = setup();
+    const { group, life, changes } = setup();
     const first = await life.hold();
     expect(first.url).toBe("http://10.61.1.4");
     // The stop polls once before Stopped: make the stop slow.
     const stop = group.stop.bind(group);
-    let finish!: () => void;
-    group.stop = () => new Promise<void>((resolve) => (finish = () => void stop().then(resolve)));
+    let finish: (() => void) | undefined;
+    group.stop = () => new Promise<void>((resolve) => {
+      finish = () => void stop().then(resolve);
+      changes.bump();
+    });
     first.release();
-    await settle();
+    await changes.when(() => finish !== undefined);
     expect(life.phase).toBe("stopping");
+    // The connect sees the stop at once and waits for it: no start meanwhile.
     const second = life.hold();
-    await settle();
     expect(group.count("start")).toBe(1);
-    finish();
+    finish!();
     const hold = await second;
     expect(group.count("start")).toBe(2);
     expect(hold.url).toBe("http://10.61.1.5");
@@ -221,7 +239,7 @@ describe("the relay life cycle", () => {
     hold.release();
     setGrants(0);
     await life.sweep();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(1);
     expect(life.phase).toBe("stopped");
   });
@@ -233,10 +251,10 @@ describe("the relay life cycle", () => {
     expect(new Set(holds.map((hold) => hold.url)).size).toBe(1);
     // The relay stops only when all are released.
     for (const hold of holds.slice(0, 3)) hold.release();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(0);
     holds[3]!.release();
-    await settle();
+    await life.settled();
     expect(group.count("stop")).toBe(1);
   });
 
