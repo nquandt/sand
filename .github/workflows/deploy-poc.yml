@@ -32,6 +32,10 @@ jobs:
     runs-on: ubuntu-24.04
     environment: poc
     timeout-minutes: 45
+    # The images go to the GitHub Container Registry (ghcr.io/<owner>) with the GITHUB_TOKEN.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Tag only
         run: |
@@ -39,17 +43,6 @@ jobs:
             echo "::error::deploy-poc deploys a tag v<version>, not the branch $GITHUB_REF_NAME. Select a tag in \"Use workflow from\"."
             exit 1
           fi
-      # The Azure IDs: from environment secrets (masked by GitHub), else from environment variables. A mask keeps them
-      # out of the rest of the log (azure/login and az print the tenant and the subscription).
-      - name: Mask the Azure IDs
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
-        run: |
-          for value in "$AZURE_CLIENT_ID" "$AZURE_TENANT_ID" "$AZURE_SUBSCRIPTION_ID"; do
-            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
-          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -70,31 +63,30 @@ jobs:
             echo "The environment poc has no secret SAND_POC_PROFILE."
             exit 1
           fi
-          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
+          # The images are in the GitHub Container Registry of this repository's owner (the GITHUB_TOKEN writes only there):
+          # the registry of the profile is replaced by ghcr.io/<owner>.
+          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; p.registry = "ghcr.io/" + process.env.GITHUB_REPOSITORY_OWNER; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
           plan=$(bun scripts/images.ts plan --config "$dir/poc.json")
           subscription=$(printf '%s\n' "$plan" | sed -n 's/^subscription=//p')
           if [ -n "$subscription" ]; then echo "::add-mask::$subscription"; fi
           printf '%s\n' "$plan" | tee -a "$GITHUB_OUTPUT"
           rm -rf "$dir"
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Registry login and the images to build
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: The images to build
         id: registry
         env:
           REGISTRY: ${{ steps.plan.outputs.registry }}
-          SUBSCRIPTION: ${{ steps.plan.outputs.subscription || secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
           CONTROL_TAG: ${{ steps.plan.outputs.control_tag }}
           RELAY: ${{ steps.plan.outputs.relay }}
           RELAY_TAG: ${{ steps.plan.outputs.relay_tag }}
         run: |
-          az acr login --subscription "$SUBSCRIPTION" --name "$REGISTRY"
           # True when the repository $1 has the tag $2. A repository with no image yet has no tags.
           has() {
-            az acr repository show-tags --subscription "$SUBSCRIPTION" --name "$REGISTRY" --repository "$1" -o tsv 2>/dev/null |
-              awk -v tag="$2" '$0 == tag { found = 1 } END { exit !found }'
+            docker buildx imagetools inspect "$REGISTRY/$1:$2" >/dev/null 2>&1
           }
           if has sand-control "$CONTROL_TAG"; then
             echo "sand-control:$CONTROL_TAG is in the registry: not built again"; echo "control=false" >> "$GITHUB_OUTPUT"
@@ -113,7 +105,7 @@ jobs:
         if: steps.plan.outputs.buildkit_mirror == 'true'
         env:
           SOURCE: docker.io/${{ steps.plan.outputs.buildkit_repository }}@${{ steps.plan.outputs.buildkit_digest }}
-          MIRROR: ${{ steps.plan.outputs.registry }}.azurecr.io/${{ steps.plan.outputs.buildkit_repository }}
+          MIRROR: ${{ steps.plan.outputs.registry }}/${{ steps.plan.outputs.buildkit_repository }}
           TAG: ${{ steps.plan.outputs.buildkit_tag }}
           DIGEST: ${{ steps.plan.outputs.buildkit_digest }}
         run: |
@@ -127,8 +119,7 @@ jobs:
           echo "$MIRROR:$TAG = $DIGEST"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: steps.registry.outputs.control == 'true' || steps.registry.outputs.relay == 'true'
-      # One image manifest for linux/amd64: no provenance or SBOM attestation, thus no image index
-      # (scripts/registry-cleanup.ts deletes untagged manifests).
+      # One image manifest for linux/amd64: no provenance or SBOM attestation, thus no image index.
       - name: Build and push sand-control
         if: steps.registry.outputs.control == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -139,7 +130,7 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ steps.plan.outputs.registry }}.azurecr.io/sand-control:${{ steps.plan.outputs.control_tag }}
+          tags: ${{ steps.plan.outputs.registry }}/sand-control:${{ steps.plan.outputs.control_tag }}
           cache-from: type=gha,scope=sand-control
           cache-to: type=gha,mode=max,scope=sand-control
       # sand-relay (the locked source of tools/sand-relay) with the files of images/relay (scripts/images.ts).
@@ -163,7 +154,7 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ steps.plan.outputs.registry }}.azurecr.io/iroh-relay:${{ steps.plan.outputs.relay_tag }}
+          tags: ${{ steps.plan.outputs.registry }}/iroh-relay:${{ steps.plan.outputs.relay_tag }}
 
   deploy:
     needs: image
@@ -232,25 +223,12 @@ jobs:
             echo "The secret SAND_POC_GITHUB_BOT is removed: the GitHub bot operations are removed. Delete the secret (see the upgrade note)."
             exit 1
           fi
-          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
+          # The images are in the GitHub Container Registry of this repository's owner (the GITHUB_TOKEN writes only there):
+          # the registry of the profile is replaced by ghcr.io/<owner>.
+          bun -e 'const p = JSON.parse(process.env.PROFILE); delete p.releaseDir; delete p.identities; p.registry = "ghcr.io/" + process.env.GITHUB_REPOSITORY_OWNER; await Bun.write(process.argv[1], JSON.stringify(p))' "$dir/poc.json"
           if [ -n "$IDENTITIES" ]; then
             printf '%s' "$IDENTITIES" > "$dir/identities.json"
           fi
-
-      # Keep the registry in the storage of its SKU (Basic: 10 GB). The newest 10 version tags of sand-control, the tag
-      # being deployed and the image of the live app stay; older tags, commit tags and untagged manifests are deleted
-      # (scripts/registry-cleanup.ts). It runs here, after the push of the job "image" and before the deploy, in the
-      # concurrency group of the deploy, so the live image is the one that runs now. It never fails the deploy.
-      - name: Registry cleanup
-        continue-on-error: true
-        timeout-minutes: 10
-        run: |
-          plan=$(bun scripts/images.ts plan --config "$RUNNER_TEMP/sand-poc/poc.json")
-          value() { printf '%s\n' "$plan" | sed -n "s/^$1=//p"; }
-          subscription=$(value subscription)
-          if [ -n "$subscription" ]; then echo "::add-mask::$subscription"; fi
-          bun scripts/registry-cleanup.ts --registry "$(value registry)" --repository sand-control --tag "$(value control_tag)" \
-            --resource-group "$(value resource_group)" --app "$(value app)" ${subscription:+--subscription "$subscription"}
 
       - name: Deploy
         id: deploy

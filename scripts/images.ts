@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 /**
  * The container images of the control plane: `sand-control:<tag>` (images/control/Dockerfile) and, with the Docker relay,
- * `iroh-relay:<version>-<digest>` (images/relay). The registry only stores them: GitHub Actions builds and pushes them
- * (.github/workflows/deploy-poc.yml, job "image"), or `scripts/deploy-control.ts --build local` builds them with the
- * local `docker buildx`. No ACR Task builds an image (Task vCPU time is billed for each build).
+ * `iroh-relay:<version>-<digest>` (images/relay). They are in GitHub Container Registry (`ghcr.io/<owner>`, the public
+ * packages: apps pull them with no credential). GitHub Actions builds and pushes them (.github/workflows/deploy-poc.yml,
+ * job "image"), or `scripts/deploy-control.ts --build local` builds them with the local `docker buildx`.
+ * No ACR Task builds an image (Task vCPU time is billed for each build).
  *
  *   bun scripts/images.ts plan --config <profile>   the names and tags for the workflow, as key=value lines
  *   bun scripts/images.ts relay-context <folder>    the build context of the relay image (the Dockerfile, the
@@ -77,7 +78,7 @@ export function localBuildCommand(input: { image: string; context: string; file?
   ];
 }
 
-/** Build with the local docker buildx and push. The caller signed in to the registry (`az acr login`). */
+/** Build with the local docker buildx and push. The caller signed in to the registry (`docker login ghcr.io`). */
 export async function localBuildPush(input: { image: string; context: string; file?: string }): Promise<void> {
   const child = Bun.spawn(localBuildCommand(input), { cwd: root, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   if ((await child.exited) !== 0) throw new Error(`the local build of ${input.image} failed (docker buildx)`);
@@ -85,7 +86,7 @@ export async function localBuildPush(input: { image: string; context: string; fi
 
 /** The mirror of the pinned BuildKit image in a registry: the same digest as on Docker Hub (the broker checks it). */
 export function buildkitMirror(registry: string): { tagged: string; pinned: string; source: string } {
-  const repository = `${registry}.azurecr.io/${BUILDKIT_REPOSITORY}`;
+  const repository = `${registry}/${BUILDKIT_REPOSITORY}`;
   return { tagged: `${repository}:${BUILDKIT_TAG}`, pinned: `${repository}@${BUILDKIT_DIGEST}`, source: `docker.io/${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}` };
 }
 

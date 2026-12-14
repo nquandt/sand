@@ -7,9 +7,6 @@ param location string = resourceGroup().location
 @description('The start of each resource name.')
 param prefix string = 'sand'
 
-@description('The name of the container registry that holds the service image. It is in this resource group.')
-param registryName string
-
 @description('The object ID of the person or pipeline that deploys. It can write the secrets of the Key Vault.')
 param deployerObjectId string
 
@@ -19,7 +16,7 @@ param deployerType string = 'User'
 @description('False: make only the base resources (identity, Key Vault, logs, store). True: also the service.')
 param deployApp bool = false
 
-@description('The image of the service, with the registry name and the tag.')
+@description('The image of the service, with the registry and the tag (ghcr.io/<owner>/sand-control:<tag>, a public package).')
 param image string = ''
 
 @description('The Entra tenant whose users can use the service.')
@@ -104,10 +101,10 @@ param dockerRelay bool = false
 @description('The address space of the relay VNet. The sandboxes get its first /24, the relay the first /29 of its second /24. It must not overlap another network of the sandbox group.')
 param relayAddressSpace string = '10.61.0.0/16'
 
-@description('The mirror of the BuildKit image of the sandboxes, by digest (<registry>.azurecr.io/moby/buildkit@sha256:...): SAND_DOCKER_BUILDKIT_IMAGE. Empty: the pinned image of Docker Hub.')
+@description('The mirror of the BuildKit image of the sandboxes, by digest (ghcr.io/<owner>/moby/buildkit@sha256:...): SAND_DOCKER_BUILDKIT_IMAGE. Empty: the pinned image of Docker Hub.')
 param buildkitImage string = ''
 
-@description('The relay image (<registry>/iroh-relay:<version>-<digest>). The deploy script builds it once for each content of images/relay.')
+@description('The relay image (ghcr.io/<owner>/iroh-relay:<version>-<digest>). The deploy script builds it once for each content of images/relay.')
 param relayImage string = ''
 
 @secure()
@@ -189,7 +186,6 @@ var dataPath = '/data'
 // Built-in roles.
 var roleSecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
 var roleSecretsOfficer = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
-var roleAcrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var roleBlobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 
 // Alerts are informational, not a spending cap. This budget covers this resource group only.
@@ -284,20 +280,6 @@ resource vaultWrite 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
-  name: registryName
-}
-
-resource registryPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: registry
-  name: guid(registry.id, identity.id, roleAcrPull)
-  properties: {
-    principalId: identity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleAcrPull)
-  }
-}
-
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: '${prefix}-logs'
   location: location
@@ -388,7 +370,6 @@ module relay 'relay.bicep' = if (useRelay) {
     location: sandboxRegion
     prefix: prefix
     addressSpace: relayAddressSpace
-    registryName: registryName
     image: relayImage
     relayToken: relayToken
     controlPrincipalId: identity.properties.principalId
@@ -416,13 +397,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
   }
   // Deploy the relay first: its ACI PUT can restart the group. RelayLife treats nonterminal provisioning states as
   // starting and does not send start/stop while the group is changing.
-  dependsOn: [vaultRead, registryPull, replica, replicaWrite, relay]
+  dependsOn: [vaultRead, replica, replicaWrite, relay]
   properties: {
     environmentId: environment.id
     configuration: {
       activeRevisionsMode: 'Single'
       ingress: { external: true, targetPort: 8080, transport: 'auto', allowInsecure: false }
-      registries: [{ server: registry.properties.loginServer, identity: identity.id }]
       secrets: concat(
         [{ name: 'seal-key', keyVaultUrl: '${vault.properties.vaultUri}secrets/seal-key', identity: identity.id }],
         terminals
