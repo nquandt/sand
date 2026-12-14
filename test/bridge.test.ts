@@ -393,6 +393,7 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(types.filter((type) => type === "turn.completed")).toHaveLength(1);
     expect(types.indexOf("turn.started")).toBeLessThan(types.indexOf("turn.completed"));
     expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1));
+    await until(() => spool.acked === spool.bridgeSeq, "the bridge acks the last event");
     expect(spool.acked).toBe(spool.bridgeSeq);
     const items = (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items as { item: Item }[];
     expect(items.some(({ item }) => item.kind === "tool_call" && item.status === "completed")).toBe(true);
