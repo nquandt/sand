@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +97,32 @@ test("parseHead, splitHostPort and authorityOf", () => {
   expect(authorityOf("https", "a.test", 443)).toBe("a.test");
   expect(authorityOf("http", "a.test", 8080)).toBe("a.test:8080");
 });
+
+/**
+ * openssl is there; then one certificate authority for all tests of this file, made one time by a proxy (the authority
+ * of a proxy is in its folder). Each test that needs it copies it: an authority for each test (two openssl processes)
+ * made the tests slow on a busy computer.
+ */
+const hasOpenssl = Bun.spawnSync(["openssl", "version"]).exitCode === 0;
+const authority = mkdtempSync(join(tmpdir(), "sand-proxy-ca-"));
+// The proxy writes the files of a host certificate to $TMPDIR/sand-proxy/<host>.* (/tmp with no TMPDIR). A folder of
+// this run: two test runs at the same time on one computer wrote the same files, and a key then did not match its
+// certificate.
+const savedTmpdir = process.env.TMPDIR;
+beforeAll(() => {
+  process.env.TMPDIR = authority;
+  if (hasOpenssl) new Proxy(authority).ensureAuthority();
+});
+afterAll(() => {
+  if (savedTmpdir === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = savedTmpdir;
+  rmSync(authority, { recursive: true, force: true });
+});
+/** The authority of this file in the folder of the proxy of the test. */
+function useAuthority(): void {
+  for (const file of ["ca.key", "ca.crt"]) copyFileSync(join(authority, file), join(dir, file));
+  proxy.ensureAuthority();
+}
 
 let dir: string;
 let upstream: ReturnType<typeof Bun.serve>;
@@ -216,8 +242,8 @@ test("a POST body goes on to the control host", async () => {
 });
 
 test("an HTTPS request through CONNECT gets the rules, with a certificate of the proxy authority", async () => {
-  if (Bun.spawnSync(["openssl", "version"]).exitCode !== 0) return;
-  proxy.ensureAuthority();
+  if (!hasOpenssl) return;
+  useAuthority();
   writeFileSync(
     join(dir, "rules.json"),
     JSON.stringify({
@@ -244,8 +270,8 @@ test("an HTTPS request through CONNECT gets the rules, with a certificate of the
 });
 
 test("a HEAD through CONNECT keeps the length, the type and the digest of the upstream; a GET gets the body", async () => {
-  if (Bun.spawnSync(["openssl", "version"]).exitCode !== 0) return;
-  proxy.ensureAuthority();
+  if (!hasOpenssl) return;
+  useAuthority();
   // The proxy reads registry.test (a rule, as for a Docker feed with credentials) and sends it to the upstream.
   const rules: RulesFile = {
     forwardHeaders: HEADERS,
@@ -460,8 +486,8 @@ test("CONNECT to a host with rules on a port other than 443 is refused", async (
 });
 
 test("the certificates of the proxy start some minutes in the past, so that a small clock change does not break TLS", async () => {
-  if (Bun.spawnSync(["openssl", "version"]).exitCode !== 0) return;
-  proxy.ensureAuthority();
+  if (!hasOpenssl) return;
+  useAuthority();
   const ca = new X509Certificate(readFileSync(join(dir, "ca.crt")));
   const start = Date.parse(ca.validFrom);
   expect(Date.now() - start).toBeGreaterThan((CERT_BACKDATE_SECONDS - 120) * 1000);

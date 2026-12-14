@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -159,8 +159,20 @@ describe("the Git commands with the real git (a local repository, no network)", 
   let origin: string;
   let tagCommit: string;
   let firstCommit: string;
+  let releaseCommit: string;
+  /**
+   * The checks read the files of the clone, not "git rev-parse" (a process for each check). A clone has a few
+   * processes (upload-pack through sh, pack-objects, unpack): on a busy Windows computer about 1 s each.
+   */
+  const head = (repo: string) => readFileSync(join(repo, ".git", "HEAD"), "utf8").trim();
+  const shallow = (repo: string) => readFileSync(join(repo, ".git", "shallow"), "utf8").trim().split(/\r?\n/);
+  // No automatic maintenance: a fetch starts "git maintenance run --auto" in the background, a process more.
+  const env = {
+    ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "maintenance.auto", GIT_CONFIG_VALUE_0: "false", GIT_CONFIG_KEY_1: "gc.auto", GIT_CONFIG_VALUE_1: "0",
+  };
   const git = (cwd: string, ...args: string[]) => {
-    const result = Bun.spawnSync(["git", ...args], { cwd, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } });
+    const result = Bun.spawnSync(["git", ...args], { cwd, env });
     if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
     return result.stdout.toString().trim();
   };
@@ -168,52 +180,57 @@ describe("the Git commands with the real git (a local repository, no network)", 
     for (const step of steps) git(workspace, ...step.slice(1));
   };
 
+  /**
+   * The origin, with three Git processes (a process for each commit, tag and checkout did not end in 5 s on a busy
+   * computer): main is one, two (tag v1), four; the branch release/2.4 is two, three. The commits have no files.
+   */
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "sand-repo-spec-"));
-    const work = join(dir, "work");
-    git(dir, "init", "--quiet", "-b", "main", work);
-    git(work, "config", "user.email", "t@example.test");
-    git(work, "config", "user.name", "t");
-    git(work, "commit", "--quiet", "--allow-empty", "-m", "one");
-    firstCommit = git(work, "rev-parse", "HEAD");
-    git(work, "commit", "--quiet", "--allow-empty", "-m", "two");
-    git(work, "tag", "v1");
-    tagCommit = git(work, "rev-parse", "HEAD");
-    git(work, "checkout", "--quiet", "-b", "release/2.4");
-    git(work, "commit", "--quiet", "--allow-empty", "-m", "three");
-    git(work, "checkout", "--quiet", "main");
-    git(work, "commit", "--quiet", "--allow-empty", "-m", "four");
-    git(dir, "clone", "--quiet", "--bare", work, join(dir, "origin.git"));
+    const bare = join(dir, "origin.git");
+    git(dir, "init", "--quiet", "--bare", "-b", "main", bare);
+    const commit = (ref: string, mark: number, message: string, from?: number) =>
+      [`commit ${ref}`, `mark :${mark}`, "committer t <t@example.test> 0 +0000", `data ${message.length}`, message, ...(from ? [`from :${from}`] : [])];
+    const stream = [
+      ...commit("refs/heads/main", 1, "one"),
+      ...commit("refs/heads/main", 2, "two", 1),
+      "reset refs/tags/v1", "from :2",
+      ...commit("refs/heads/release/2.4", 3, "three", 2),
+      ...commit("refs/heads/main", 4, "four", 2),
+    ].join("\n");
+    const imported = Bun.spawnSync(["git", "fast-import", "--quiet"], { cwd: bare, stdin: new TextEncoder().encode(`${stream}\n`), env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } });
+    if (imported.exitCode !== 0) throw new Error(`git fast-import: ${imported.stderr.toString()}`);
+    [tagCommit, firstCommit, releaseCommit] = git(bare, "rev-parse", "v1", "main~2", "release/2.4").split("\n") as [string, string, string];
     // A file URL: the local transport would ignore --depth and --filter.
-    origin = pathToFileURL(join(dir, "origin.git")).href;
+    origin = pathToFileURL(bare).href;
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   test("a branch with depth 1", () => {
     const workspace = mkdtempSync(join(dir, "ws-"));
     run(workspace, cloneSteps(origin, { repo: "o/app", ref: "release/2.4", depth: 1 }));
-    expect(git(join(workspace, "app"), "log", "--format=%s")).toBe("three");
-    expect(git(join(workspace, "app"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("release/2.4");
+    // Depth 1: the tip is the only commit, and it is shallow.
+    expect(shallow(join(workspace, "app"))).toEqual([releaseCommit]);
+    expect(head(join(workspace, "app"))).toBe("ref: refs/heads/release/2.4");
   });
 
   test("a tag, into a named folder, partial clone", () => {
     const workspace = mkdtempSync(join(dir, "ws-"));
     run(workspace, cloneSteps(origin, { repo: "o/app", ref: "v1", filter: "blob:none", into: "pinned" }));
-    expect(git(join(workspace, "pinned"), "rev-parse", "HEAD")).toBe(tagCommit);
-    expect(git(join(workspace, "pinned"), "config", "remote.origin.partialclonefilter")).toBe("blob:none");
+    expect(head(join(workspace, "pinned"))).toBe(tagCommit);
+    expect(readFileSync(join(workspace, "pinned", ".git", "config"), "utf8")).toMatch(/\bpartialclonefilter = blob:none\b/);
   });
 
   test("a commit that is not a branch tip, shallow", () => {
     const workspace = mkdtempSync(join(dir, "ws-"));
     run(workspace, cloneSteps(origin, { repo: "o/app", ref: firstCommit, depth: 1 }));
-    expect(git(join(workspace, "app"), "rev-parse", "HEAD")).toBe(firstCommit);
-    expect(git(join(workspace, "app"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
+    // A detached HEAD at the commit.
+    expect(head(join(workspace, "app"))).toBe(firstCommit);
   });
 
   test("a folder that is there and not empty is not changed", () => {
     const workspace = mkdtempSync(join(dir, "ws-"));
     run(workspace, cloneSteps(origin, { repo: "o/app" }));
     expect(() => run(workspace, cloneSteps(origin, { repo: "o/app", ref: "v1" }))).toThrow("already exists");
-    expect(git(join(workspace, "app"), "log", "-1", "--format=%s")).toBe("four");
+    expect(head(join(workspace, "app"))).toBe("ref: refs/heads/main");
   });
 });
