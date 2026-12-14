@@ -376,7 +376,7 @@ session policy `policy.repositories` ([git.md](git.md#the-policy-of-a-session)).
 - Required (with `git`) on a session with a sandbox that an agent host makes for a person, 400 `policy_required`
   (`src/control/sessions/api.ts:1175-1176`). An app-only service has a window: since 0.32.0 a missing policy gives
   201, `x-sand-deprecation: policy-required-next-minor` and the audit record `session.policy_missing`; it goes on in
-  0.33.0 and 0.34.0, and a later release makes it 400 (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:234`).
+  0.33.0, 0.34.0 and 0.35.0, and a later release makes it 400 (`APP_RUN_POLICY_REQUIRED`, `src/control/sessions/api.ts:234`).
   Optional for a person's own session and for an agent owner.
 - A later policy (`PATCH /v1/sessions/<id>`) can only narrow it (`policyWidening`, `src/contract/session.ts:300`).
 - Not covered: a sandbox made with `sand new` or `POST /v1/sandboxes` has no session policy; the MCP tools of a
