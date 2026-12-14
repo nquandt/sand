@@ -4,8 +4,9 @@
  * `sand-link` in a sandbox publishes its record (its home relay) to the pkarr relay of n0 some hundred milliseconds
  * after its start, and the DNS server `dns.iroh.link` answers from that relay. `sand-link-start` gives the endpoint ID
  * before that. A dial of the control plane before the record exists fails with "No addressing information available",
- * and a DNS resolver can keep the negative answer. Thus the agent waits until the pkarr relay has the record, and only then gives the endpoint to the control plane. The check is an HTTPS request, not a DNS
- * query: it puts no negative answer into a DNS cache.
+ * and a DNS resolver can keep the negative answer. Thus the agent waits until the pkarr relay has the record, and
+ * only then gives the endpoint to the control plane. The check is an HTTPS request, not a DNS query: it puts no
+ * negative answer into a DNS cache.
  */
 
 /** The pkarr relay of n0: the default of iroh (`presets::N0`) that `sand-link` uses. */
