@@ -157,6 +157,8 @@ Usage:
                                            (Preview.) Register this computer with your sign-in and
                                            run the local agent as your service (no admin rights):
                                            the web app can then make Docker sandboxes here.
+                                           Not on macOS with Intel. On Linux the service runs while
+                                           you are signed in (loginctl enable-linger: at boot).
   sand host disable                        Stop and remove the service, and revoke this computer.
   sand host status [--json]                Show the registration, the service and the control plane.
   sand profile [list|show [<name>]]        List the profiles, or show one.
