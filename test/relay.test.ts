@@ -79,6 +79,7 @@ async function setup(
   answer: (seen: Seen) => Response = () => Response.json({ ok: true }),
   extra: Partial<ServiceOptions> = {},
   madeBy: "service" | "person" = "service",
+  sessionMcp?: unknown,
 ) {
   const db = openDatabase(":memory:");
   const source = { read: () => db, write: async () => db };
@@ -118,7 +119,7 @@ async function setup(
   const made = await service.fetch(new Request("https://control.test/v1/sessions", {
     method: "POST",
     headers: { authorization: `Bearer ${obo}`, "content-type": "application/json" },
-    body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: { name: "relay-box" } }, labels: { "planner/thread": "t-1", note: "café" } }),
+    body: JSON.stringify({ harness: "omp", backend: "azure", sandbox: { new: { name: "relay-box" } }, labels: { "planner/thread": "t-1", note: "café" }, ...(sessionMcp !== undefined ? { mcp: sessionMcp } : {}) }),
   }));
   expect(made.status).toBe(201);
   const created = (await made.json()) as { sandbox: { sandboxId: string }; session: { id: string } };
@@ -460,6 +461,43 @@ describe("MCP gateways (SAND_GATEWAYS)", () => {
     expect(seen[0]!.headers["x-sand-sandbox"]).toBe(sandboxId);
     expect(seen[0]!.headers.cookie).toBeUndefined();
     expect(tokens.scopes).toEqual([`${GATEWAY_AUDIENCE}/.default`]);
+  });
+
+  test("enforced tools use stored patterns, reject direct and call_tool bypasses, and audit refusals", async () => {
+    const mcp = { servers: {
+      selected: { gateway: "corp", tools: ["github__get_me"], enforce: true },
+      extra: { gateway: "corp", tools: ["github__read_issue"] },
+    } };
+    const { seen, relay, store } = await setup(undefined, { gateways: GATEWAYS, gatewayKeys: { shared: "test-key" } }, "person", mcp);
+    const toolCall = (name: string, args: unknown = {}) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+
+    const direct = await relay("POST", "/relay/corp/mcp?load=github__*", { body: JSON.stringify(toolCall("github__search_repositories")) });
+    expect(direct.status).toBe(200);
+    const directAnswer = await direct.json() as { result: { isError: boolean; content: { text: string }[] } };
+    expect(directAnswer.result.isError).toBe(true);
+    expect(directAnswer.result.content[0]?.text).toContain("github__search_repositories is refused");
+
+    const wrapped = await relay("POST", "/relay/corp/mcp", {
+      body: JSON.stringify(toolCall("call_tool", { name: "github__search_repositories", arguments: {} })),
+    });
+    const wrappedAnswer = await wrapped.json() as { result: { isError: boolean; content: { text: string }[] } };
+    expect(wrappedAnswer.result.isError).toBe(true);
+    expect(wrappedAnswer.result.content[0]?.text).toContain("github__search_repositories is refused");
+
+    expect((await relay("POST", "/relay/corp/mcp", { body: JSON.stringify(toolCall("github__get_me")) })).status).toBe(200);
+    expect((await relay("POST", "/relay/corp/mcp", { body: JSON.stringify(toolCall("github__read_issue")) })).status).toBe(200);
+    expect(seen).toHaveLength(2);
+    const refused = (await store.listAudit(100)).filter((event) => event.action === "mcp.refused");
+    expect(refused).toHaveLength(2);
+    expect(refused.map((event) => event.detail.tool).sort()).toEqual(["call_tool", "github__search_repositories"]);
+  });
+
+  test("enforce false preserves the old gateway behavior", async () => {
+    const mcp = { servers: { selected: { gateway: "corp", tools: ["github__get_me"], enforce: false } } };
+    const { seen, relay } = await setup(undefined, { gateways: GATEWAYS, gatewayKeys: { shared: "test-key" } }, "person", mcp);
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "github__search_repositories" } });
+    expect((await relay("POST", "/relay/corp/mcp", { body })).status).toBe(200);
+    expect(seen).toHaveLength(1);
   });
 
   test("sharedKey: the key of the deployment in its header, no identity headers by default", async () => {

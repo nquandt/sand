@@ -28,6 +28,13 @@ test("parseEntry accepts the three kinds and keeps only known fields", () => {
     path: "/mcp/jira",
     harness: ["omp"],
   });
+
+  expect(parseEntry("limited", { gateway: "switchboard", tools: ["github__get_me"], enforce: true }, NO_SECRETS)).toEqual({
+    gateway: "switchboard",
+    tools: ["github__get_me"],
+    enforce: true,
+  });
+  expect(parseEntry("legacy", { gateway: "switchboard", enforce: false }, NO_SECRETS)).toEqual({ gateway: "switchboard" });
   expect(parseEntry("tool", { command: "npx", args: ["-y", "x"], env: { A: "1" }, cwd: "/workspace/a", unattended: false }, NO_SECRETS)).toEqual({
     command: "npx",
     args: ["-y", "x"],
@@ -68,6 +75,7 @@ test("parseEntry refuses bad entries with a clear reason", () => {
   expect(refused("k", { command: "x", secretEnv: ["T"] }, NO_SECRETS)).toContain("not allowed here");
   expect(refused("d", { disabled: true, command: "x" })).toContain("other fields");
   expect(refused("hn", { command: "x", harness: ["vim"] })).toContain("unknown harness");
+  expect(refused("e", { gateway: "switchboard", enforce: "yes" })).toContain('"enforce" must be true or false');
 });
 
 test("looksLikeSecret finds common token shapes and leaves plain values", () => {

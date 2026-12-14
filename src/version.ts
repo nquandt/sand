@@ -24,6 +24,9 @@ export const REQUIRES: Record<string, { version: string; api: number }> = {
   switchboard: { version: ">=0.7.0", api: 1 },
 };
 
+/** Capabilities that API callers may check in `GET /v1/version`. */
+export const FEATURES = ["mcp-tool-enforcement"] as const;
+
 /** The format number of config.json. */
 export const CONFIG_SCHEMA = 1;
 

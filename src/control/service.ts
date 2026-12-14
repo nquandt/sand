@@ -1,4 +1,4 @@
-import { API_VERSION, CLIENT_HEADER, REQUIRES, SERVICE_HEADER, IMAGE_VERSION, VERSION, clientVersion, compareVersions, sameRelease } from "../version.ts";
+import { API_VERSION, CLIENT_HEADER, FEATURES, REQUIRES, SERVICE_HEADER, IMAGE_VERSION, VERSION, clientVersion, compareVersions, sameRelease } from "../version.ts";
 import { SessionApi, SessionApiError, type SandboxHost, type SessionApiOptions } from "./sessions/api.ts";
 import type { SessionStore } from "./sessions/store.ts";
 import { APP_PREFIX, WebApp } from "./web-app.ts";
@@ -1129,7 +1129,7 @@ export class ControlPlane {
       return json({ ...status, sessionStoreReady: this.sessionStore !== undefined }, status.ready ? 200 : 503);
     }
     if (method === "GET" && url.pathname === "/v1/version") {
-      return json({ version: VERSION, api: API_VERSION, minClient: this.minClient, image: IMAGE_VERSION, requires: REQUIRES });
+      return json({ version: VERSION, api: API_VERSION, minClient: this.minClient, image: IMAGE_VERSION, requires: REQUIRES, features: FEATURES });
     }
     if (method === "GET" && url.pathname === "/v1/setup") {
       if (!this.setup) throw new HttpError(404, "not_found", "this control plane does not give the settings of the CLI");
@@ -2180,6 +2180,23 @@ export class ControlPlane {
   }
 
   /**
+   * Enforcement settings from the control plane's persisted sandbox MCP selection, never from the relayed URL query.
+   * Multiple entries for one gateway contribute the union of their tool patterns when any entry enables enforcement.
+   */
+  private gatewayToolPatterns(entry: SandboxEntry, gatewayName: string): string[] | undefined {
+    const servers = entry.cloud?.spec?.mcp?.servers;
+    if (!servers) return undefined;
+    let enforce = false;
+    const patterns = new Set<string>();
+    for (const configured of Object.values(servers)) {
+      if (!("gateway" in configured) || configured.gateway !== gatewayName) continue;
+      if (configured.enforce === true) enforce = true;
+      for (const pattern of configured.tools ?? []) patterns.add(pattern);
+    }
+    return enforce ? [...patterns] : undefined;
+  }
+
+  /**
    * R-15: the policy of the sandbox for a relayed call, and the answer to a `tools/call` that the policy refuses (an
    * MCP tool error, with the reason as a `sand:` line). Each refused tool gets an audit row `mcp.refused`.
    */
@@ -2189,13 +2206,14 @@ export class ControlPlane {
     name: string,
     body: ArrayBuffer | undefined,
     encoding: string | null,
+    allowedTools?: readonly string[],
   ): Promise<{ policy: SessionPolicy | null; refused: Response | null }> {
     const policy = this.sessionStore ? await this.sessionStore.sandboxPolicy(entry.userId, entry.sandboxId) : null;
     // A compressed body cannot be read here, thus it cannot pass the check: refuse it.
-    if (policy && body && encoding && encoding.trim().toLowerCase() !== "identity") {
-      throw new HttpError(415, "invalid", "sand: a sandbox with a session policy sends relay calls with no content-encoding");
+    if ((policy || allowedTools !== undefined) && body && encoding && encoding.trim().toLowerCase() !== "identity") {
+      throw new HttpError(415, "invalid", "sand: this sandbox's relay policy requires a body with no content-encoding");
     }
-    const refusal = policy && body ? mcpRefusal(policy, body) : null;
+    const refusal = body && (policy || allowedTools !== undefined) ? mcpRefusal(policy, body, allowedTools) : null;
     if (!refusal) return { policy, refused: null };
     for (const item of refusal.refused) {
       await this.audit(caller, "mcp.refused", { sandboxId: entry.sandboxId, service: name, tool: item.tool, reason: "session_policy" });
@@ -2231,7 +2249,9 @@ export class ControlPlane {
     const target = relayTarget(gateway.url, rest, url.search);
     if (!target) throw new HttpError(400, "invalid", "the relay path is not valid");
     const body = method === "POST" ? await relayBody(request) : undefined;
-    const { policy, refused } = await this.relayPolicy(caller, entry, gateway.name, body, request.headers.get("content-encoding"));
+    const { policy, refused } = await this.relayPolicy(
+      caller, entry, gateway.name, body, request.headers.get("content-encoding"), this.gatewayToolPatterns(entry, gateway.name),
+    );
     if (refused) return refused;
     const headers = relayBaseHeaders(request.headers);
     const auth = gateway.auth;
