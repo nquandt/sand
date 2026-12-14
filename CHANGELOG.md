@@ -4,6 +4,7 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+- Docs: service-callers.md, "The window": Orchestra sends the run policy from its version 5.5.0.
 
 ## 0.35.0
 - Preview (local agent, docs/host-agent.md): computers, `sand host enable` and the sandboxes of the agent are a preview. Known limits (section 10): the sandboxes of the agent always have egress `open`, no disk limit, no MCP servers, policy, feeds or `from`, and no move to or from a computer; `--docker` has no limits of the broker; no macOS with Intel; a control plane on Windows cannot reach the sandboxes of the agent; only the public relays of n0, not tested through a network that blocks UDP.
