@@ -15,7 +15,7 @@ import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
 import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { DockerCloud, echoServer, fakeExecStream, type FakeExecServer } from "./fake-docker-hosts.ts";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -385,8 +385,14 @@ describe("the tunnel client (tunnel.ts)", () => {
     writeFileSync(fake, `#!/bin/bash\necho $$ >>${dir}/pids\nexec -a "$0" bash -c 'echo run >>"$1"; exec -a "$0" sleep 30' "$0" "${dir}/runs"\n`, { mode: 0o755 });
     // "spawned": the script decided to start a client (its output says it, no wait for a process that may not come).
     const script = DOCKER_TUNNEL_START.replace("f=/usr/local/bin/sand-docker-tunnel", `f=${fake}`).replace("  setsid nohup", "  echo spawned\n  setsid nohup");
-    // DOCKER_CONFIG: a docker CLI of the runner gets the context "sand" in the test folder, not in the runner's own.
-    const run = () => Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: dir, DOCKER_CONFIG: join(dir, ".docker") }, stdout: "pipe", stderr: "pipe" });
+    // A docker and a sudo of the test, first in PATH: the docker CLI of the runner runs each of its plugins at each
+    // command (about 1 s, and more on a busy runner: the test then did not end in time), and the sudo of the runner
+    // would change a sysctl of the runner. The context step has its own test below.
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    writeFileSync(join(bin, "sudo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const run = () => Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: dir, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
     try {
       expect(run().stdout.toString().trim()).toBe("spawned\nstarted");
       // The client starts in the background: wait for its mark (a condition with a deadline, not a fixed delay).
