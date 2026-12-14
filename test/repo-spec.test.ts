@@ -220,11 +220,21 @@ describe("the Git commands with the real git (a local repository, no network)", 
     expect(readFileSync(join(workspace, "pinned", ".git", "config"), "utf8")).toMatch(/\bpartialclonefilter = blob:none\b/);
   });
 
-  test("a commit that is not a branch tip, shallow", () => {
-    const workspace = mkdtempSync(join(dir, "ws-"));
-    run(workspace, cloneSteps(origin, { repo: "o/app", ref: firstCommit, depth: 1 }));
+  // The three steps of a commit in two tests on one folder: one test with them all (about twelve programs) did not end
+  // in 5 s on a busy Windows computer.
+  let commitWorkspace = "";
+  test("a commit that is not a branch tip, shallow: the clone with no checkout", () => {
+    commitWorkspace = mkdtempSync(join(dir, "ws-"));
+    const steps = cloneSteps(origin, { repo: "o/app", ref: firstCommit, depth: 1 });
+    expect(steps.length).toBe(3);
+    run(commitWorkspace, steps.slice(0, 1));
+    expect(head(join(commitWorkspace, "app"))).toBe("ref: refs/heads/main");
+  });
+
+  test("a commit that is not a branch tip, shallow: the fetch of the commit and the checkout", () => {
+    run(commitWorkspace, cloneSteps(origin, { repo: "o/app", ref: firstCommit, depth: 1 }).slice(1));
     // A detached HEAD at the commit.
-    expect(head(join(workspace, "app"))).toBe(firstCommit);
+    expect(head(join(commitWorkspace, "app"))).toBe(firstCommit);
   });
 
   test("a folder that is there and not empty is not changed", () => {
