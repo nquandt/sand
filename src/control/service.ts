@@ -581,6 +581,18 @@ export function bridgeStartArgv(sessionId: string, harness: string): string[] {
   return ["bash", "-c", `trap '' HUP; exec sand-bridge-start "$@"`, "sand-bridge-start", sessionId, harness, "-"];
 }
 
+/**
+ * The error as UnavailableError, or null if it is a different error. The write gate of the handoff (`closeSqliteGate`
+ * of `@sand/handoff`) sets `PRAGMA query_only` on the writer database before its last sync. A request that got that
+ * database from `write()` just before the gate then gets `SQLITE_READONLY` from bun:sqlite. It is the same case as a
+ * write on a copy that is not the writer: the client tries again (HTTP 503 with `Retry-After`).
+ */
+function asUnavailable(error: unknown): UnavailableError | null {
+  if (error instanceof UnavailableError) return error;
+  if ((error as { code?: unknown } | null)?.code === "SQLITE_READONLY") return new UnavailableError("this instance is not the writer now");
+  return null;
+}
+
 export class ControlPlane {
   private readonly store: Store;
   private readonly verifier: UserVerifier;
@@ -979,11 +991,12 @@ export class ControlPlane {
       if (error instanceof SandError) {
         return json({ error: { code: error.code, message: error.message } }, SAND_ERROR_STATUS[error.code]);
       }
-      if (error instanceof UnavailableError) {
+      const unavailable = asUnavailable(error);
+      if (unavailable) {
         // For example a write during the handoff of the writer role. The client tries again.
         return Response.json(
-          { error: { code: "unavailable", message: error.message } },
-          { status: 503, headers: { "retry-after": String(error.retryAfterSeconds) } },
+          { error: { code: "unavailable", message: unavailable.message } },
+          { status: 503, headers: { "retry-after": String(unavailable.retryAfterSeconds) } },
         );
       }
       if (isAbortError(error)) {
@@ -1573,7 +1586,7 @@ export class ControlPlane {
       // During a handoff this instance cannot write. A due login is refreshed before it expires,
       // thus the current login still works: use it, and the writer refreshes it later.
       await Promise.all(due.map((credential) => this.refreshOne(credential.userId, credential.provider).catch((error) => {
-        if (!(error instanceof UnavailableError)) throw error;
+        if (!asUnavailable(error)) throw error;
       })));
       credentials = await this.store.listCredentials(userId);
     }
@@ -1633,7 +1646,7 @@ export class ControlPlane {
       return new Response(body, { status: response.status, statusText: response.statusText, headers: new Headers(response.headers) });
     } catch (error) {
       finish();
-      if (error instanceof UnavailableError) {
+      if (asUnavailable(error)) {
         // The agent harness retries an answer that it knows as temporary. Say "503 Service Unavailable" in words.
         return Response.json(
           { error: { code: "unavailable", type: "service_unavailable", message: "503 Service Unavailable: the Sand control plane is restarting; try again" } },
@@ -1656,7 +1669,7 @@ export class ControlPlane {
       try {
         return await work();
       } catch (error) {
-        if (!(error instanceof UnavailableError) || signal.aborted || Date.now() + delay > until) throw error;
+        if (!asUnavailable(error) || signal.aborted || Date.now() + delay > until) throw error;
         await Bun.sleep(delay);
       }
     }
