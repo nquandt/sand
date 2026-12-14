@@ -104,7 +104,7 @@ with the same arguments. An update does not change the loader. Thus an update re
 An engineer needs only the address of the control plane and a work account. The steps for the engineer are in `docs/guide.md`.
 
 1. The engineer opens the page of the control plane and signs in.
-2. The section "Install sand on a computer" gives one terminal command for the system of the engineer.
+2. The section "The sand CLI" of Settings gives one terminal command for the system of the engineer.
 3. The command downloads the program with a ticket, and then it runs `<program> install --control <address> --path`.
 
 `install` does these steps:

@@ -10,8 +10,8 @@ A sandbox is in the cloud or on your computer (Docker). The agent in a sandbox u
 
 1. Open the address of the control plane in a browser.
 2. Sign in with your work account.
-3. Go to the section "Install sand on a computer".
-4. Select the system of your computer. Select "Show the command".
+3. Open Settings. Go to the section "The sand CLI".
+4. Select the system of your computer in "Computer". Select "Get the install command".
 5. Paste the command in a terminal (on Windows: PowerShell).
 6. Open a new terminal.
 7. Run `sand version`.
@@ -22,7 +22,7 @@ The command does three things:
 - It installs the program in the folder `~/.sand` and puts `~/.sand/bin` on the `PATH`.
 - It writes the settings of the control plane to `~/.sand/config.json`.
 
-The command works for 10 minutes. After that time, select "Show the command" again.
+The command works for 10 minutes. After that time, select "Get the install command" again.
 
 If you already have the program file from a different source, run it with these arguments:
 
@@ -78,7 +78,7 @@ sand agent fix1
 
 - `--backend azure` makes the sandbox in the cloud. The control plane makes it. You need no cloud account.
 - `--from .` copies the checkout into the sandbox, with the work that is not committed. Ignored files are not copied.
-- `--harness omp` selects the agent program. The other value is `claude`.
+- `--harness omp` selects the agent program. It is the only value now.
 - `sand agent` opens the agent session in your terminal.
 
 One step does the same: `sand agent fix1 --new --backend azure --from .` makes the sandbox if it does not exist,
@@ -89,7 +89,6 @@ want to set up before you connect.
 
 For omp, `sand agent` is the same as `sand chat` (preview). The control plane tracks the chat session of the sandbox, and the web chat shows the same session. Type a prompt and press Enter. Type `/help` for the commands. Type `/quit` to disconnect. The agent continues in the sandbox.
 
-For `claude`, `sand agent` opens the terminal UI of Claude Code. Press Ctrl-\ to disconnect. The agent continues in the sandbox. Run `sand agent fix1` again to connect.
 You can also open the agent session on the page of the control plane, for example on a telephone.
 
 With no `--backend`, `sand` makes the sandbox in Docker on your computer.
@@ -232,6 +231,7 @@ The control plane has one version of `sand`. `sand update` gets that version.
 | Windows or macOS blocks the program. | Tell your team. The programs have no signature at this time. |
 | "this control plane accepts sand ... or newer" | Run `sand update`. |
 | A command asks for a sign-in again. | Run `sand signin`. |
+| "this user is not admitted to this control plane" | Tell your team. An administrator of the control plane must admit you. |
 | The agent has no model. | Run `sand login` and look at the status. Then run `sand config models ...`. |
 | The first request is slow. | The control plane sleeps when nobody uses it. Its start can take 30 seconds. |
 | A session does not see a new login. | Stop the session (`/exit`) and run `sand agent` again. |
