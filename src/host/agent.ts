@@ -257,6 +257,42 @@ export async function bindAgent(iroh: HostIroh, keyHex: string): Promise<HostEnd
   return iroh.Endpoint.bind({ secretKey: [...Buffer.from(keyHex, "hex")], alpns: [bytesOf(HOST_ALPN)] });
 }
 
+// -------------------------------------------------------------------------------------------- the parent
+
+/** The time between two checks of the parent process. */
+export const PARENT_CHECK_MS = 2_000;
+
+/** True while the process `pid` runs (signal 0 sends nothing). */
+export function processRuns(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * On Windows the scheduled task runs `conhost.exe --headless`, and conhost runs the agent. `schtasks /End` (in
+ * `sand host disable`) ends conhost only; the agent goes on with no parent. Thus the agent checks its parent and
+ * calls `gone` one time when the parent has ended.
+ */
+export function watchParent(pid: number, gone: () => void, parts: { runs?: (pid: number) => boolean; timer?: HostTimer } = {}): { cancel(): void } {
+  const runs = parts.runs ?? processRuns;
+  const timer = parts.timer ?? realTimer;
+  let next: { cancel(): void } | null = null;
+  const check = () => {
+    if (!runs(pid)) {
+      next = null;
+      gone();
+      return;
+    }
+    next = timer(PARENT_CHECK_MS, check);
+  };
+  next = timer(PARENT_CHECK_MS, check);
+  return { cancel: () => next?.cancel() };
+}
+
 // -------------------------------------------------------------------------------------------- the heartbeat
 
 /** The time between two heartbeats. */

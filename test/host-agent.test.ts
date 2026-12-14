@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { FakeBackend } from "../src/backends/fake.ts";
 import { Catalog } from "../src/engine/catalog.ts";
 import { Engine } from "../src/engine/engine.ts";
-import { agentKey, CLOSE_MS, forgetComputer, heartbeat, HostAgent, hostDir, MAX_CONNECTIONS, privateAclCommand, readComputer, REQUEST_MS, windowsUser, writeComputer, type HostTimer } from "../src/host/agent.ts";
+import { agentKey, CLOSE_MS, forgetComputer, heartbeat, HostAgent, hostDir, MAX_CONNECTIONS, PARENT_CHECK_MS, privateAclCommand, processRuns, readComputer, REQUEST_MS, watchParent, windowsUser, writeComputer, type HostTimer } from "../src/host/agent.ts";
 import { HOST_LIMITS, HostOps, imageList } from "../src/host/ops.ts";
 import type { RepositoryCheck } from "../src/contract/repo-spec.ts";
 import { INSTRUCTIONS_PATHS } from "../src/control/instructions.ts";
@@ -414,6 +414,43 @@ describe("the files and the heartbeat of the agent", () => {
     expect(privateAclCommand("C:\\sand\\host\\token.new", "CORP\\ann")).toEqual(["icacls", "C:\\sand\\host\\token.new", "/inheritance:r", "/grant:r", "CORP\\ann:F"]);
     expect(windowsUser({ USERDOMAIN: "CORP" }, "ann")).toBe("CORP\\ann");
     expect(windowsUser({}, "ann")).toBe("ann");
+  });
+
+  test("the agent stops when its parent ends (schtasks /End ends conhost.exe only)", async () => {
+    const pending: { ms: number; done: () => void; cancelled: boolean }[] = [];
+    const timer: HostTimer = (ms, done) => {
+      const entry = { ms, done, cancelled: false };
+      pending.push(entry);
+      return { cancel: () => void (entry.cancelled = true) };
+    };
+    const fire = () => {
+      const entry = pending.shift()!;
+      if (!entry.cancelled) entry.done();
+    };
+    let parentRuns = true;
+    const checked: number[] = [];
+    let gone = 0;
+    const watch = watchParent(4242, () => void (gone += 1), { runs: (pid) => (checked.push(pid), parentRuns), timer });
+    expect(pending.map((entry) => entry.ms)).toEqual([PARENT_CHECK_MS]);
+    fire();
+    fire();
+    expect([checked, gone]).toEqual([[4242, 4242], 0]);
+    parentRuns = false;
+    fire();
+    expect([checked.length, gone, pending.length]).toEqual([3, 1, 0]);
+
+    // A stop of the agent for another reason ends the checks.
+    const other = watchParent(4242, () => void (gone += 1), { runs: () => false, timer });
+    other.cancel();
+    fire();
+    expect(gone).toBe(1);
+    watch.cancel();
+
+    // The real check: this process runs; a process that has ended does not.
+    expect(processRuns(process.pid)).toBe(true);
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore" });
+    await ended.exited;
+    expect(processRuns(ended.pid)).toBe(false);
   });
 
   test("the heartbeat: ok with the host endpoint, revoked on 401, failed otherwise", async () => {
