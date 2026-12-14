@@ -48,8 +48,8 @@ export interface FakeBackendOptions {
   requestRules?: boolean;
   /** The recipe number of each image (see IMAGE_VERSION). A sandbox of such an image has the number in IMAGE_VERSION_PATH. */
   imageVersions?: Record<string, number>;
-  /** The time of a start. In this time the sandbox is "starting". Default: 0. */
-  startDelayMs?: number;
+  /** Each start waits for the promise of this function; in this time the sandbox is "starting". Default: no wait. */
+  startGate?: () => Promise<void>;
 }
 
 const encoder = new TextEncoder();
@@ -73,7 +73,7 @@ export class FakeBackend implements Backend {
   private readonly imageVersions: Record<string, number>;
   private sandboxes: Record<string, FakeSandbox> = {};
   private counter = 0;
-  private readonly startDelayMs: number;
+  private readonly startGate: (() => Promise<void>) | undefined;
   /** The number of calls of `start` that changed the state. For tests. */
   stateStarts = 0;
 
@@ -81,7 +81,7 @@ export class FakeBackend implements Backend {
     this.persistPath = options.persistPath;
     this.kind = options.kind ?? "fake";
     this.imageVersions = options.imageVersions ?? {};
-    this.startDelayMs = options.startDelayMs ?? 0;
+    this.startGate = options.startGate;
     if (options.requestRules) {
       this.requestRules = {
         forwardHeaders: { host: "x-fake-original-host", target: "x-fake-original-target" },
@@ -200,9 +200,9 @@ export class FakeBackend implements Backend {
     if (sandbox.state === "running") return;
     this.stateStarts++;
     delete sandbox.detail;
-    if (this.startDelayMs > 0) {
+    if (this.startGate) {
       sandbox.state = "starting";
-      await Bun.sleep(this.startDelayMs);
+      await this.startGate();
     }
     sandbox.state = "running";
     this.persist();

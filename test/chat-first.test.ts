@@ -72,20 +72,13 @@ async function setup(options: { now?: () => Date; autoRetireHours?: number } = {
   };
   const notices = async (id: string) =>
     ((await call("GET", `/v1/sessions/${id}`)).body.items as any[]).filter((entry) => entry.item.kind === "notice").map((entry) => entry.item);
-  return { link, cloud, call, notices, sessions, service };
-}
-
-/** Wait for the background work of the control plane. */
-async function until(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 100; i++) {
-    if (await check()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("the condition did not become true");
+  /** Wait for the work of the control plane in the background (a sandbox to make or start, and its bridge). */
+  const settled = () => service.sessions!.settled();
+  return { link, cloud, call, notices, sessions, service, settled };
 }
 
 test("the first prompt makes the sandbox, the session, and the bridge; the prompt waits in the queue", async () => {
-  const { link, call, notices } = await setup();
+  const { link, call, notices, settled } = await setup();
   const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "Fix the login bug, please", sandbox: { new: {} } });
   expect(made.status).toBe(201);
   const session = made.body.session;
@@ -93,7 +86,9 @@ test("the first prompt makes the sandbox, the session, and the bridge; the promp
   expect(session.currentSandboxId).toBe(made.body.sandbox.sandboxId);
   expect(session.mode).toBe("chat");
 
-  await until(async () => link.runs.length === 1);
+  await settled();
+
+  expect(link.runs.length).toBe(1);
   expect(link.runs).toEqual([bridgeStartArgv(session.id, "omp")]);
   const sandboxes = (await call("GET", "/v1/sandboxes")).body.sandboxes as any[];
   expect(sandboxes.map((s) => [s.sandboxId, s.name, s.command])).toEqual([[session.currentSandboxId, "fix-the-login-bug", null]]);
@@ -107,25 +102,28 @@ test("the first prompt makes the sandbox, the session, and the bridge; the promp
 });
 
 test("a second chat with the same words gets a new sandbox with the same name (names are not unique)", async () => {
-  const { link, call } = await setup();
+  const { link, call, settled } = await setup();
   const first = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "hello", sandbox: { new: {} } });
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   const second = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "hello", sandbox: { new: {} } });
   expect(second.body.sandbox.name).toBe("hello");
   expect(second.body.sandbox.sandboxId).not.toBe(first.body.sandbox.sandboxId);
   const given = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: { name: "hello" } } });
   expect(given.status).toBe(201);
   expect(given.body.sandbox.name).toBe("hello");
-  await until(async () => ((await call("GET", "/v1/sandboxes?name=hello")).body.sandboxes as any[]).length === 3);
+  await settled();
+  expect(((await call("GET", "/v1/sandboxes?name=hello")).body.sandboxes as any[]).length === 3).toBe(true);
 });
 
 test("a failed sandbox shows in the transcript, and the session becomes failed", async () => {
-  const { cloud, call, notices } = await setup();
+  const { cloud, call, notices, settled } = await setup();
   cloud.failCreate = true;
   const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "hi", sandbox: { new: {} } });
   expect(made.status).toBe(201);
   const id = made.body.session.id;
-  await until(async () => (await call("GET", `/v1/sessions/${id}`)).body.session.status === "failed");
+  await settled();
+  expect((await call("GET", `/v1/sessions/${id}`)).body.session.status === "failed").toBe(true);
   const texts = (await notices(id)).map((n) => [n.level, n.text]);
   expect(texts).toEqual([["info", "Making the sandbox hi."], ["error", "The sandbox hi was not made: no capacity in the region"]]);
 });
@@ -139,7 +137,7 @@ test("the request is refused for a harness with no chat adapter, a wrong backend
 });
 
 test("a prompt for a stopped sandbox starts the sandbox and the bridge again, one time", async () => {
-  const { link, call, notices } = await setup();
+  const { link, call, notices, settled } = await setup();
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
   await call("POST", `/v1/sandboxes/${id}/stop`);
@@ -148,17 +146,17 @@ test("a prompt for a stopped sandbox starts the sandbox and the bridge again, on
   const first = await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-0001", content: "are you there?" });
   const second = await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-0002", content: "and now?" });
   expect([first.status, second.status]).toEqual([202, 202]);
-  await until(async () => link.runs.length === 2);
+  await settled();
+  expect(link.runs.length).toBe(2);
   const sandbox = ((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id);
   expect(sandbox.state).toBe("running");
-  await Bun.sleep(30);
   expect(link.runs).toEqual([bridgeStartArgv(chat.id, "omp"), bridgeStartArgv(chat.id, "omp")]);
   expect((await notices(chat.id)).map((n) => n.text)).toEqual(["Starting the sandbox web. The prompt starts when the agent is ready."]);
 });
 
 test("a prompt starts a sandbox that the cloud provider stopped outside sand (the record still says running)", async () => {
   let clock = Date.parse("2026-12-03T03:00:00.000Z");
-  const { link, cloud, call, notices } = await setup({ now: () => new Date(clock) });
+  const { link, cloud, call, notices, settled } = await setup({ now: () => new Date(clock) });
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
   // The provider stops an idle sandbox; the control plane does not know.
@@ -169,7 +167,8 @@ test("a prompt starts a sandbox that the cloud provider stopped outside sand (th
 
   const sent = await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-0001", content: "are you there?" });
   expect(sent.status).toBe(202);
-  await until(async () => link.runs.length === 2);
+  await settled();
+  expect(link.runs.length).toBe(2);
   expect((await notices(chat.id)).map((n) => n.text)).toEqual(["Starting the sandbox web. The prompt starts when the agent is ready."]);
   const sandbox = ((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id);
   expect(sandbox.state).toBe("running");
@@ -180,7 +179,7 @@ const EMPTY_MANIFEST = { version: 1 as const, at: "2026-11-30T10:00:00.000Z", br
 
 test("a prompt for a lost sandbox makes new compute with the same sandbox ID and generation", async () => {
   let clock = Date.parse("2026-12-03T03:00:00.000Z");
-  const { link, cloud, call, notices } = await setup({ now: () => new Date(clock) });
+  const { link, cloud, call, notices, settled } = await setup({ now: () => new Date(clock) });
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
   // The compute is gone outside sand (a crash, or a removal in the portal).
@@ -192,7 +191,8 @@ test("a prompt for a lost sandbox makes new compute with the same sandbox ID and
   link.started.clear();
 
   expect((await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-lost-1", content: "still there?" })).status).toBe(202);
-  await until(async () => link.runs.length === 2);
+  await settled();
+  expect(link.runs.length).toBe(2);
   const sandbox = ((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id);
   expect(sandbox.state).toBe("running");
   const after = await cloud.list();
@@ -206,7 +206,7 @@ test("a prompt for a lost sandbox makes new compute with the same sandbox ID and
 });
 
 test("retirement keeps the work; the next prompt makes new compute; no checkpoint refuses", async () => {
-  const { link, cloud, call, notices, sessions } = await setup();
+  const { link, cloud, call, notices, sessions, settled } = await setup();
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
 
@@ -228,7 +228,8 @@ test("retirement keeps the work; the next prompt makes new compute; no checkpoin
   const runs = link.runs.length;
 
   expect((await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-retired-1", content: "continue" })).status).toBe(202);
-  await until(async () => link.runs.length === runs + 1);
+  await settled();
+  expect(link.runs.length).toBe(runs + 1);
   expect(((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id).state).toBe("running");
   expect((await notices(chat.id)).some((n) => n.text.includes(`restores from the checkpoint of ${saved.at}`))).toBe(true);
 });
@@ -251,7 +252,7 @@ test("a start of a retired sandbox makes new compute with the same generation", 
 });
 
 test("new compute keeps the mcp servers and the instructions of the create call", async () => {
-  const { link, cloud, call, sessions } = await setup();
+  const { link, cloud, call, sessions, settled } = await setup();
   const made = await call("POST", "/v1/sessions", {
     harness: "omp", backend: "azure", title: "web", sandbox: { new: { name: "web" } },
     mcp: { servers: { docs: { url: "https://docs.example.test/mcp" } } },
@@ -259,7 +260,8 @@ test("new compute keeps the mcp servers and the instructions of the create call"
   });
   expect(made.status).toBe(201);
   const id = made.body.sandbox.sandboxId;
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   const read = async (path: string) => {
     const { placement } = (await cloud.list())[0]!;
     return new TextDecoder().decode(await cloud.getFile(placement, path));
@@ -279,7 +281,7 @@ test("new compute keeps the mcp servers and the instructions of the create call"
 
 for (const first of ["start", "prompt"] as const) {
   test(`a start and a queued prompt at once make one new compute with the kept spec (${first} first)`, async () => {
-    const { link, cloud, call, sessions, service } = await setup();
+    const { link, cloud, call, sessions, service, settled } = await setup();
     const made = await call("POST", "/v1/sessions", {
       harness: "omp", backend: "azure", title: "web", sandbox: { new: { name: "web" } },
       mcp: { servers: { docs: { url: "https://docs.example.test/mcp" } } },
@@ -287,7 +289,8 @@ for (const first of ["start", "prompt"] as const) {
     });
     const id = made.body.sandbox.sandboxId;
     const chat = made.body.session.id;
-    await until(async () => link.runs.length === 1);
+    await settled();
+    expect(link.runs.length).toBe(1);
     await sessions.saveCheckpoint(chat, { manifest: EMPTY_MANIFEST, sandboxId: id });
     expect((await call("POST", `/v1/sandboxes/${id}/retire`, {})).status).toBe(200);
     expect(await cloud.list()).toEqual([]);
@@ -323,7 +326,8 @@ for (const first of ["start", "prompt"] as const) {
     expect(started.status).toBe(200);
     expect(started.body.sandbox.state).toBe("running");
     // The prompt path runs in the background: wait for its bridge.
-    await until(async () => link.runs.length >= 2);
+    await settled();
+    expect(link.runs.length).toBeGreaterThanOrEqual(2);
 
     // Exactly one new compute, and it has the kept spec.
     expect(cloud.specs.length).toBe(creates + 1);
@@ -347,7 +351,7 @@ function clock() {
 
 test("auto-retire: a sandbox with no activity for 48 hours loses its compute and keeps its work", async () => {
   const time = clock();
-  const { link, cloud, call, notices, sessions, service } = await setup({ now: time.now });
+  const { link, cloud, call, notices, sessions, service, settled } = await setup({ now: time.now });
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
   const saved = await sessions.saveCheckpoint(chat.id, { manifest: EMPTY_MANIFEST, sandboxId: id });
@@ -368,7 +372,8 @@ test("auto-retire: a sandbox with no activity for 48 hours loses its compute and
   // The next prompt makes new compute, as after `sand retire`.
   const runs = link.runs.length;
   expect((await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-auto-1", content: "continue" })).status).toBe(202);
-  await until(async () => link.runs.length === runs + 1);
+  await settled();
+  expect(link.runs.length).toBe(runs + 1);
   expect(((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id).state).toBe("running");
 });
 
@@ -408,7 +413,7 @@ test("auto-retire skips a sandbox with no checkpoint, a queued prompt, or an ope
 
 test("auto-retire covers an archived sandbox; its session stays archived and comes back with new compute after a restore", async () => {
   const time = clock();
-  const { link, cloud, call, sessions, service } = await setup({ now: time.now });
+  const { link, cloud, call, sessions, service, settled } = await setup({ now: time.now });
   const id = (await call("POST", "/v1/sandboxes", { name: "web", harness: "omp", prepare: true })).body.sandbox.sandboxId;
   const chat = ((await call("GET", "/v1/sessions")).body.sessions as any[]).find((s) => s.mode === "chat");
   await sessions.saveCheckpoint(chat.id, { manifest: EMPTY_MANIFEST, sandboxId: id });
@@ -424,7 +429,8 @@ test("auto-retire covers an archived sandbox; its session stays archived and com
   expect((await call("PATCH", `/v1/sessions/${chat.id}`, { archived: false })).status).toBe(200);
   const runs = link.runs.length;
   expect((await call("POST", `/v1/sessions/${chat.id}/prompts`, { clientRequestId: "prompt-unarchived-1", content: "back" })).status).toBe(202);
-  await until(async () => link.runs.length === runs + 1);
+  await settled();
+  expect(link.runs.length).toBe(runs + 1);
   expect(((await call("GET", "/v1/sandboxes")).body.sandboxes as any[]).find((s) => s.sandboxId === id).state).toBe("running");
 });
 
@@ -581,10 +587,11 @@ test("a record from before labels: the kept spec labels (no sand. key) and the k
 });
 
 test("start fresh: sandbox.new.from makes a new sandbox with the name and labels of the old one; the old one stays", async () => {
-  const { link, call } = await setup();
+  const { link, call, settled } = await setup();
   const first = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "fix the login", sandbox: { new: { labels: { team: "core" } } } });
   expect(first.status).toBe(201);
-  await until(async () => link.runs.length === 1);
+  await settled();
+  expect(link.runs.length).toBe(1);
   const old = first.body.sandbox.sandboxId;
   expect((await call("GET", `/v1/sandboxes/${old}`)).body.sandbox.labels).toEqual({ team: "core" });
 
@@ -593,7 +600,8 @@ test("start fresh: sandbox.new.from makes a new sandbox with the name and labels
   expect(fresh.body.sandbox.name).toBe(first.body.sandbox.name);
   expect(fresh.body.sandbox.sandboxId).not.toBe(old);
   expect(fresh.body.session.id).not.toBe(first.body.session.id);
-  await until(async () => ((await call("GET", `/v1/sandboxes/${fresh.body.sandbox.sandboxId}`)).body.sandbox?.labels?.team === "core"));
+  await settled();
+  expect(((await call("GET", `/v1/sandboxes/${fresh.body.sandbox.sandboxId}`)).body.sandbox?.labels?.team === "core")).toBe(true);
   expect((await call("GET", `/v1/sandboxes/${old}`)).status).toBe(200);
 
   expect((await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", sandbox: { new: { from: "sbx_00000000000000000000" } } })).status).toBe(404);

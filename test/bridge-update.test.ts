@@ -18,6 +18,7 @@ import type { SessionApiOptions } from "../src/control/sessions/api.ts";
 import type { SessionStore } from "../src/control/sessions/store.ts";
 import { SqliteStore } from "../src/control/store.ts";
 import { VERSION } from "../src/version.ts";
+import { Changes, watchHub, watchStore } from "./changes.ts";
 import { FakeBridge } from "./fake-bridge.ts";
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
@@ -39,19 +40,13 @@ beforeAll(async () => {
     .sign(privateKey);
 });
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 5000): Promise<void> {
-  const end = performance.now() + ms;
-  while (!(await check())) {
-    if (performance.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
-
 let store: SqliteStore;
 let sessions: SessionStore;
 let service: ControlPlane;
 let root: string;
 const bridges: FakeBridge[] = [];
+/** The waits of a test: each write of the session store, change of the hub and command of a fake bridge. */
+let changes: Changes;
 
 /** Put a bridge in the release folder of this version. DirReleases reads the folder at each request. */
 function writeBridgeRelease(): void {
@@ -75,13 +70,15 @@ function writeOmpTool(): void {
 async function makeService(sessionStreams: SessionApiOptions, withBridge = true): Promise<ControlPlane> {
   const releases = join(root, "releases");
   if (withBridge) writeBridgeRelease();
-  return new ControlPlane({
+  const made = new ControlPlane({
     store, sessions, verifier, providers: [],
     allowedUsers: new Set([ALICE]),
     sealer: await AesSealer.fromBase64(AesSealer.newKey()),
     releases: new DirReleases(releases),
     sessionStreams: { heartbeatMs: 50, resyncGap: 100, ...sessionStreams },
   });
+  watchHub(made.sessions!.hub, changes);
+  return made;
 }
 
 async function call(method: string, path: string, token: string, body?: unknown) {
@@ -113,6 +110,7 @@ const notices = async (id: string) =>
 
 beforeEach(() => {
   store = new SqliteStore();
+  changes = new Changes();
   root = mkdtempSync(join(tmpdir(), "sand-bridge-update-"));
 });
 
@@ -124,6 +122,7 @@ afterEach(async () => {
 
 test("the program route gives the bridge of the release only to a sandbox", async () => {
   sessions = await sqliteSessionStore();
+  watchStore(sessions, changes);
   service = await makeService({});
   const { token } = await session();
   const info = await call("GET", "/bridge/v1/program", token);
@@ -151,6 +150,7 @@ test("the program route gives the bridge of the release only to a sandbox", asyn
 
 test("an idle bridge of the image updates to the bridge of the release; the next prompt runs on the new bridge", async () => {
   sessions = await sqliteSessionStore();
+  watchStore(sessions, changes);
   let starts = 0;
   let old!: FakeBridge;
   service = await makeService({
@@ -167,20 +167,21 @@ test("an idle bridge of the image updates to the bridge of the release; the next
   });
   const { id, token } = await session();
   old = new FakeBridge(service.fetch, id, token);
+  old.changes = changes;
   old.helloExtra = { image: "17" };
   old.stopOnShutdown = true;
   bridges.push(old);
   await old.connect();
 
-  await until(() => old.commands.some((command) => command.type === "shutdown"), "the old bridge gets shutdown");
-  await until(async () => (await notices(id)).some((text) => text.includes(`now ${VERSION}`)), "the update notice");
+  await changes.when(() => old.commands.some((command) => command.type === "shutdown"));
+  await changes.when(async () => (await notices(id)).some((text) => text.includes(`now ${VERSION}`)));
   expect(starts).toBe(1);
   expect((await sessions.sessionById(id))?.status).toBe("idle");
 
   const sent = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "after update" });
   expect(sent.status).toBeLessThan(300);
   const promptId = sent.body.prompt.id as string;
-  await until(async () => (await sessions.prompt(id, promptId))?.status === "completed", "the prompt on the new bridge");
+  await changes.when(async () => (await sessions.prompt(id, promptId))?.status === "completed");
   expect(bridges.at(-1)!.commands.some((command) => command.type === "prompt.start")).toBe(true);
   // No second update: the bridge is current.
   expect(bridges.at(-1)!.commands.some((command) => command.type === "shutdown")).toBe(false);
@@ -188,16 +189,18 @@ test("an idle bridge of the image updates to the bridge of the release; the next
 
 test("no update: an old image, a bridge that is current, no bridge in the release, or an old bridge that sends no image", async () => {
   sessions = await sqliteSessionStore();
+  watchStore(sessions, changes);
   let starts = 0;
   service = await makeService({ startBridge: async () => { starts++; return "started"; } });
   for (const hello of [{ image: "16" }, { image: "17", bridgeVersion: VERSION }, {}]) {
     const { id, token } = await session();
     const bridge = new FakeBridge(service.fetch, id, token);
+    bridge.changes = changes;
     bridge.helloExtra = hello;
     bridges.push(bridge);
     await bridge.connect();
     const sent = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "hi" });
-    await until(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed", "the prompt");
+    await changes.when(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed");
     expect(bridge.commands.some((command) => command.type === "shutdown")).toBe(false);
   }
   service.sessions?.stopRecovery();
@@ -205,17 +208,19 @@ test("no update: an old image, a bridge that is current, no bridge in the releas
   rmSync(join(root, "releases"), { recursive: true, force: true });
   const { id, token } = await session();
   const bridge = new FakeBridge(service.fetch, id, token);
+  bridge.changes = changes;
   bridge.helloExtra = { image: "17" };
   bridges.push(bridge);
   await bridge.connect();
   const sent = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "hi" });
-  await until(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed", "the prompt");
+  await changes.when(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed");
   expect(bridge.commands.some((command) => command.type === "shutdown")).toBe(false);
   expect(starts).toBe(0);
 });
 
 test("a busy bridge updates at the turn end; the queued prompt runs after the update", async () => {
   sessions = await sqliteSessionStore();
+  watchStore(sessions, changes);
   let old!: FakeBridge;
   service = await makeService({
     startBridge: async () => {
@@ -231,6 +236,7 @@ test("a busy bridge updates at the turn end; the queued prompt runs after the up
   }, false);
   const { id, token } = await session();
   old = new FakeBridge(service.fetch, id, token);
+  old.changes = changes;
   old.helloExtra = { image: "17" };
   old.stopOnShutdown = true;
   old.manual = true;
@@ -238,23 +244,28 @@ test("a busy bridge updates at the turn end; the queued prompt runs after the up
   await old.connect();
   const first = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "long" });
   const firstId = first.body.prompt.id as string;
-  await until(async () => (await sessions.processingPrompt(id))?.id === firstId, "the first prompt runs");
+  await changes.when(async () => (await sessions.processingPrompt(id))?.id === firstId);
   // A deploy during the turn: the release now has a newer bridge.
   writeBridgeRelease();
   const second = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "next" });
   const secondId = second.body.prompt.id as string;
-  await Bun.sleep(100);
+  // The prompt of the POST waits for the turn that runs. The update that the dispatch may start in the background
+  // finds the turn and does nothing; else it makes the session "moving" first and sends `shutdown`.
+  await service.sessions!.settled();
+  expect((await sessions.processingPrompt(id))?.id).toBe(firstId);
+  expect((await sessions.sessionById(id))?.status).not.toBe("moving");
   expect(old.commands.some((command) => command.type === "shutdown")).toBe(false);
 
   await old.emit([{ type: "turn.completed", turnId: `turn_${firstId}`, stopReason: "end" }], firstId);
-  await until(() => old.commands.some((command) => command.type === "shutdown"), "the update at the turn end");
+  await changes.when(() => old.commands.some((command) => command.type === "shutdown"));
   expect(old.commands.some((command) => command.type === "prompt.start" && command.promptId === secondId)).toBe(false);
-  await until(async () => (await sessions.prompt(id, secondId))?.status === "completed", "the queued prompt on the new bridge");
+  await changes.when(async () => (await sessions.prompt(id, secondId))?.status === "completed");
   expect(bridges.at(-1)!.commands.some((command) => command.type === "prompt.start" && command.promptId === secondId)).toBe(true);
 });
 
 test("image roll: a bridge on an older recipe rolls at the safe point; a hold, a current recipe or a stuck image does not", async () => {
   sessions = await sqliteSessionStore();
+  watchStore(sessions, changes);
   const rolls: string[] = [];
   let due = true;
   let current!: FakeBridge;
@@ -264,9 +275,10 @@ test("image roll: a bridge on an older recipe rolls at the safe point; a hold, a
       due: async () => due,
       roll: async () => {
         rolls.push(current.sessionId);
+        changes.bump();
         // The retirement stops the old bridge; new compute connects a bridge that still has recipe 16 (not pushed).
         current.disconnect();
-        await until(() => !service.sessions!.hub.hasBridge(current.sessionId), "the old bridge stops");
+        await changes.when(() => !service.sessions!.hub.hasBridge(current.sessionId));
         await sessions.setRuntime(current.sessionId, { status: "idle" });
         const next = FakeBridge.restart(current, (request) => service.fetch(request), (current as unknown as { token: string }).token);
         next.processNumber++;
@@ -279,13 +291,14 @@ test("image roll: a bridge on an older recipe rolls at the safe point; a hold, a
   }, false);
   const { id, token } = await session();
   current = new FakeBridge(service.fetch, id, token);
+  current.changes = changes;
   current.helloExtra = { image: "16", bridgeVersion: VERSION };
   bridges.push(current);
   await current.connect();
-  await until(() => rolls.length === 1, "the roll");
+  await changes.when(() => rolls.length === 1);
   // The new compute has the old recipe: no second roll. The prompt runs.
   const sent = await call("POST", `/v1/sessions/${id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "hi" });
-  await until(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed", "the prompt");
+  await changes.when(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed");
   expect(rolls.length).toBe(1);
   expect((await notices(id)).some((text) => text.includes("recipe 16 to 17"))).toBe(true);
 
@@ -293,17 +306,19 @@ test("image roll: a bridge on an older recipe rolls at the safe point; a hold, a
   due = false;
   const second = await session();
   current = new FakeBridge(service.fetch, second.id, second.token);
+  current.changes = changes;
   current.helloExtra = { image: "16" };
   bridges.push(current);
   await current.connect();
   const third = await session();
   const fresh = new FakeBridge(service.fetch, third.id, third.token);
+  fresh.changes = changes;
   fresh.helloExtra = { image: "17", bridgeVersion: VERSION };
   bridges.push(fresh);
   await fresh.connect();
   for (const s of [second, third]) {
     const p = await call("POST", `/v1/sessions/${s.id}/prompts`, alice, { clientRequestId: crypto.randomUUID(), content: "hi" });
-    await until(async () => (await sessions.prompt(s.id, p.body.prompt.id))?.status === "completed", "the prompt");
+    await changes.when(async () => (await sessions.prompt(s.id, p.body.prompt.id))?.status === "completed");
   }
   expect(rolls.length).toBe(1);
   due = true;

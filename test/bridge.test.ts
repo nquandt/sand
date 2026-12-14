@@ -22,6 +22,7 @@ import { SqliteStore } from "../src/control/store.ts";
 import type { SessionStore } from "../src/control/sessions/store.ts";
 import type { SandboxEntry } from "../src/control/store.ts";
 import type { Item } from "../src/contract/session.ts";
+import { Changes, watchCalls, watchHub, watchStore } from "./changes.ts";
 
 function recordOf(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -49,14 +50,6 @@ beforeAll(async () => {
     .sign(privateKey);
 });
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 8000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(10);
-  }
-}
-
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -64,6 +57,8 @@ afterEach(async () => {
 
 interface Rig {
   service: ControlPlane;
+  /** Each write of the session store, change of the hub and change of a spool of the bridge. */
+  changes: Changes;
   sessions: SessionStore;
   id: string;
   sandboxToken: string;
@@ -82,6 +77,9 @@ async function rig(): Promise<Rig> {
   const store = new SqliteStore();
   const sessions = await sqliteSessionStore();
   const service = new ControlPlane({ store, sessions, allowedUsers: new Set([ALICE]), verifier, sealer: await AesSealer.fromBase64(AesSealer.newKey()), providers: [] });
+  const changes = new Changes();
+  watchStore(sessions, changes);
+  watchHub(service.sessions!.hub, changes);
   const call = async (method: string, path: string, body?: unknown) => {
     const response = await service.fetch(
       new Request(`http://control.test${path}`, {
@@ -114,6 +112,7 @@ async function rig(): Promise<Rig> {
   });
   const start = async (repos?: () => Promise<string[]>) => {
     const spool = Spool.open(join(folder, "spool", id));
+    watchCalls(spool, ["add", "ack", "adopt"], changes);
     const bridge = new Bridge({
       baseUrl: "http://control.test",
       token: sandboxToken,
@@ -147,11 +146,11 @@ async function rig(): Promise<Rig> {
       await adapter.stop();
       await running.catch(() => {});
     });
-    await until(async () => (await call("GET", `/v1/sessions/${id}`)).body.bridge === true, "the bridge connects");
+    await changes.when(async () => (await call("GET", `/v1/sessions/${id}`)).body.bridge === true);
     return { bridge, adapter, running, spool };
   };
   const events = async () => (await sessions.eventsAfter(id, 0, 100_000)).map((e) => ({ seq: e.seq, type: e.type, promptId: e.promptId, data: e.data }));
-  return { service, sessions, id, sandboxToken, folder, log, offline, staleServerStream, call, start, events };
+  return { service, sessions, changes, id, sandboxToken, folder, log, offline, staleServerStream, call, start, events };
 }
 
 let requestNumber = 0;
@@ -176,7 +175,7 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     expect((await r.sessions.sessionById(r.id))!.repos).toEqual([]);
     await r.start(async () => ["nquandt/adoplus", "dev.azure.com/acme/Platform/api"]);
-    await until(async () => (await r.sessions.sessionById(r.id))!.reportedRepos.length === 2, "the repositories of the hello");
+    await r.changes.when(async () => (await r.sessions.sessionById(r.id))!.reportedRepos.length === 2);
     expect((await r.sessions.sessionById(r.id))!.reportedRepos).toEqual(["nquandt/adoplus", "dev.azure.com/acme/Platform/api"]);
     expect((await r.sessions.sessionById(r.id))!.repos).toEqual([]);
     expect((await r.call("GET", "/v1/sessions")).body.sessions[0].reportedRepos).toEqual(["nquandt/adoplus", "dev.azure.com/acme/Platform/api"]);
@@ -194,25 +193,24 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     expect((await r.call("POST", `/v1/sessions/${r.id}/approval-mode`, { clientRequestId: rid(), approvalMode: "ask" })).status).toBe(200);
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied", "Ask mode applied");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied");
     const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "use a tool please" });
     expect(sent.status).toBe(202);
     const promptId = sent.body.prompt.id as string;
 
-    await until(async () => (await r.sessions.openRequests(r.id)).length === 1, "the approval request");
+    await r.changes.when(async () => (await r.sessions.openRequests(r.id)).length === 1);
     const snapshot = (await r.call("GET", `/v1/sessions/${r.id}`)).body;
     expect(snapshot.session.attention).toBe("approval");
     expect(snapshot.session.status).toBe("running");
     const request = snapshot.requests[0].request;
     // OMP sends no tool call ID with an approval (open decision: approvals of parallel tool calls).
     expect(request.id).toBeTruthy();
-    // The turn waits: no end event yet.
-    await Bun.sleep(200);
+    // The turn waits: no end event yet. (The fake omp sends nothing more until it has the answer.)
     expect((await r.events()).some((e) => e.type.startsWith("turn.") && e.type !== "turn.started")).toBe(false);
 
     const answered = await r.call("POST", `/v1/sessions/${r.id}/requests/${request.id}`, { clientRequestId: rid(), resolution: { type: "allow_once" } });
     expect(answered.status).toBe(200);
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the end of the turn");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
 
     const events = await r.events();
     expect(events.filter((e) => e.type === "turn.completed").length).toBe(1);
@@ -238,7 +236,7 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(argv).toContain("--approval-mode");
     expect(argv).toContain("always-ask");
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "use a tool please" });
-    await until(async () => (await r.events()).some((event) => event.type === "turn.completed"), "the auto-approved tool turn");
+    await r.changes.when(async () => (await r.events()).some((event) => event.type === "turn.completed"));
     expect(await r.sessions.openRequests(r.id)).toEqual([]);
     expect((await r.events()).some((event) => event.type === "request.opened")).toBe(false);
     expect(readFileSync(r.log, "utf8")).toContain('"type":"extension_ui_response","id":"req_1","value":"Approve"');
@@ -248,14 +246,14 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "ask a question" });
-    await until(async () => (await r.sessions.openRequests(r.id)).length === 1, "the question request");
+    await r.changes.when(async () => (await r.sessions.openRequests(r.id)).length === 1);
     const request = (await r.sessions.openRequests(r.id))[0]!.request;
     expect(request.kind).toBe("question");
     expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.requests[0].request.kind).toBe("question");
     await r.call("POST", `/v1/sessions/${r.id}/requests/${request.id}`, {
       clientRequestId: rid(), resolution: { type: "answer", values: [["Blue"]] },
     });
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the answered question turn");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     expect(readFileSync(r.log, "utf8")).toContain('"id":"question_1","value":"Blue"');
   });
 
@@ -271,7 +269,7 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(readFileSync(overlay, "utf8")).toBe(QUESTIONS_OFF_OVERLAY);
 
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "ask a question" });
-    await until(async () => (await r.events()).some((event) => event.type === "turn.completed"), "the turn with the canceled question");
+    await r.changes.when(async () => (await r.events()).some((event) => event.type === "turn.completed"));
     expect(ompLog(r)).toContainEqual({ type: "extension_ui_response", id: "question_1", cancelled: true });
     const events = await r.events();
     expect(events.some((event) => event.type === "request.opened")).toBe(false);
@@ -293,11 +291,11 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/approval-mode`, { clientRequestId: rid(), approvalMode: "ask" });
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied", "Ask mode applied");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied");
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "use a tool please" });
-    await until(async () => (await r.sessions.openRequests(r.id)).length === 1, "the waiting approval card");
+    await r.changes.when(async () => (await r.sessions.openRequests(r.id)).length === 1);
     await r.call("POST", `/v1/sessions/${r.id}/approval-mode`, { clientRequestId: rid(), approvalMode: "auto" });
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the auto-approved waiting tool");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     expect(await r.sessions.openRequests(r.id)).toEqual([]);
     expect(readFileSync(r.log, "utf8")).toContain('"type":"extension_ui_response","id":"req_1","value":"Approve"');
   });
@@ -306,12 +304,12 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/approval-mode`, { clientRequestId: rid(), approvalMode: "ask" });
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied", "Ask mode applied");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config.approvalStatus === "applied");
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "a tool again" });
-    await until(async () => (await r.sessions.openRequests(r.id)).length === 1, "the approval request");
+    await r.changes.when(async () => (await r.sessions.openRequests(r.id)).length === 1);
     const request = (await r.sessions.openRequests(r.id))[0]!.request;
     await r.call("POST", `/v1/sessions/${r.id}/requests/${request.id}`, { clientRequestId: rid(), resolution: { type: "deny" } });
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the end of the turn");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     const items = (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.map((entry: any) => entry.item);
     expect(items.find((item: any) => item.kind === "tool_call")?.status).toBe("failed");
     expect((await r.events()).filter((e) => e.type === "request.resolved" || e.type === "request.closed").length).toBeGreaterThan(0);
@@ -321,11 +319,17 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work" });
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"), "the tool call");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"));
     const interrupted = await r.call("POST", `/v1/sessions/${r.id}/interrupt`, { clientRequestId: rid() });
     expect(interrupted.status).toBe(200);
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the end of the turn");
-    await Bun.sleep(200);
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
+    // All the output of omp for the turn is in: its `prompt_result` makes the adapter ask for the session stats,
+    // and omp answers in the order of its output. A second end event would come before the usage.
+    await r.changes.when(async () => {
+      const events = await r.events();
+      const end = events.findIndex((e) => e.type === "turn.canceled");
+      return end >= 0 && events.slice(end).some((e) => e.type === "usage" && recordOf(e.data).inputTokens !== undefined);
+    });
     const ends = (await r.events()).filter((e) => ["turn.completed", "turn.failed", "turn.canceled"].includes(e.type));
     expect(ends.map((e) => e.type)).toEqual(["turn.canceled"]);
     const items = (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.map((entry: any) => entry.item);
@@ -355,18 +359,18 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     r.staleServerStream.value = true;
     const { bridge, adapter } = await r.start();
-    await until(async () => (await r.events()).some((event) => event.type === "bridge.connected"), "the initial bridge hello");
+    await r.changes.when(async () => (await r.events()).some((event) => event.type === "bridge.connected"));
     const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work while the socket drops" });
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"), "the harness starts work");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"));
 
     bridge.dropConnection();
-    await until(async () => (await r.events()).filter((event) => event.type === "bridge.connected").length >= 2, "the bridge reconnects over the stale server stream", 10_000);
+    await r.changes.when(async () => (await r.events()).filter((event) => event.type === "bridge.connected").length >= 2);
     expect(adapter.running()).toBe(true);
     expect(r.service.sessions!.hub.hasBridge(r.id)).toBe(true);
     expect((await r.events()).some((event) => event.type === "bridge.disconnected")).toBe(false);
 
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the turn completes after reconnect", 10_000);
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     expect((await r.events()).filter((event) => event.type === "turn.completed" && event.promptId === promptId)).toHaveLength(1);
   }, 20_000);
 
@@ -375,17 +379,17 @@ describe("sand-bridge with the OMP adapter", () => {
     const { bridge, adapter, spool } = await r.start();
     const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work in the dark" });
     const promptId = sent.body.prompt.id as string;
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"), "the tool call");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"));
     r.offline.value = true;
     r.service.sessions!.hub.closeBridge(r.id);
-    await until(() => !r.service.sessions!.hub.hasBridge(r.id), "the server closes its bridge socket");
-    await until(() => spool.entries.some((entry) => entry.event.type === "turn.completed"), "the harness completes while disconnected", 10_000);
+    await r.changes.when(() => !r.service.sessions!.hub.hasBridge(r.id));
+    await r.changes.when(() => spool.entries.some((entry) => entry.event.type === "turn.completed"));
     expect(adapter.running()).toBe(true);
     expect(spool.entries.length).toBeGreaterThan(0);
     expect((await r.sessions.processingPrompt(r.id))?.id).toBe(promptId);
 
     r.offline.value = false;
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the buffered turn finishes after reconnect", 10_000);
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     const events = await r.events();
     const promptEvents = events.filter((event) => event.promptId === promptId);
     const types = promptEvents.map((event) => event.type);
@@ -393,7 +397,7 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(types.filter((type) => type === "turn.completed")).toHaveLength(1);
     expect(types.indexOf("turn.started")).toBeLessThan(types.indexOf("turn.completed"));
     expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => index + 1));
-    await until(() => spool.acked === spool.bridgeSeq, "the bridge acks the last event");
+    await r.changes.when(() => spool.acked === spool.bridgeSeq);
     expect(spool.acked).toBe(spool.bridgeSeq);
     const items = (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items as { item: Item }[];
     expect(items.some(({ item }) => item.kind === "tool_call" && item.status === "completed")).toBe(true);
@@ -404,13 +408,13 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "crash now" });
-    await until(async () => (await r.events()).some((e) => e.type === "turn.failed"), "the failed turn");
+    await r.changes.when(async () => (await r.events()).some((e) => e.type === "turn.failed"));
     const failed = (await r.events()).find((e) => e.type === "turn.failed")!;
     expect(recordOf(failed.data).code).toBe("process_exited");
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the end of the prompt");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
 
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "hello again" });
-    await until(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 1, "the second turn");
+    await r.changes.when(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 1);
     const argv = readFileSync(r.log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.argv).map((line) => line.argv as string[]);
     expect(argv.length).toBe(2);
     expect(argv[1]).toContain("--resume");
@@ -425,7 +429,7 @@ describe("sand-bridge with the OMP adapter", () => {
     const r = await rig();
     const first = await r.start();
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "one" });
-    await until(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 1, "the first turn");
+    await r.changes.when(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 1);
     const process1 = first.adapter.processNumber;
     first.bridge.stop();
     await first.adapter.stop();
@@ -434,7 +438,7 @@ describe("sand-bridge with the OMP adapter", () => {
     const second = await r.start();
     expect(second.adapter.processNumber).toBe(process1 + 1);
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "two" });
-    await until(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 2, "the second turn");
+    await r.changes.when(async () => (await r.events()).filter((e) => e.type === "turn.completed").length === 2);
     const events = await r.events();
     expect(events.map((e) => e.type).filter((t) => t === "turn.started").length).toBe(2);
     // The resumed process got the native session of the first process.
@@ -455,25 +459,25 @@ describe("sand-bridge with the OMP adapter", () => {
     await r.start();
     expect((await configure(r, "fake/model-2")).status).toBe(200);
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "hello" });
-    await until(async () => (await answers(r)).includes("done: hello [fake/model-2]"), "the answer of the selected model");
+    await r.changes.when(async () => (await answers(r)).includes("done: hello [fake/model-2]"));
     const commands = ompLog(r).filter((line) => line.type === "set_model" || line.type === "prompt").map((line) => line.type);
     expect(commands.slice(0, 2)).toEqual(["set_model", "prompt"]);
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config?.configStatus === "applied", "the applied model");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config?.configStatus === "applied");
     expect((await r.call("GET", `/v1/sessions/${r.id}`)).body.config.model).toBe("fake/model-2");
 
     // A new omp process gets the model again before the next prompt.
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "crash now" });
-    await until(async () => (await r.events()).some((e) => e.type === "turn.failed"), "the failed turn");
-    await until(async () => (await r.sessions.processingPrompt(r.id)) === null, "the end of the prompt");
+    await r.changes.when(async () => (await r.events()).some((e) => e.type === "turn.failed"));
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "again" });
-    await until(async () => (await answers(r)).includes("done: again [fake/model-2]"), "the answer after the restart");
+    await r.changes.when(async () => (await answers(r)).includes("done: again [fake/model-2]"));
   }, 20_000);
 
   test("omp refuses a model: the configure fails, no success shows, and the prompt waits", async () => {
     const r = await rig();
     await r.start();
     expect((await configure(r, "fake/rejected-1")).status).toBe(200);
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config?.configStatus === "rejected", "the refusal");
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.config?.configStatus === "rejected");
     const snapshot = (await r.call("GET", `/v1/sessions/${r.id}`)).body;
     expect(snapshot.config.configError).toContain("Model not found: fake/rejected-1");
     expect(snapshot.config.model).not.toBe("fake/rejected-1");
@@ -481,10 +485,11 @@ describe("sand-bridge with the OMP adapter", () => {
     const notices = snapshot.items.map((entry: any) => entry.item).filter((item: any) => item.kind === "notice");
     expect(notices.length).toBe(1);
     await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "wait for me" });
-    await Bun.sleep(200);
+    // The answer of the POST comes after the dispatch, which starts a prompt in the store before it sends it.
+    expect(await r.sessions.processingPrompt(r.id)).toBeNull();
     expect(ompLog(r).some((line) => line.type === "prompt")).toBe(false);
     expect((await configure(r, "fake/model-2")).status).toBe(200);
-    await until(async () => (await answers(r)).includes("done: wait for me [fake/model-2]"), "the prompt with the new model");
+    await r.changes.when(async () => (await answers(r)).includes("done: wait for me [fake/model-2]"));
   }, 20_000);
 
   test("a model that the provider refuses: the reason shows, and a retry on a different model completes", async () => {
@@ -492,8 +497,8 @@ describe("sand-bridge with the OMP adapter", () => {
     await r.start();
     await configure(r, "fake/unavailable-1");
     const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "the task" });
-    await until(async () => (await r.events()).some((e) => e.type === "turn.failed"), "the failed turn");
-    await until(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.failure !== null, "the failure");
+    await r.changes.when(async () => (await r.events()).some((e) => e.type === "turn.failed"));
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}`)).body.failure !== null);
     const snapshot = (await r.call("GET", `/v1/sessions/${r.id}`)).body;
     const notices = snapshot.items.map((entry: any) => entry.item).filter((item: any) => item.kind === "notice");
     expect(notices.length).toBe(1);
@@ -504,7 +509,7 @@ describe("sand-bridge with the OMP adapter", () => {
 
     const retry = await r.call("POST", `/v1/sessions/${r.id}/prompts/${sent.body.prompt.id}/retry`, { clientRequestId: rid(), model: "fake/model-2" });
     expect(retry.status).toBe(202);
-    await until(async () => (await answers(r)).includes("done: the task [fake/model-2]"), "the retry");
+    await r.changes.when(async () => (await answers(r)).includes("done: the task [fake/model-2]"));
     expect(ompLog(r).filter((line) => line.type === "prompt").length).toBe(2);
   }, 20_000);
 });

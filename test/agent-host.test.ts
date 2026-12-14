@@ -175,7 +175,8 @@ async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?
       harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "Agent work", labels: { "agentplane.persona": "builder" }, ...body,
     }, as(actor));
     expect([made.status, made.status === 201 ? null : made.body]).toEqual([201, null]);
-    await until(async () => link.runs.length > runs);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBeGreaterThan(runs);
     const sandboxId = made.body.sandbox.sandboxId as string;
     const entry = (await store.getSandbox(OWNER, sandboxId))!;
     const rule = (cloud.rules.get(entry.cloud!.ref) ?? []).find((item) => item.path === "/relay/*");
@@ -184,13 +185,6 @@ async function setup(options: { mcpCatalog?: Record<string, McpEntry>; services?
   return { db, store, sessions, link, cloud, service, call, make, host, handled, relayed, tokenRequests };
 }
 
-async function until(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 300; i++) {
-    if (await check()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("the condition did not become true");
-}
 
 describe("the settings", () => {
   test("SAND_SERVICES: an agent host has only the mode agent-host, a list of identities, and its own relay (R-12)", () => {
@@ -709,13 +703,14 @@ describe("R-12: the run tools of an agent host through its own relay (docs/agent
   });
 
   test("not written into a session that does not name it; never reachable from the sandbox of another host or a person", async () => {
-    const { make, cloud, store, call, relayed } = await setup({ services: withRelay() });
+    const { make, cloud, store, call, relayed, service } = await setup({ services: withRelay() });
     const { sandboxId, token } = await make();
     expect(Object.keys((await ompOf(cloud, store, sandboxId)).mcpServers ?? {})).not.toContain("agentplane");
     // The sandbox of the host itself can reach it (its relay), but a sandbox of another host cannot.
     const other = await call("POST", "/v1/sessions", await appToken(HOST2), { harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "x" }, as(`user:${ALICE}`, "agent:other-dev"));
     expect(other.status).toBe(201);
-    await until(async () => (await store.getSandbox("agent:other-dev", other.body.sandbox.sandboxId)) !== null && cloud.rules.size >= 2);
+    await service.sessions!.settled();
+    expect(cloud.rules.size).toBeGreaterThanOrEqual(2);
     const entry = (await store.getSandbox("agent:other-dev", other.body.sandbox.sandboxId))!;
     const rule = (cloud.rules.get(entry.cloud!.ref) ?? []).find((item) => item.path === "/relay/*")!;
     const before = relayed.length;
@@ -840,7 +835,7 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
   });
 
   test("with the mode app, the grant of the origin and the policy: 201, the person owns it, the chain is recorded", async () => {
-    const { create, login, grant, call, store, link, alice } = await personSetup();
+    const { create, login, grant, call, store, link, alice, service } = await personSetup();
     await login();
     await grant(FOOTING);
     const runs = link.runs.length;
@@ -848,7 +843,8 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
     expect([made.status, made.status === 201 ? null : made.body]).toEqual([201, null]);
     expect(made.body.session).toMatchObject({ ownerUserId: ALICE, via: HOST, viaChain: CHAIN, policy: POLICY });
     const sessionId = made.body.session.id as string;
-    await until(async () => link.runs.length > runs);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBeGreaterThan(runs);
     // The sandbox is the person's: their record, no agent identity, the host as via.
     const sandbox = (await store.getSandbox(ALICE, made.body.sandbox.sandboxId))!;
     expect([sandbox.userId, sandbox.identity, sandbox.via]).toEqual([ALICE, null, HOST]);
@@ -898,7 +894,8 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
     const footing = await create();
     const own = await create({}, forAlice(null));
     expect([footing.status, own.status]).toEqual([201, 201]);
-    await until(async () => link.runs.length >= runs + 2);
+    await service.sessions!.settled();
+    expect(link.runs.length).toBeGreaterThanOrEqual(runs + 2);
     const ids = (made: typeof footing) => [made.body.sandbox.sandboxId as string, made.body.session.id as string] as const;
     expect(await bridgeStatus(service, ...ids(footing))).toBe(200);
     // The relay of the host (its run tools) serves the person's sandbox while the grant of the origin holds.
@@ -910,7 +907,7 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
       headers: { authorization: `Bearer ${await appToken(HOST)}`, ...forAlice() },
     }));
     expect(stream.status).toBe(200);
-    const closed = ends(stream, 2000);
+    const closed = ends(stream);
 
     expect((await call("DELETE", `/v1/services/${FOOTING}/grant`, alice)).status).toBe(200);
     expect(await closed).toBe(true);
@@ -992,20 +989,9 @@ describe("R-7: an agent host that acts for a person (docs/agent-host.md, section
 
 const UNKNOWN_APP = "e0e0e0e0-0000-0000-0000-0000000000e0";
 
-async function ends(answer: Response, ms: number): Promise<boolean> {
+/** Read a stream until it ends. A stream that does not end fails the test at its timeout. */
+async function ends(answer: Response): Promise<true> {
   const reader = answer.body!.getReader();
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const left = deadline - Date.now();
-    if (left <= 0) {
-      void reader.cancel().catch(() => {});
-      return false;
-    }
-    const next = await Promise.race([reader.read(), Bun.sleep(left).then(() => null)]);
-    if (next === null) {
-      void reader.cancel().catch(() => {});
-      return false;
-    }
-    if (next.done) return true;
-  }
+  while (!(await reader.read()).done);
+  return true;
 }

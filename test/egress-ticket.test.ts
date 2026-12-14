@@ -16,6 +16,7 @@ import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, hashToken } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
+import { Changes, watchCalls, watchHub } from "./changes.ts";
 
 /**
  * The egress ticket (src/control/egress-ticket.ts, docs/agent-identity.md "What the egress policy holds"): the value
@@ -511,14 +512,8 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
     });
 
-    // The bridge runs its own reconnect timers (retryMs) on the real clock, and tells nothing when it delivered: poll.
-    async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-      const end = Date.now() + 8000;
-      while (!(await check())) {
-        if (Date.now() > end) throw new Error(`timed out: ${what}`);
-        await Bun.sleep(5);
-      }
-    }
+    // The bridge runs its own reconnect timers (retryMs) on the real clock. Each wait of the test looks again after
+    // each answer of the control plane to the bridge, each log line, each change of the spool, and the end of the bridge.
 
     /**
      * A cloud sandbox with a chat session, and a bridge whose requests go through the egress of the fake backend: it
@@ -530,6 +525,8 @@ describe("the swap: a change of the rules while the egress still sends the ticke
         store, sessions, verifier, allowedUsers: new Set(["id-alice"]), sealer, providers: [], cloud, cloudImage: "sand-base",
         cloudLocation: "testregion", plainRules: true, publicUrl: "http://control.test", now: () => new Date(clock),
       } as ConstructorParameters<typeof ControlPlane>[0]);
+      const changes = new Changes();
+      watchHub(plane.sessions!.hub, changes);
       /** The fields of the answers that the rig reads. */
       type Answer = { sandbox?: { sandboxId: string }; session?: { id: string }; rules?: string; bridge?: boolean };
       const call = async (method: string, path: string, body?: unknown) => {
@@ -550,6 +547,7 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       const folder = mkdtempSync(join(tmpdir(), "sand-swap-"));
       folders.push(folder);
       const spool = Spool.open(join(folder, sessionId));
+      watchCalls(spool, ["add", "ack", "adopt"], changes);
       const logs: string[] = [];
       const bridge = new Bridge({
         baseUrl: "http://control.test",
@@ -557,13 +555,20 @@ describe("the swap: a change of the rules while the egress still sends the ticke
         sessionId,
         spool,
         retryMs: [5, 20],
-        log: (line) => void logs.push(line),
+        log: (line) => {
+          logs.push(line);
+          changes.bump();
+        },
         fetch: async (request) => {
           const rule = (cloud.applied.get(ref) ?? []).find((item) => item.path === "/bridge/*")!;
           const headers = new Headers(request.headers);
           for (const [name, value] of Object.entries(rule.headers)) headers.set(name, value);
           sent.push(headers.get("authorization")!.replace(/^Bearer /, ""));
-          return plane.fetch(new Request(request, { headers }));
+          try {
+            return await plane.fetch(new Request(request, { headers }));
+          } finally {
+            changes.bump();
+          }
         },
       });
       const adapter: ChatAdapter = {
@@ -573,25 +578,28 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       };
       bridge.adapter = adapter;
       let ended: "stopped" | "refused" | null = null;
-      const running = bridge.run().then(() => void (ended = "stopped"), (error) => void (ended = error instanceof BridgeRefused ? "refused" : "stopped"));
+      const running = bridge
+        .run()
+        .then(() => void (ended = "stopped"), (error) => void (ended = error instanceof BridgeRefused ? "refused" : "stopped"))
+        .finally(changes.bump);
       stops.push(async () => {
         bridge.stop();
         await running;
         plane.dockerHosts?.close();
       });
-      await until(async () => (await call("GET", `/v1/sessions/${sessionId}`)).body.bridge === true, "the bridge connects");
+      await changes.when(async () => (await call("GET", `/v1/sessions/${sessionId}`)).body.bridge === true);
       let n = 0;
       /** An event of the harness; true when the control plane acknowledged every event of the spool. */
       const emit = () => bridge.events([{ promptId: null, event: { type: "notice", level: "info", message: `event ${++n}` } }]);
       const delivered = () => spool.acked === spool.bridgeSeq && spool.bridgeSeq === n;
-      return { id, call, bridge, spool, logs, sent, emit, delivered, ended: () => ended };
+      return { id, call, bridge, spool, logs, sent, emit, delivered, ended: () => ended, when: changes.when.bind(changes) };
     }
 
     test("the bridge keeps going through the swap, connects again after the grace, and delivers each event once", async () => {
       const r = await rig();
       const old = await ticketOf(r.id);
       r.emit();
-      await until(r.delivered, "the first event");
+      await r.when(r.delivered);
       // A change of the rules (the renewal; a relay grant that starts or ends is the same) that Azure applies late.
       cloud.lag = true;
       clock = START + EGRESS_TICKET_MS - EGRESS_RENEW_MS;
@@ -599,17 +607,17 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       expect(await ticketOf(r.id)).not.toBe(old);
       // In the grace the egress still sends the old ticket, and the control plane takes it.
       r.emit();
-      await until(r.delivered, "an event in the grace");
+      await r.when(r.delivered);
       expect(r.sent.at(-1)).toBe(old);
       // After the grace: 401 egress_ticket_replaced; the bridge connects again and keeps its spool.
       clock += EGRESS_GRACE_MS;
       r.emit();
-      await until(() => r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED)), "the refusal of the replaced ticket");
+      await r.when(() => r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED)));
       expect(r.delivered()).toBe(false);
       expect(r.ended()).toBeNull();
       // Azure applies the new policy: the next connection delivers the event.
       cloud.apply();
-      await until(r.delivered, "the event after the new policy applies");
+      await r.when(r.delivered);
       expect(r.ended()).toBeNull();
       expect(r.sent.at(-1)).toBe(await ticketOf(r.id));
       expect(r.logs.some((line) => line.includes("stopping"))).toBe(false);
@@ -622,7 +630,7 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       expect(await service.renewEgressTickets()).toEqual({ renewed: [r.id], hosts: [] });
       await store.revokeSandbox("id-alice", r.id, new Date(clock).toISOString());
       r.emit();
-      await until(() => r.ended() !== null, "the bridge stops");
+      await r.when(() => r.ended() !== null);
       expect(r.logs.some((line) => line.includes("401") && line.includes("unauthenticated"))).toBe(true);
       expect(r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED))).toBe(false);
     });
@@ -632,7 +640,7 @@ describe("the swap: a change of the rules while the egress still sends the ticke
       cloud.lag = true;
       expect((await r.call("POST", `/v1/sandboxes/${r.id}/token`, { fresh: true })).body.rules).toBe("set");
       r.emit();
-      await until(() => r.ended() !== null, "the bridge stops");
+      await r.when(() => r.ended() !== null);
       expect(r.logs.some((line) => line.includes(EGRESS_TICKET_REPLACED))).toBe(false);
     });
   });

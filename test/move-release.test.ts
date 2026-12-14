@@ -5,6 +5,7 @@ import { ControlPlane, hashToken } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import type { SessionStore } from "../src/control/sessions/store.ts";
 import { SqliteStore } from "../src/control/store.ts";
+import { Changes, watchHub, watchStore } from "./changes.ts";
 import { FakeBridge } from "./fake-bridge.ts";
 
 /** The release of a sandbox before a move (POST /v1/sandboxes/{id}/release; docs/session-state.md, section 5). */
@@ -16,18 +17,11 @@ const verifier: UserVerifier = {
   },
 };
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  const end = performance.now() + ms;
-  while (!(await check())) {
-    if (performance.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
-
 describe("the release of a sandbox for a move", () => {
   let store: SqliteStore;
   let sessions: SessionStore;
   let service: ControlPlane;
+  let changes: Changes;
   const bridges: FakeBridge[] = [];
 
   const call = async (method: string, path: string, body?: unknown) => {
@@ -42,6 +36,8 @@ describe("the release of a sandbox for a move", () => {
   beforeEach(async () => {
     store = new SqliteStore();
     sessions = await sqliteSessionStore();
+    changes = new Changes();
+    watchStore(sessions, changes);
     service = new ControlPlane({
       store,
       sessions,
@@ -50,6 +46,7 @@ describe("the release of a sandbox for a move", () => {
       sealer: await AesSealer.fromBase64(AesSealer.newKey()),
       providers: [],
     });
+    watchHub(service.sessions!.hub, changes);
     const put = await call("PUT", "/v1/sandboxes/sbx_1", { name: "one", backend: "docker", location: "laptop", state: "running", endpoint: null, command: null });
     expect(put.status).toBe(200);
   });
@@ -68,6 +65,7 @@ describe("the release of a sandbox for a move", () => {
     const token = `sbt_${crypto.randomUUID().replaceAll("-", "")}`;
     await store.putSandboxToken({ hash: await hashToken(token), userId: "id-alice", sandboxId: "sbx_1", parentHash: null, createdAt: new Date().toISOString(), revokedAt: null });
     const bridge = new FakeBridge(service.fetch, id, token);
+    bridge.changes = changes;
     bridges.push(bridge);
     await bridge.connect();
     return { id, bridge, token };
@@ -90,15 +88,16 @@ describe("the release of a sandbox for a move", () => {
     const sent = await prompt(id, "after the move");
     expect(sent.status).toBe(202);
     const promptId = sent.body.prompt.id as string;
-    await Bun.sleep(50);
+    await service.sessions!.settled();
     expect((await sessions.prompt(id, promptId))?.status).toBe("queued");
 
     // The bridge in the target sandbox: a new harness process. Its hello releases the queue.
     const target = new FakeBridge(service.fetch, id, token);
+    target.changes = changes;
     target.processNumber = 2;
     bridges.push(target);
     await target.connect();
-    await until(async () => (await sessions.prompt(id, promptId))?.status === "completed", "the queued prompt runs in the target");
+    await changes.when(async () => (await sessions.prompt(id, promptId))?.status === "completed");
     expect((await sessions.sessionById(id))?.status).not.toBe("moving");
   });
 
@@ -111,7 +110,7 @@ describe("the release of a sandbox for a move", () => {
     expect((await sessions.sessionById(id))?.status).toBe("idle");
     // The bridge is still connected (the fake ignores shutdown): the next prompt runs.
     const sent = await prompt(id, "after the abort");
-    await until(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed", "the prompt runs after the abort");
+    await changes.when(async () => (await sessions.prompt(id, sent.body.prompt.id))?.status === "completed");
     expect(bridge.known.has(sent.body.prompt.id)).toBe(true);
   });
 
@@ -119,7 +118,7 @@ describe("the release of a sandbox for a move", () => {
     const { id, bridge } = await withBridge();
     bridge.manual = true;
     const sent = await prompt(id, "a long turn");
-    await until(async () => (await sessions.processingPrompt(id))?.id === sent.body.prompt.id, "the turn starts");
+    await changes.when(async () => (await sessions.processingPrompt(id))?.id === sent.body.prompt.id);
     const released = await call("POST", "/v1/sandboxes/sbx_1/release", { waitSeconds: 0 });
     expect(released.status).toBe(409);
     expect(JSON.stringify(released.body)).toContain("turn_running");

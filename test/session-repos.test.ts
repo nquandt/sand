@@ -342,8 +342,9 @@ describe("the bridge report", () => {
     const { root, cleanup } = folders();
     try {
       for (const name of ["fast", "slow"]) mkdirSync(join(root, name, ".git"), { recursive: true });
+      // The slow folder never answers: only the time budget of discoverRepos (150 ms) ends the wait.
       const started = Date.now();
-      const keys = await discoverRepos([root], async (folder) => (folder.endsWith("slow") ? await new Promise<string>((resolve) => setTimeout(() => resolve("https://github.com/o/slow.git"), 5000)) : "https://github.com/o/Fast.git"), 150);
+      const keys = await discoverRepos([root], async (folder) => (folder.endsWith("slow") ? await new Promise<string>(() => {}) : "https://github.com/o/Fast.git"), 150);
       expect(keys).toEqual(["o/Fast"]);
       expect(Date.now() - started).toBeLessThan(2000);
       // The same repository in two folders, in another case: one key.

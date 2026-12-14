@@ -21,8 +21,21 @@ const verifier: UserVerifier = {
   },
 };
 
-const START_MS = 300;
-const cloud = new FakeBackend({ kind: "azure", startDelayMs: START_MS });
+/** A start of the backend waits for `release`; `entered` tells that a start waits. */
+let gate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+gate.release.resolve();
+const cloud = new FakeBackend({
+  kind: "azure",
+  startGate: () => {
+    gate.entered.resolve();
+    return gate.release.promise;
+  },
+});
+/** Hold the next starts of the backend until `release` resolves. */
+function holdStarts() {
+  gate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+  return gate;
+}
 const store = new SqliteStore();
 let server: ReturnType<typeof listen>;
 let url: string;
@@ -74,11 +87,15 @@ test("an exec during a start waits for the start", async () => {
   const { id } = await make("state-exec-start");
   expect((await api("POST", `/v1/sandboxes/${id}/stop`)).status).toBe(200);
   const starts = cloud.stateStarts;
+  const held = holdStarts();
   const start = api("POST", `/v1/sandboxes/${id}/start`);
-  await Bun.sleep(START_MS / 3);
+  await held.entered.promise;
   // The start is in progress: the sandbox is starting, not stopped.
   expect((await api("GET", `/v1/sandboxes/${id}`)).body.sandbox.state).toBe("starting");
-  const exec = await echo(id);
+  // The exec waits for the start; the start ends when the backend has started the sandbox.
+  const execing = echo(id);
+  held.release.resolve();
+  const exec = await execing;
   expect(exec.status).toBe(200);
   expect(Buffer.from(exec.body.stdout, "base64").toString()).toBe("hi\n");
   expect((await start).body.sandbox.state).toBe("running");
@@ -89,7 +106,11 @@ test("two starts at the same time make one start", async () => {
   const { id } = await make("state-two-starts");
   expect((await api("POST", `/v1/sandboxes/${id}/stop`)).status).toBe(200);
   const starts = cloud.stateStarts;
-  const [first, second] = await Promise.all([api("POST", `/v1/sandboxes/${id}/start`), api("POST", `/v1/sandboxes/${id}/start`)]);
+  const held = holdStarts();
+  const both = Promise.all([api("POST", `/v1/sandboxes/${id}/start`), api("POST", `/v1/sandboxes/${id}/start`)]);
+  await held.entered.promise;
+  held.release.resolve();
+  const [first, second] = await both;
   expect(first.status).toBe(200);
   expect(second.status).toBe(200);
   expect(cloud.stateStarts).toBe(starts + 1);

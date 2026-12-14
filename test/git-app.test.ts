@@ -134,7 +134,8 @@ class FakeGitHubApi {
   tokenRequests: { installation: string; body: { repositories: string[]; permissions: Record<string, string> } }[] = [];
   lookups = 0;
   count = 0;
-  delay = 0;
+  /** Each request waits for this promise when it is set; `entered` resolves at the first request that waits. */
+  hold: { entered: PromiseWithResolvers<void>; release: Promise<void> } | null = null;
   refuse: number | null = null;
   installations: Record<string, number> = { org: 7, other: 8 };
   /** The repositories of an installation, by owner (lower case). Not there: all repositories of the owner. */
@@ -149,7 +150,10 @@ class FakeGitHubApi {
     const headers = new Headers(init?.headers);
     expect(headers.get("authorization")).toStartWith("Bearer ");
     const { payload } = await jwtVerify(headers.get("authorization")!.slice(7), publicKey, { currentDate: this.clock(), algorithms: ["RS256"] });
-    if (this.delay) await Bun.sleep(this.delay);
+    if (this.hold) {
+      this.hold.entered.resolve();
+      await this.hold.release;
+    }
     const lookup = /^\/repos\/([^/]+)\/([^/]+)\/installation$/.exec(url.pathname);
     if (lookup && init?.method === "GET") {
       this.lookups += 1;
@@ -235,8 +239,13 @@ describe("the installation tokens", () => {
   });
 
   test("requests at the same time make one token request", async () => {
-    github.delay = 20;
-    const tokens = await Promise.all(Array.from({ length: 5 }, () => app.token("agent-a", "org/repo", policy)));
+    const release = Promise.withResolvers<void>();
+    github.hold = { entered: Promise.withResolvers<void>(), release: release.promise };
+    const asked = Promise.all(Array.from({ length: 5 }, () => app.token("agent-a", "org/repo", policy)));
+    // The five calls start before the first request to GitHub ends: it waits until it is held.
+    await github.hold.entered.promise;
+    release.resolve();
+    const tokens = await asked;
     expect(new Set(tokens.map((item) => item.token))).toEqual(new Set(["ghs_test1"]));
     expect(github.lookups).toBe(1);
     expect(github.tokenRequests).toHaveLength(1);
