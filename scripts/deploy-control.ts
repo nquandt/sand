@@ -2,7 +2,7 @@
 /**
  * Deploy the sand control plane to Azure (requirement OPS-1: one command).
  *
- *   bun scripts/deploy-control.ts --subscription <id> --resource-group <name> --registry <name> --allowed-users '["<Entra object ID>"]'
+ *   bun scripts/deploy-control.ts --subscription <id> --resource-group <name> --registry ghcr.io/<owner> --allowed-users '["<Entra object ID>"]'
  *   bun scripts/deploy-control.ts --config /path/outside/repo/poc.json --release-dir <local-build>
  *
  * All modes require allowedUsers in the profile or --allowed-users '["<Entra object ID>"]'.
@@ -829,36 +829,30 @@ if (values["apps-only"]) {
 const imageTag = await checkoutServiceImageTag();
 
 /**
- * True when `<repository>:<tag>` is in the registry. A failure to read (no access, no registry) stops the deploy: a
- * missing image and a registry that cannot be read are not the same.
+ * True when `<repository>:<tag>` is in the registry (GitHub Container Registry). A failure to read (no access, no
+ * registry) stops the deploy: a missing image and a registry that cannot be read are not the same.
  */
 async function imageInRegistry(repository: string, imageTag: string): Promise<boolean> {
-  const command = ["acr", "repository", "show-tags", "--subscription", subscription, "--name", registry, "--repository", repository, "-o", "tsv"];
-  const shell = process.platform === "win32" ? ["cmd", "/c", "az", ...command] : ["az", ...command];
-  const child = Bun.spawn(shell, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  if (code === 0) return out.split(/\s+/).includes(imageTag);
-  // A repository with no image yet is not an error of the registry.
-  if (/RepositoryNotFound|NAME_UNKNOWN|repository .* (is )?not found/i.test(err)) return false;
-  throw new Error(`cannot read the tags of ${registry}/${repository}:\n${err.trim()}`);
+  const name = `${registry}/${repository}:${imageTag}`;
+  const child = Bun.spawn(["docker", "buildx", "imagetools", "inspect", name], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (code === 0) return true;
+  // A tag that is not in the registry (or a repository with no image yet) is not an error of the registry.
+  if (/not found|NAME_UNKNOWN|MANIFEST_UNKNOWN|manifest unknown/i.test(err)) return false;
+  throw new Error(`cannot read ${name}:\n${err.trim()}`);
 }
 
 /**
  * The image `<repository>:<tag>` in the registry: there, or (with `--build local`) built with the local docker buildx
  * and pushed. Else the deploy stops before its first change in Azure.
  */
-let registryLogin = false;
 async function ensureImage(repository: string, imageTag: string, build: () => Promise<void>): Promise<string> {
-  const name = `${registry}.azurecr.io/${repository}:${imageTag}`;
+  const name = `${registry}/${repository}:${imageTag}`;
   if (await imageInRegistry(repository, imageTag)) {
     console.log(`the image ${name} is in the registry`);
     return name;
   }
   if (values.build !== "local") throw new Error(missingImageMessage(name));
-  if (!registryLogin) {
-    await az(["acr", "login", "--subscription", subscription, "--name", registry]);
-    registryLogin = true;
-  }
   console.log(`--build local: the image ${name} is built with docker buildx and pushed`);
   await build();
   console.log(`the image ${name}: built and pushed`);
@@ -872,7 +866,7 @@ const buildkitImage = buildkitMirrorOn
   ? (await ensureImage(BUILDKIT_REPOSITORY, BUILDKIT_TAG, () => copyBuildkitImage(registry)), buildkitMirror(registry).pinned)
   : "";
 const image = await ensureImage(CONTROL_REPOSITORY, imageTag, () =>
-  localBuildPush({ image: `${registry}.azurecr.io/${CONTROL_REPOSITORY}:${imageTag}`, file: CONTROL_DOCKERFILE, context: "." }),
+  localBuildPush({ image: `${registry}/${CONTROL_REPOSITORY}:${imageTag}`, file: CONTROL_DOCKERFILE, context: "." }),
 );
 const relayImage = dockerRelay
   ? await ensureImage(RELAY_REPOSITORY, checkoutRelayImageTag(), async () => {
@@ -880,7 +874,7 @@ const relayImage = dockerRelay
       const context = mkdtempSync(join(tmpdir(), "sand-relay-"));
       try {
         const relayTag = await writeRelayContext(context);
-        await localBuildPush({ image: `${registry}.azurecr.io/${RELAY_REPOSITORY}:${relayTag}`, context });
+        await localBuildPush({ image: `${registry}/${RELAY_REPOSITORY}:${relayTag}`, context });
       } finally {
         rmSync(context, { recursive: true, force: true });
       }
@@ -890,7 +884,7 @@ const relayImage = dockerRelay
 step("Base resources");
 const { id: deployerObjectId, type: deployerType } = await deployer();
 const base: Record<string, string | boolean | number> = {
-  prefix, registryName: registry, deployerObjectId, deployerType, syncInterval: values["sync-interval"]!,
+  prefix, deployerObjectId, deployerType, syncInterval: values["sync-interval"]!,
   allowedUsers: values["allowed-users"]!, ...budget,
   adminUsers: values["admin-users"]!,
 };

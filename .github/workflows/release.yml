@@ -48,6 +48,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # The job "image" of deploy-poc pushes the images to the GitHub Container Registry.
+      packages: write
     uses: ./.github/workflows/deploy-poc.yml
     # A called workflow gets no secrets without this line, also not the secrets of its environment.
     secrets: inherit

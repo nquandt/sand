@@ -11,10 +11,7 @@ param prefix string
 @description('The address space of the VNet. The sandboxes get the first /24, the relay the first /29 of the second /24.')
 param addressSpace string
 
-@description('The login server of the registry of the deployment.')
-param registryName string
-
-@description('The relay image in the registry: iroh-relay:<version>-<digest of images/relay> (scripts/deploy-control.ts builds it once for each content).')
+@description('The relay image: ghcr.io/<owner>/iroh-relay:<version>-<digest of images/relay> (a public package; scripts/deploy-control.ts builds it once for each content).')
 param image string
 
 @secure()
@@ -39,7 +36,6 @@ var relayActions = [
   'Microsoft.ContainerInstance/containerGroups/start/action'
   'Microsoft.ContainerInstance/containerGroups/stop/action'
 ]
-var roleAcrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 
 // The sandboxes reach the relay on TCP 80 and nothing else in the VNet. The rest of the egress is the egress policy of
 // each sandbox (the egress proxy of the platform).
@@ -103,34 +99,9 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   }
 }
 
-// The relay pulls its image with its own identity (AcrPull only): the container never gets a token of the control plane.
-resource relayIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: '${prefix}-relay-id'
-  location: location
-}
-
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
-  name: registryName
-}
-
-resource relayPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, relayIdentity.id, roleAcrPull)
-  scope: registry
-  properties: {
-    principalId: relayIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleAcrPull)
-  }
-}
-
 resource group 'Microsoft.ContainerInstance/containerGroups@2025-09-01' = if (deployGroup) {
   name: groupName
   location: location
-  identity: {
-    type: 'UserAssigned'
-    userAssignedIdentities: { '${relayIdentity.id}': {} }
-  }
-  dependsOn: [relayPull]
   properties: {
     osType: 'Linux'
     sku: 'Standard'
@@ -144,7 +115,6 @@ resource group 'Microsoft.ContainerInstance/containerGroups@2025-09-01' = if (de
       type: 'Private'
       ports: [{ port: 80, protocol: 'TCP' }]
     }
-    imageRegistryCredentials: [{ server: registry.properties.loginServer, identity: relayIdentity.id }]
     containers: [
       {
         name: 'relay'

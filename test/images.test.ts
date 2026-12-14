@@ -25,9 +25,9 @@ test("missingImageMessage names both ways to get the image", () => {
 });
 
 test("buildkitMirror: the copy in the registry has the digest of Docker Hub, and the broker falls back to Docker Hub", () => {
-  const mirror = buildkitMirror("sandreg");
-  expect(mirror.tagged).toBe("sandreg.azurecr.io/moby/buildkit:v0.35.2-rootless");
-  expect(mirror.pinned).toBe(`sandreg.azurecr.io/moby/buildkit@${BUILDKIT_DIGEST}`);
+  const mirror = buildkitMirror("ghcr.io/nquandt");
+  expect(mirror.tagged).toBe("ghcr.io/nquandt/moby/buildkit:v0.35.2-rootless");
+  expect(mirror.pinned).toBe(`ghcr.io/nquandt/moby/buildkit@${BUILDKIT_DIGEST}`);
   expect(mirror.source).toBe(`docker.io/${BUILDKIT_IMAGE}`);
   expect(builderImages(mirror.pinned)).toEqual([mirror.pinned, BUILDKIT_IMAGE]);
 });
