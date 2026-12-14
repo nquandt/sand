@@ -160,6 +160,9 @@ let vfsLoaded = false;
 /** The longest time for the last sync, with the start of Litestream. */
 const LAST_SYNC_SECONDS = 20;
 
+/** The most starts of "litestream replicate" after an end by a signal from outside (see `replicate`). */
+const RESTARTS_AT_MOST = 3;
+
 /** The control socket of Litestream, next to the database (a Unix socket path has at most 107 characters). */
 const socketPath = (path: string) => join(dirname(path), "litestream.sock");
 
@@ -236,14 +239,50 @@ export class LitestreamReplica implements Replica<Database> {
     if (code !== 0) throw new Error(`"litestream restore" failed with the exit code ${code}`);
   }
 
+  /**
+   * The replicate process. A platform that stops the container can send SIGTERM to each process in it, not only to the
+   * main process (Azure Container Apps does: Litestream logs "signal received" before the service starts its stop).
+   * Litestream then ends with the exit code 0 (or by the signal, if it came before Litestream set its handler), before
+   * the write gate and the last sync. Thus such an end that this process did not ask for starts Litestream again (at
+   * most `RESTARTS_AT_MOST` times): the replication continues, the last sync has a process to sync, and the end is not
+   * a reason to give up the writer role. A different end (an exit code that is not 0, SIGKILL) is a failure: `exited`
+   * resolves.
+   */
   replicate(path: string): Replication {
     const config = join(dirname(path), "litestream.yml");
-    const child = Bun.spawn([this.bin, "replicate", "-config", config], { stdout: "inherit", stderr: "inherit" });
+    const spawn = () => Bun.spawn([this.bin, "replicate", "-config", config], { stdout: "inherit", stderr: "inherit" });
+    let child = spawn();
+    /** This process stops Litestream (`stop` or `kill`): an end now is not started again. */
+    let stopping = false;
     let ended = false;
-    void child.exited.then(() => (ended = true));
+    let restarts = 0;
+    let finish!: (code: number) => void;
+    const exited = new Promise<number>((resolve) => (finish = resolve));
+    const watch = (current: typeof child) => {
+      void current.exited.then((code) => {
+        // Exit code 0: Litestream had its signal handler. SIGTERM or SIGINT as the end: the signal came before it.
+        const signalled = code === 0 || current.signalCode === "SIGTERM" || current.signalCode === "SIGINT";
+        if (signalled && !stopping && restarts < RESTARTS_AT_MOST) {
+          restarts++;
+          console.log(
+            `handoff: "litestream replicate" ended (${current.signalCode ?? `exit code ${code}`}), and this process did not stop it ` +
+              "(a signal from outside: the platform stops the container); it starts again for the last sync",
+          );
+          child = spawn();
+          watch(child);
+          return;
+        }
+        ended = true;
+        finish(code);
+      });
+    };
+    watch(child);
     return {
-      exited: child.exited,
-      kill: () => child.kill("SIGKILL"),
+      exited,
+      kill: () => {
+        stopping = true;
+        child.kill("SIGKILL");
+      },
       stop: async () => {
         // The last sync is "litestream sync -wait", not the sync of SIGTERM: Litestream 0.5.18 opens the database at its
         // first check (1 s after the start), and a SIGTERM before that ends it with no sync and the exit code 0. The
@@ -254,12 +293,14 @@ export class LitestreamReplica implements Replica<Database> {
           synced = await this.lastSync(path, () => ended);
         } catch (error) {
           // Litestream also stops after a failed last sync; its exit code is not a proof (it can be 0).
+          stopping = true;
           child.kill("SIGTERM");
-          const code = await child.exited;
+          const code = await exited;
           throw new Error(`${error instanceof Error ? error.message : String(error)} ("litestream replicate" then stopped with the exit code ${code})`);
         }
+        stopping = true;
         child.kill("SIGTERM");
-        const code = await child.exited;
+        const code = await exited;
         if (code !== 0) throw new Error(`"litestream replicate" stopped with the exit code ${code}`);
         console.log(`handoff: the blob store has the local position (txid ${synced.txid}, in the blob store ${synced.replicated})`);
       },
