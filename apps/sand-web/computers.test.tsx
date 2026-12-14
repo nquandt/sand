@@ -30,6 +30,13 @@ describe("Settings computers", () => {
     expect(html).toContain('aria-label="Revoke laptop"');
   });
 
+  test("an agent of another release: the list says to run sand update", () => {
+    const html = render({ available: true, computers: [{ ...computer("cmp_00000000000000000003", "old", true, "2026-01-01T11:59:30.000Z"), version: "0.33.0", outdated: true }] });
+    expect(html).toContain("Run sand update");
+    expect(html).toContain("sand host enable&quot;, on old");
+    expect(html).not.toContain(">Online<");
+  });
+
   test("with no computer, it tells the CLI command", () => {
     expect(render({ available: true, computers: [] })).toContain("sand host enable");
   });

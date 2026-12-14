@@ -4,7 +4,8 @@
 // - A sandbox with a chat: the prompt goes to that chat. A prompt for a stopped cloud sandbox starts it.
 // - A sandbox with a link and no chat: POST /v1/sessions with `sandboxId` and `startBridge`.
 // - Where "New Docker sandbox on <computer>" (docs/host-agent.md, section 7): POST /v1/sessions with
-//   `sandbox.new.computer`; the local agent of the computer makes the sandbox. Only online computers show.
+//   `sandbox.new.computer` and the repositories; the local agent of the computer makes the sandbox and clones them.
+//   Only online computers of the same release show.
 // Preview.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -41,7 +42,8 @@ export function NewSessionPage() {
   const repos = repoList?.repositories ?? null;
   const harnesses = useAsync(() => api.listHarnesses(), []);
   const computerList = useAsync(() => api.listComputers().catch(() => null), []);
-  const computers = (computerList?.computers ?? []).filter((c) => c.online);
+  // An agent of another release cannot make a sandbox: Settings → Computers says "run sand update".
+  const computers = (computerList?.computers ?? []).filter((c) => c.online && !c.outdated);
   const account = useAsync(() => api.getAccount(), []);
   const { sandbox: preset } = useSearch({ from: "/new" });
   const [where, setWhere] = useState<string | null>(preset ?? null);
@@ -68,6 +70,8 @@ export function NewSessionPage() {
   const computer = chosen?.startsWith(ON) ? computers.find((c) => `${ON}${c.id}` === chosen) ?? null : null;
   const sandbox = chosen && chosen !== NEW && !computer ? sandboxes.find((s) => s.id === chosen) ?? null : null;
   const isNew = chosen === NEW && cloud !== null;
+  /** A new sandbox (in the cloud or on a computer): it takes repositories. */
+  const makes = isNew || computer !== null;
   const fixedAgent = sandbox !== null && sandbox.chatSessionId !== null;
   const activeChatId = sandbox?.chatSessionId ?? null;
   const chatApproval = useAsync(async () => {
@@ -95,12 +99,12 @@ export function NewSessionPage() {
   const model = (wanted && available.some((m) => m.id === wanted) ? wanted : modelList?.default) ?? undefined;
   const noModel = !fixedAgent && modelList !== undefined && modelList !== null && available.length === 0;
   const listed = useMemo(() => repos ?? [], [repos]);
-  const reposOk = !isNew || reposReady(selRepos, listed, checks);
+  const reposOk = !makes || reposReady(selRepos, listed, checks);
   const ready = !busy && !noModel && reposOk && prompt.trim() !== "" && (isNew || computer !== null || (sandbox !== null && usable(sandbox))) && (!fixedAgent || existingApproval?.mode !== undefined);
 
   // A typed key or URL (also an Azure DevOps address) is accepted when the control plane says that it is reachable.
   useEffect(() => {
-    if (!isNew || repoList === undefined) return;
+    if (!makes || repoList === undefined) return;
     for (const key of selRepos) {
       if (!needsCheck(key, listed) || checks[key]) continue;
       setChecks((current) => ({ ...current, [key]: { state: "checking" } }));
@@ -109,7 +113,7 @@ export function NewSessionPage() {
         (failure) => setChecks((current) => ({ ...current, [key]: { state: "bad", message: failure instanceof Error ? failure.message : String(failure) } })),
       );
     }
-  }, [isNew, repoList, selRepos, listed, checks]);
+  }, [makes, repoList, selRepos, listed, checks]);
 
   useEffect(() => ref.current?.focus(), []);
   useLayoutEffect(() => {
@@ -140,7 +144,7 @@ export function NewSessionPage() {
       }
       if (computer) {
         const { id } = await api.createSession({
-          newSandbox: true, computerId: computer.id, backendId: "docker", harness, repos: [],
+          newSandbox: true, computerId: computer.id, backendId: "docker", harness, repos: selRepos, repositoryBindings: repoBindings(selRepos, refs),
           environment: "", prompt: text, approvalMode, ...(model ? { model } : {}),
         });
         return open(id);
@@ -207,7 +211,7 @@ export function NewSessionPage() {
         <div className="w-full max-w-[720px]">
           <h1 className="mb-4 text-center text-xl font-semibold tracking-tight">What must the agent do?</h1>
           <form className="rounded-xl border border-input bg-card shadow-sm focus-within:border-ring" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-            {isNew && (
+            {makes && (
               <RepositoryPicker
                 className="mx-2.5 mt-2.5"
                 label="Repositories"
@@ -217,7 +221,7 @@ export function NewSessionPage() {
                 loading={repoList === undefined}
               />
             )}
-            {isNew && selRepos.length > 0 && (
+            {makes && selRepos.length > 0 && (
               <ul aria-label="Refs of the repositories" className="mx-2.5 mt-1.5 flex flex-col gap-1">
                 {selRepos.map((key) => {
                   const check = needsCheck(key, listed) ? checks[key] : undefined;
@@ -287,7 +291,7 @@ export function NewSessionPage() {
           <div className="mt-2 min-h-[1.25rem] px-1 text-[12px] text-muted-foreground" aria-live="polite">
             {busy ? (isNew ? "Making the chat…" : "Starting…") : hint}
           </div>
-          {isNew && repoList?.login === "missing" && <p className="px-1 text-[12px] text-muted-foreground">Sign in to GitHub under Settings to clone a repository into the new sandbox.</p>}
+          {makes && repoList?.login === "missing" && <p className="px-1 text-[12px] text-muted-foreground">Sign in to GitHub under Settings to clone a repository into the new sandbox.</p>}
           {!fixedAgent && !signedIn && <p className="px-1 text-[12px] text-warn">You are not signed in to this harness. Sign in under Settings.</p>}
           {existingApproval?.error && <p role="alert" className="px-1 text-[13px] text-danger">{existingApproval.error}</p>}
           {noModel && (

@@ -39,9 +39,14 @@ export function ComputersContent({ list, error, now, busyId, onRevoke }: Compute
                 <div className="truncate text-[11px] text-muted-foreground">
                   {PLATFORMS[c.platform]} · sand {c.version}
                   {c.online ? " · Docker online" : c.lastSeenAt ? ` · last seen ${relTime(Date.parse(c.lastSeenAt), now)} ago` : " · not seen yet"}
+                  {c.outdated && ` · another release than this control plane: run "sand update", then "sand host enable", on ${c.name}`}
                 </div>
               </div>
-              <Badge tone={c.online ? "ok" : "outline"}>{c.online ? "Online" : "Offline"}</Badge>
+              {c.outdated ? (
+                <Badge tone="outline" title={`Run "sand update", then "sand host enable", on ${c.name}`}>Run sand update</Badge>
+              ) : (
+                <Badge tone={c.online ? "ok" : "outline"}>{c.online ? "Online" : "Offline"}</Badge>
+              )}
               <Button variant="ghost" size="sm" disabled={busyId === c.id} onClick={() => onRevoke(c.id, c.name)} aria-label={`Revoke ${c.name}`}>
                 Revoke
               </Button>

@@ -135,6 +135,8 @@ export interface Computer {
   createdAt: string;
   /** Why the computer is offline. */
   detail?: string;
+  /** The agent has another release than the control plane: run `sand update`, then `sand host enable`, there. */
+  outdated?: boolean;
 }
 
 export interface SessionSummary {
@@ -309,7 +311,7 @@ export interface NewSessionInput {
   sandboxName?: string;
   /**
    * With `newSandbox`: make a Docker sandbox on this computer of the local agent (docs/host-agent.md), not a cloud
-   * sandbox. `backendId` is then "docker", and `repos` must be empty.
+   * sandbox. `backendId` is then "docker". The agent clones `repos` as for a cloud sandbox.
    */
   computerId?: string;
   repos: string[];
