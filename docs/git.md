@@ -153,19 +153,39 @@ gateway (Switchboard: `github__*`, `ado__*`) or of a relay. The relay reads each
 batch) and answers a refused call itself with an MCP tool error whose text starts with `sand: <tool> is refused`
 (the call does not leave Sand; audit `mcp.refused` with the tool):
 
-- `pullRequest: "none"`: each tool that creates or updates a pull request (`create_pull_request`,
-  `update_pull_request`, `*_pr`, `ready_for_review`, by the name after the gateway prefix `<upstream>__`).
-- `pullRequest: "draft"`: a create needs `"draft": true` (or `"isDraft": true`); an update with `draft: false` and
-  `ready_for_review` are refused.
-- Any `pullRequest`: a merge or a completion of a pull request (`merge_pull_request`, `complete_*`) is refused.
+Sand sorts each tool by the name after the gateway prefix `<upstream>__` (`pullRequestTool` in
+`src/control/session-policy.ts`). The list has the pull-request tools of the GitHub remote MCP server and of the Azure
+DevOps MCP server (the sidecar `@azure-devops/mcp` 2.11.1 and the remote server):
+
+| Kind | Tools |
+| --- | --- |
+| Read | `pull_request_read`, `list_pull_requests`, `search_pull_requests`, `repo_pull_request`, `repo_pull_request_org`, `repo_pull_request_thread`; also an unknown pull-request name that starts with `get_`, `list_`, `search_` or `read_` |
+| Review | `pull_request_review_write`, `add_comment_to_pending_review`, `add_reply_to_pull_request_comment`, `request_copilot_review`, `repo_pull_request_thread_write`; `repo_pull_request_write` with `action` `update_reviewers` or `vote` |
+| Create | `create_pull_request` (draft key `draft`), `repo_create_pull_request` (`isDraft`), `repo_pull_request_write` with `action: "create"` (`isDraft`) |
+| Update | `update_pull_request` (`draft`), `update_pull_request_branch`, `repo_update_pull_request` (`isDraft`), `repo_pull_request_write` with `action: "update"` (`isDraft`) |
+| Merge | `merge_pull_request`; `repo_pull_request_write` or `repo_update_pull_request` with `autoComplete: true` |
+| Delegate | `create_pull_request_with_copilot`, `assign_copilot_to_issue`, `assign_copilot_to_issue_with_intent`: Copilot opens the pull request, so Sand cannot see or set its draft flag |
+| Write | Each other tool whose name has `pull_request`, `pullrequest`, `pr` or `ready_for_review` as a word: a merge word (`merge`, `complete`, `auto_complete`) makes it Merge, `create` Create, `update` Update, `ready_for_review` Ready, else Write. `repo_pull_request_write` with no known `action` is Write too |
+
+The policy:
+
+- `pullRequest: "none"`: Create, Update, Ready, Delegate and Write are refused.
+- `pullRequest: "draft"`: a Create needs the draft key of the tool set to `true` (`"draft": true` for GitHub,
+  `"isDraft": true` for Azure DevOps; the key of the other host does not count, because the server ignores it). An
+  Update that sets the draft key to `false`, and Ready, are refused. Delegate and Write are refused: Sand cannot keep
+  their pull request a draft, so it refuses them.
+- `pullRequest: "open"`: only Merge is refused.
+- Any `pullRequest`: Merge is refused, also auto-complete.
+- Read and Review are allowed with each policy: they do not open, change or merge a pull request.
 - `git` not `push-branch`: the tools that write content around the Git proxy (`push_files`,
-  `create_or_update_file`, `delete_file`, `create_branch`) are refused; with `push-branch` their `branch` must be
-  under the prefix.
+  `create_or_update_file`, `delete_file`, `create_branch`, `repo_create_branch`, `repo_file_write`) are refused; with
+  `push-branch` their `branch` (or `branchName`) must be under the prefix.
 
 A relay call of such a sandbox with a `content-encoding` (a compressed body, which Sand cannot read) gets 415.
 Each relayed call of a sandbox with a policy also carries `x-sand-policy: <the policy as JSON>`, so that a gateway can
-apply the same rules to tools that Sand does not know. A tool with another name is not checked by Sand: the caller
-(Agent Plane) gives a persona with `pullRequest: "none"` no pull-request MCP server.
+apply the same rules to tools that Sand does not know. A tool whose name does not say pull request is not checked by
+Sand (for example `wit_work_item_link_write`, which links a work item to a pull request): the caller (Agent Plane)
+gives a persona with `pullRequest: "none"` no pull-request MCP server.
 
 ## Who the Git host sees
 
