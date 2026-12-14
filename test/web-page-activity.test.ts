@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { HttpApi } from "@sand/client-core/http.ts";
 import { IDLE_MS, PageActivity, startPoll, type ActivityGate, type PageEnvironment } from "@sand/client-core/page-activity.ts";
+import { Changes } from "./changes.ts";
 
 /** A page with a clock and timers that the test moves. */
 class FakePage implements PageEnvironment {
@@ -13,6 +14,11 @@ class FakePage implements PageEnvironment {
   private listeners = new Map<string, Set<() => void>>();
   private timers = new Map<number, { at: number; run: () => void }>();
   private nextTimer = 1;
+
+  constructor(private readonly changes?: Changes) {}
+
+  /** The timers that wait. */
+  get pending() { return this.timers.size; }
 
   hidden() { return this.isHidden; }
   on(type: string, listener: () => void) {
@@ -25,6 +31,7 @@ class FakePage implements PageEnvironment {
   setTimer(run: () => void, ms: number) {
     const id = this.nextTimer++;
     this.timers.set(id, { at: this.clock + ms, run });
+    this.changes?.bump();
     return id;
   }
   clearTimer(timer: unknown) { this.timers.delete(timer as number); }
@@ -45,21 +52,17 @@ class FakePage implements PageEnvironment {
 }
 
 /** A gate that the test opens and closes. */
-function manualGate(open = true): ActivityGate & { set(open: boolean): void } {
+function manualGate(open = true, changes?: Changes): ActivityGate & { set(open: boolean): void } {
   const listeners = new Set<() => void>();
   return {
     active: () => open,
-    subscribe: (l) => { listeners.add(l); return () => void listeners.delete(l); },
+    subscribe: (l) => {
+      listeners.add(l);
+      changes?.bump();
+      return () => void (listeners.delete(l), changes?.bump());
+    },
     set(next) { if (next === open) return; open = next; for (const l of [...listeners]) l(); },
   };
-}
-
-async function until(check: () => boolean, what: string, ms = 2000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(2);
-  }
 }
 
 describe("PageActivity", () => {
@@ -104,38 +107,49 @@ describe("PageActivity", () => {
 
 describe("startPoll", () => {
   test("polls only while the gate is open, and loads at once when it opens", async () => {
+    const changes = new Changes();
+    const page = new FakePage(changes);
     const gate = manualGate(true);
     let runs = 0;
-    const stop = startPoll(gate, async () => { runs++; }, () => 20);
-    await until(() => runs >= 2, "two polls while open");
+    const stop = startPoll(gate, async () => { runs++; }, () => 20, page);
+    // The first load runs at once; after its end the poll sets the timer for the next one.
+    await changes.when(() => page.pending === 1);
+    expect(runs).toBe(1);
+    page.advance(20);
+    await changes.when(() => page.pending === 1);
+    expect(runs).toBe(2);
     gate.set(false);
-    const closedAt = runs;
-    await Bun.sleep(80);
-    expect(runs).toBe(closedAt);
+    expect(page.pending).toBe(0);
+    page.advance(80);
+    expect(runs).toBe(2);
     gate.set(true);
-    // At once: well before the 20 ms of the poll.
-    await until(() => runs === closedAt + 1, "a load at once when open again", 15);
+    // At once: no time passes.
+    expect(runs).toBe(3);
+    await changes.when(() => page.pending === 1);
     stop();
-    const stoppedAt = runs;
-    await Bun.sleep(60);
-    expect(runs).toBe(stoppedAt);
+    expect(page.pending).toBe(0);
+    page.advance(60);
+    expect(runs).toBe(3);
   });
 
-  test("a closed gate at the start waits for the first load", async () => {
+  test("a closed gate at the start waits for the first load", () => {
+    const page = new FakePage();
     const gate = manualGate(false);
     let runs = 0;
-    const stop = startPoll(gate, async () => { runs++; }, () => 1000);
-    await Bun.sleep(30);
+    const stop = startPoll(gate, async () => { runs++; }, () => 1000, page);
+    page.advance(30);
     expect(runs).toBe(0);
+    expect(page.pending).toBe(0);
     gate.set(true);
-    await until(() => runs === 1, "the first load");
+    expect(runs).toBe(1);
     stop();
   });
 });
 
 describe("HttpApi streams follow the gate", () => {
   test("out of use closes the session stream; in use again connects at once with Last-Event-ID", async () => {
-    const gate = manualGate(true);
+    const changes = new Changes();
+    const gate = manualGate(true, changes);
     const connects: (string | null)[] = [];
     let open = 0;
     const encoder = new TextEncoder();
@@ -150,28 +164,29 @@ describe("HttpApi streams follow the gate", () => {
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             open++;
+            changes.bump();
             controller.enqueue(encoder.encode(`id: ${7 + connects.length}\nevent: status\ndata: {"status":"idle","attention":"none","statusVersion":1}\n\n`));
-            signal.addEventListener("abort", () => { open--; try { controller.error(new DOMException("aborted", "AbortError")); } catch { /* closed */ } });
+            signal.addEventListener("abort", () => { open--; changes.bump(); try { controller.error(new DOMException("aborted", "AbortError")); } catch { /* closed */ } });
           },
-          cancel() { open--; },
+          cancel() { open--; changes.bump(); },
         });
         return new Response(body, { headers: { "content-type": "text/event-stream" } });
       },
     });
     const stop = api.subscribe("s1", 7, () => {});
-    await until(() => connects.length === 1 && open === 1, "the first connect");
+    await changes.when(() => connects.length === 1 && open === 1);
     expect(connects[0]).toBe("7");
 
     gate.set(false);
-    await until(() => open === 0, "the stream closes when the page is out of use");
-    await Bun.sleep(30);
+    // The stream closes. The gate is closed: the stream loop waits for it (`whenActive`), with no timer.
+    await changes.when(() => open === 0);
     expect(connects.length).toBe(1);
 
     gate.set(true);
-    // At once, not after the retry wait of 5 s.
-    await until(() => connects.length === 2 && open === 1, "a new connect when the page is in use", 500);
+    // At once, not after the retry wait of 5 s (a wait of 5 s ends the test at its timeout).
+    await changes.when(() => connects.length === 2 && open === 1);
     expect(connects[1]).toBe("7");
     stop();
-    await until(() => open === 0, "the stream closes on stop");
+    await changes.when(() => open === 0);
   });
 });

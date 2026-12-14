@@ -5,6 +5,7 @@
  * adapter events of each prompt. The script can play a recorded fixture.
  */
 import type { AdapterEvent, BridgeDown, BridgeUp } from "../src/contract/session.ts";
+import { Changes } from "./changes.ts";
 
 export type Fetch = (request: Request) => Promise<Response>;
 
@@ -79,6 +80,8 @@ export class FakeBridge {
   parkStopEvents: AdapterEvent[] = [];
   /** True: `shutdown` stops the bridge after the result, as sand-bridge does. */
   stopOnShutdown = false;
+  /** Bumped at each command that arrives or is done, and after each POST. A test may share one with its rig. */
+  changes = new Changes();
   private abort: AbortController | undefined;
   private welcome: Promise<void> | undefined;
   private reading: Promise<void> | undefined;
@@ -97,6 +100,7 @@ export class FakeBridge {
     const next = new FakeBridge(fetch, old.sessionId, token, old.script, old.capabilities);
     next.processNumber = old.processNumber;
     next.manual = old.manual;
+    next.changes = old.changes;
     next.spool = old.spool.map((entry) => ({ ...entry }));
     next.bridgeSeq = old.bridgeSeq;
     next.acked = old.acked;
@@ -126,6 +130,7 @@ export class FakeBridge {
       if (message.type === "superseded") {
         this.superseded = true;
         this.disconnect();
+        this.changes.bump();
       } else if (message.type === "welcome") {
         this.acked = Math.max(this.acked, message.ackedBridgeSeq);
         this.spool = this.spool.filter((entry) => entry.bridgeSeq > this.acked);
@@ -158,6 +163,7 @@ export class FakeBridge {
   }
 
   private notify(when: "received" | "handled", message: BridgeDown): void {
+    this.changes.bump();
     for (const watcher of this.watchers.filter((entry) => entry.when === when && entry.match(message))) {
       this.watchers.splice(this.watchers.indexOf(watcher), 1);
       watcher.wake();
@@ -183,13 +189,12 @@ export class FakeBridge {
     this.abort?.abort();
   }
 
-  /** Wait until the commands that arrived until now are done. */
+  /** Wait until the commands that arrived until now are done. A command still on its way is not waited for. */
   async idle(): Promise<void> {
     let last: Promise<unknown>;
     do {
       last = this.work;
       await last;
-      await Bun.sleep(5);
     } while (last !== this.work);
   }
 
@@ -199,7 +204,11 @@ export class FakeBridge {
   }
 
   async post(messages: BridgeUp[]): Promise<void> {
-    if (this.offline) return;
+    if (this.offline) {
+      // The events stay in the spool.
+      this.changes.bump();
+      return;
+    }
     const response = await this.fetch(
       new Request(this.path("events"), {
         method: "POST",
@@ -209,6 +218,7 @@ export class FakeBridge {
     );
     if (response.status !== 200) throw new Error(`the POST of events failed: ${response.status} ${await response.text()}`);
     this.ackTo(((await response.json()) as { ackedBridgeSeq: number }).ackedBridgeSeq);
+    this.changes.bump();
   }
 
   /** Send durable events: each gets the next `bridgeSeq` and goes into the spool first. */

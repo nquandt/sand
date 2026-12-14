@@ -12,6 +12,7 @@ import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import type { SessionStore as ServerSessions } from "../src/control/sessions/store.ts";
 import { SqliteStore } from "../src/control/store.ts";
 import { HttpApi } from "@sand/client-core/http.ts";
+import { Changes } from "./changes.ts";
 import { FakeBridge } from "./fake-bridge.ts";
 import { FakeLink } from "./fake-link.ts";
 
@@ -53,14 +54,6 @@ beforeAll(async () => {
       .sign(privateKey);
 });
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await Bun.sleep(5);
-  }
-}
-
 describe("sand chat: the terminal client", () => {
   let store: SqliteStore;
   let sessions: ServerSessions;
@@ -75,6 +68,8 @@ describe("sand chat: the terminal client", () => {
   let loseNextPromptAnswer: boolean;
   const stops: (() => void)[] = [];
   const bridges: FakeBridge[] = [];
+  /** Each text that the client writes. The waits of a test look at the text again after each one. */
+  let changes: Changes;
 
   const transport = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -115,6 +110,7 @@ describe("sand chat: the terminal client", () => {
   }
 
   beforeEach(async () => {
+    changes = new Changes();
     open = [];
     sent = [];
     loseNextPromptAnswer = false;
@@ -147,7 +143,7 @@ describe("sand chat: the terminal client", () => {
   function terminal(api: HttpApi, id: string) {
     let text = "";
     const lines = new Lines();
-    const exit = chatClient(api, id, { write: (t) => { text += t; }, lines });
+    const exit = chatClient(api, id, { write: (t) => { text += t; changes.bump(); }, lines });
     return { lines, exit, out: () => text };
   }
 
@@ -155,9 +151,9 @@ describe("sand chat: the terminal client", () => {
     const api = client();
     const id = await withBridge(api);
     const t = terminal(api, id);
-    await until(() => t.out().includes("Type /help"), "the start of the client");
+    await changes.when(() => t.out().includes("Type /help"));
     t.lines.type("list the files");
-    await until(() => t.out().includes("done: list the files") && t.out().trimEnd().endsWith("-- idle (review)"), "the end of the turn");
+    await changes.when(() => t.out().includes("done: list the files") && t.out().trimEnd().endsWith("-- idle (review)"));
     expect(t.out()).toContain("> list the files");
 
     const web = await client().getSession(id);
@@ -173,8 +169,8 @@ describe("sand chat: the terminal client", () => {
     let text = "";
     const lines = new Lines();
     let interrupt = () => {};
-    const exit = chatClient(api, id, { write: (t) => { text += t; }, lines, onInterrupt: (h) => (interrupt = h), close: () => lines.end() });
-    await until(() => text.includes("Type a prompt and press Enter."), "the hint");
+    const exit = chatClient(api, id, { write: (t) => { text += t; changes.bump(); }, lines, onInterrupt: (h) => (interrupt = h), close: () => lines.end() });
+    await changes.when(() => text.includes("Type a prompt and press Enter."));
     expect(text.split("Type a prompt and press Enter.").length).toBe(2);
     interrupt(); // idle: exits
     expect(await exit).toBe(0);
@@ -195,12 +191,12 @@ describe("sand chat: the terminal client", () => {
     });
     const t = terminal(api, id);
     t.lines.type("clean");
-    await until(() => t.out().includes("? Run rm -rf build?"), "the request");
+    await changes.when(() => t.out().includes("? Run rm -rf build?"));
     expect(t.out()).toContain("[bash] running: rm -rf build");
     expect(t.out()).toContain("/allow, /always, or /deny");
 
     t.lines.type("/allow");
-    await until(() => t.out().includes("[bash] completed"), "the end of the tool call");
+    await changes.when(() => t.out().includes("[bash] completed"));
     expect(t.out()).toContain("(request allowed)");
     t.lines.end();
     expect(await t.exit).toBe(0);
@@ -211,13 +207,14 @@ describe("sand chat: the terminal client", () => {
     const id = await withBridge(api);
     const t = terminal(api, id);
     t.lines.type("//compact");
-    await until(() => t.out().includes("done: /compact"), "the slash text at the agent");
+    // The turn ends first: else /queue shows the prompt that still runs.
+    await changes.when(() => t.out().includes("done: /compact") && t.out().trimEnd().endsWith("-- idle (review)"));
     t.lines.type("/nothing");
-    await until(() => t.out().includes('error: no command "/nothing"'), "the error");
+    await changes.when(() => t.out().includes('error: no command "/nothing"'));
     t.lines.type("/queue");
-    await until(() => t.out().includes("No prompt waits."), "the queue");
+    await changes.when(() => t.out().includes("No prompt waits."));
     t.lines.type("/help");
-    await until(() => t.out().includes("/interrupt"), "the help");
+    await changes.when(() => t.out().includes("/interrupt"));
     t.lines.end();
     expect(await t.exit).toBe(0);
   });
