@@ -194,9 +194,9 @@ run opened pull request X" and does not read the text of the agent.
 
 **Where Sand sees it.** The agent opens a pull request with an MCP tool through `/relay/<name>` (a gateway or a
 service relay; above). The answer of the Git host comes back through the control plane. The control plane reads the
-answer only for a `tools/call` (also in a batch) whose tool name, after the gateway prefix `<upstream>__`, creates a
-pull request (`create_pull_request`, `create_pr`, `repo_create_pull_request`) or updates one (`update_pull_request`,
-`update_pr`, `repo_update_pull_request`). It reads a JSON answer and an event stream (`text/event-stream`), at most
+answer only for a `tools/call` (also in a batch) whose tool is a Create or an Update in the list of the policy (above:
+`pullRequestTool`), for example `create_pull_request`, `update_pull_request`, and `repo_pull_request_write` with
+`action` `create` or `update`. It reads a JSON answer and an event stream (`text/event-stream`), at most
 4 MiB (`OBSERVE_LIMIT`). The bytes go to the sandbox unchanged. Code: `src/control/pull-requests.ts`, called from the
 relay in `src/control/service.ts`.
 
@@ -211,8 +211,9 @@ The result is `structuredContent`, or the first text part that is a JSON object.
   which the host accepted, and only when its `owner` and `repo` are the repository of the address. Else they are null.
 - Azure DevOps: `pullRequestId`, and the repository from `repository.webUrl`, or from the organization of
   `repository.url` (or `url`) with `repository.project.name` and `repository.name`. An answer that gives only the
-  name of the repository (and maybe the project) counts when exactly one Azure DevOps repository of the session has
-  that name: in `policy.repositories`, `repos` or `usedRepos`. `sourceRefName`, `targetRefName` and `isDraft` come
+  name of the repository and of the project (`@azure-devops/mcp` 2.11.1 gives `repository` and `project` as names)
+  counts when exactly one Azure DevOps repository of the session has
+  that name (and that project): in `policy.repositories`, `repos` or `usedRepos`. `sourceRefName`, `targetRefName` and `isDraft` come
   from the answer. The address is `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>`.
 
 Sand never takes the number, the address or the repository from the arguments or the text of the agent. A result that
@@ -257,8 +258,8 @@ show <id>` shows one line for each, and `--json` gives the session with `pullReq
   the sandbox), and a call to an MCP server that the sandbox reaches directly, not through `/relay/<name>`.
 - A pull request that `git push` opens with push options or a server hook: the Git proxy sees the push, not a pull
   request.
-- A tool with another name (for example the Azure DevOps tool `repo_pull_request_write`), an answer with no JSON
-  object, an answer larger than 4 MiB before the result, and a compressed request body.
+- A tool that is not a Create or an Update in the list of the policy (for example the Copilot tools that open a
+  pull request, and an auto-complete update), an answer with no JSON object, an answer larger than 4 MiB before the result, and a compressed request body.
 - A merge, a close or a change of the state. The row keeps no state.
 
 ## Who the Git host sees

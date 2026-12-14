@@ -75,6 +75,36 @@ describe("the calls of a request body", () => {
   });
 });
 
+describe("the calls: the same list as the policy (pullRequestTool)", () => {
+  test("repo_pull_request_write of @azure-devops/mcp 2.11.1: create and update by action; reviewers, votes and auto-complete are not recorded", () => {
+    const calls = pullRequestCalls(encode([
+      toolCall("ado__repo_pull_request_write", { action: "create", isDraft: true }, 1),
+      toolCall("ado__repo_pull_request_write", { action: "update", pullRequestId: 4, title: "x" }, 2),
+      toolCall("ado__repo_pull_request_write", { action: "vote", pullRequestId: 4, vote: "Approved" }, 3),
+      toolCall("ado__repo_pull_request_write", { action: "update_reviewers", pullRequestId: 4 }, 4),
+      toolCall("ado__repo_pull_request_write", { action: "update", pullRequestId: 4, autoComplete: true }, 5),
+      toolCall("github__create_pull_request_with_copilot", { owner: "o", repo: "r" }, 6),
+      toolCall("github__pull_request_review_write", { method: "create" }, 7),
+    ]));
+    expect([...calls.entries()].map(([key, call]) => [key, call.kind])).toEqual([["1", "create"], ["2", "update"]]);
+  });
+
+  test("the create answer of repo_pull_request_write (2.11.1): repository and project as names; the project picks the repository", () => {
+    const ado: PullRequestCall = { tool: "ado__repo_pull_request_write", kind: "create", args: { action: "create" } };
+    // The fields of trimPullRequest(pr, true) in dist/tools/repositories.js of @azure-devops/mcp 2.11.1.
+    const answer = textResult({
+      pullRequestId: 12, codeReviewId: 12, repository: "api", status: 1, statusName: "Active",
+      createdBy: { displayName: "Agent", uniqueName: "agent@example.test" }, creationDate: "2026-12-14T10:00:00Z", closedDate: null,
+      title: "Fix", description: "", isDraft: true, sourceRefName: "refs/heads/agent/y", targetRefName: "refs/heads/main", project: "Shop",
+    });
+    expect(pullRequestOfResult(ado, answer, ["dev.azure.com/contoso/Shop/api", "dev.azure.com/contoso/Other/api"])).toEqual({
+      host: "dev.azure.com", repository: "dev.azure.com/contoso/Shop/api", number: 12,
+      url: "https://dev.azure.com/contoso/Shop/_git/api/pullrequest/12", head: "agent/y", base: "main", draft: true,
+    });
+    expect(pullRequestOfResult(ado, answer, ["dev.azure.com/contoso/Other/api"])).toBeNull();
+  });
+});
+
 describe("the pull request of a result", () => {
   test("GitHub: the full answer of the host", () => {
     expect(pullRequestOfResult(create(), textResult(GITHUB_FULL))).toEqual({

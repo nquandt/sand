@@ -3,8 +3,9 @@
  * own: an agent opens a pull request with an MCP tool of a gateway or a service relay (`/relay/<name>`). The relay
  * sends the call, and the answer comes back through the control plane. Here the control plane reads that answer:
  *
- * - `pullRequestCalls`: the `tools/call` messages of the request body that create or update a pull request, by the
- *   name after the gateway prefix (`create_pull_request`, `repo_create_pull_request`, `update_pull_request`, ...).
+ * - `pullRequestCalls`: the `tools/call` messages of the request body that create or update a pull request. The list
+ *   of these tools is the one of the policy (`pullRequestTool` in session-policy.ts): for example
+ *   `create_pull_request`, `update_pull_request`, and `repo_pull_request_write` with `action` `create` or `update`.
  * - `observeAnswer`: a copy of the answer stream (JSON or `text/event-stream`) that finds the JSON-RPC result of each of
  *   those calls, as it passes to the sandbox. The answer goes to the sandbox unchanged.
  * - `pullRequestOfResult`: the pull request in a result that is not an error: the URL and the number come from the
@@ -14,6 +15,7 @@
  *   arguments name the same repository.
  */
 import { repoKey } from "@sand/repo-key";
+import { pullRequestTool } from "./session-policy.ts";
 
 /** A create or an update of a pull request in a request body. */
 export interface PullRequestCall {
@@ -36,20 +38,12 @@ export interface ObservedPullRequest {
 /** The most bytes of an answer that the control plane reads for pull requests. The rest passes unread. */
 export const OBSERVE_LIMIT = 4 * 1024 * 1024;
 
-const CREATE_TOOL = /(^|_)create_(pull_request|pr)(_|$)/;
-const UPDATE_TOOL = /(^|_)update_(pull_request|pr)(_|$)/;
 const MAX_TEXT = 255;
 
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** The key of a JSON-RPC id (a number and a text of the same digits are different ids). */
 const idKey = (id: unknown): string | null => (typeof id === "string" || typeof id === "number" ? JSON.stringify(id) : null);
-
-/** The name of a tool without the prefix of a gateway (`github__create_pull_request` → `create_pull_request`). */
-function bareName(name: string): string {
-  const at = name.lastIndexOf("__");
-  return (at >= 0 ? name.slice(at + 2) : name).toLowerCase();
-}
 
 /**
  * The `tools/call` messages of a request body that create or update a pull request, by the key of their id. A
@@ -69,10 +63,10 @@ export function pullRequestCalls(body: ArrayBuffer | Uint8Array | undefined): Ma
     const key = idKey(message.id);
     const name = message.params.name;
     if (key === null || typeof name !== "string") continue;
-    const bare = bareName(name);
-    const kind = CREATE_TOOL.test(bare) ? "create" : UPDATE_TOOL.test(bare) ? "update" : null;
-    if (!kind) continue;
-    calls.set(key, { tool: name, kind, args: isObject(message.params.arguments) ? message.params.arguments : {} });
+    const args = isObject(message.params.arguments) ? message.params.arguments : {};
+    const kind = pullRequestTool(name, args)?.kind;
+    if (kind !== "create" && kind !== "update") continue;
+    calls.set(key, { tool: name, kind, args });
   }
   return calls;
 }
@@ -158,7 +152,10 @@ function azurePullRequest(answer: Record<string, unknown>, candidates: readonly 
   if (typeof number !== "number" || !Number.isInteger(number) || number < 1) return null;
   const repo = answer.repository;
   const name = typeof repo === "string" ? repo : isObject(repo) && typeof repo.name === "string" ? repo.name : null;
-  const project = isObject(repo) && isObject(repo.project) && typeof repo.project.name === "string" ? repo.project.name : null;
+  // The short answer of `@azure-devops/mcp` 2.11.1 has the names at the top: `repository` and `project`.
+  const project = isObject(repo) && isObject(repo.project) && typeof repo.project.name === "string"
+    ? repo.project.name
+    : typeof answer.project === "string" ? answer.project : null;
   let repository: string | null = null;
   // The full answer: the web address of the repository, or the organization of a REST address and the names.
   if (isObject(repo) && typeof repo.webUrl === "string") repository = repoKey(repo.webUrl);
