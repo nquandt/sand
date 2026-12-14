@@ -47,7 +47,7 @@ import {
 import { isAgentOwner, SERVICE_EVENT_WAIT_MAX_SECONDS, viaOrigin } from "../../contract/service.ts";
 import { Hub, sseResponse, type SessionSignal } from "./hub.ts";
 import { TURN_END } from "./reducer.ts";
-import { PARKED_INTERRUPT, PolicyWideningError, type SessionPark, type SessionStore, type TerminalSandbox } from "./store.ts";
+import { PARKED_INTERRUPT, PolicyWideningError, type PullRequestRecord, type SessionPark, type SessionStore, type TerminalSandbox } from "./store.ts";
 import type { ModelList } from "../../contract/models.ts";
 import { getHarness } from "../../harness/registry.ts";
 import { newSandboxId } from "../../engine/engine.ts";
@@ -1028,12 +1028,14 @@ export class SessionApi {
 
   /**
    * The durable, transcript-free status feed for an authorized service app. E4: `include=requests` (a list, comma
-   * separated or repeated) adds the request rows; an unknown value is ignored, as an older control plane ignores the query.
+   * separated or repeated) adds the request rows; `include=pull_requests` adds the `pull_request.opened` rows (docs/git.md,
+   * "The pull requests of a session"); an unknown value is ignored, as an older control plane ignores the query.
    */
   async serviceEvents(request: Request, url: URL, via: string, until: number | null): Promise<Response> {
     const after = numberParam(url, "after") ?? 0;
     const labels = labelFilter(url);
-    const include = { requests: url.searchParams.getAll("include").flatMap((value) => value.split(",")).some((value) => value.trim() === "requests") };
+    const included = url.searchParams.getAll("include").flatMap((value) => value.split(",")).map((value) => value.trim());
+    const include = { requests: included.includes("requests"), pullRequests: included.includes("pull_requests") };
     const waitSeconds = Math.min(numberParam(url, "wait") ?? SERVICE_EVENT_WAIT_MAX_SECONDS, SERVICE_EVENT_WAIT_MAX_SECONDS);
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
@@ -2613,6 +2615,17 @@ export class SessionApi {
     const { first, sessions } = await this.store.recordGitRead(userId, sandboxId, host, repo);
     for (const id of sessions) await this.changed(id, []);
     return first;
+  }
+
+  /**
+   * The relay saw the Git host create or update a pull request for the chat session `sessionId` of a sandbox
+   * (docs/git.md, "The pull requests of a session"; src/control/pull-requests.ts). The store keeps it; a new one also
+   * writes the feed row `pull_request.opened`. The streams of the session get its new state.
+   */
+  async pullRequestSeen(sessionId: string, sandboxId: string, kind: "create" | "update", pr: PullRequestRecord): Promise<"opened" | "updated" | null> {
+    const result = await this.store.recordPullRequest(sessionId, sandboxId, kind, pr);
+    if (result) await this.changed(sessionId, []);
+    return result;
   }
 
   /**

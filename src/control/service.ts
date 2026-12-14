@@ -42,6 +42,7 @@ import { GitAppError } from "./github-app.ts";
 import { RefusalLog } from "./git-list.ts";
 import { GitAccessStore, outcomeResponse, proxyDecision } from "./git-access.ts";
 import { gitRefusal, mcpRefusal, outsidePrefix, prefixMessage } from "./session-policy.ts";
+import { observeAnswer, pullRequestCalls, pullRequestOfResult } from "./pull-requests.ts";
 import { displayKey, listAccess, type GitRepositories } from "@sand/repo-key/pattern";
 import { ActivityRun, lastLineOf, lifecycleRow, type ActivityWriter, type LifecycleAction, type RunKind, type StepLog } from "./activity.ts";
 import { IdentityError, type UserVerifier, type VerifiedToken } from "./identity.ts";
@@ -2125,10 +2126,43 @@ export class ControlPlane {
         : new HttpError(502, "upstream", "the relayed call failed");
     }
     await audit(answer.status);
-    return new Response(answer.body, {
+    return new Response(this.observedBody(caller, sandboxId, session, service.name, body, policy, answer), {
       status: answer.status,
       statusText: answer.statusText,
       headers: relayResponseHeaders(answer.headers),
+    });
+  }
+
+  /**
+   * The pull requests of a session (docs/git.md, "The pull requests of a session"): when the body of a relayed call has
+   * a `tools/call` that creates or updates a pull request, the answer passes through a reader that records each pull
+   * request that the answer of the Git host names (src/control/pull-requests.ts), for the chat session of the sandbox.
+   * Else the body of the answer, unchanged. A new pull request gets the audit record `pull_request.opened`.
+   */
+  private observedBody(
+    caller: Caller,
+    sandboxId: string,
+    session: Session | null,
+    name: string,
+    body: ArrayBuffer | undefined,
+    policy: SessionPolicy | null,
+    answer: Response,
+  ): ReadableStream<Uint8Array> | null {
+    const sessions = this.sessionApi;
+    if (!answer.body || !session || !sessions || answer.status < 200 || answer.status > 299) return answer.body;
+    const calls = pullRequestCalls(body);
+    if (calls.size === 0) return answer.body;
+    // An Azure DevOps answer that names its repository with no organization: the one repository of the session with that name.
+    const candidates = [...(policy?.repositories ?? []), ...session.repos, ...session.usedRepos];
+    return observeAnswer(answer.body, answer.headers.get("content-type"), calls, async (call, result) => {
+      const found = pullRequestOfResult(call, result, candidates);
+      if (!found) return;
+      const outcome = await sessions.pullRequestSeen(session.id, sandboxId, call.kind, found);
+      if (outcome === "opened") {
+        await this.audit(caller, "pull_request.opened", {
+          sandboxId, sessionId: session.id, service: name, tool: call.tool, host: found.host, repository: found.repository, number: found.number,
+        });
+      }
     });
   }
 
@@ -2175,7 +2209,7 @@ export class ControlPlane {
     url: URL,
     caller: Caller & { kind: "sandbox" },
     entry: SandboxEntry,
-    session: { id: string; labels?: Record<string, string> } | null,
+    session: Session | null,
     gateway: McpGateway,
   ): Promise<Response> {
     const method = request.method.toUpperCase();
@@ -2218,7 +2252,12 @@ export class ControlPlane {
       });
       if (entry.identity && gateway.tokenResources?.length) await this.addAgentTokens(headers, caller, entry, gateway);
     }
-    return this.relayForward(caller, entry.sandboxId, gateway.name, method, rest, target, headers, body);
+    const answer = await this.relayForward(caller, entry.sandboxId, gateway.name, method, rest, target, headers, body);
+    return new Response(this.observedBody(caller, entry.sandboxId, session, gateway.name, body, policy, answer), {
+      status: answer.status,
+      statusText: answer.statusText,
+      headers: answer.headers,
+    });
   }
 
   /**

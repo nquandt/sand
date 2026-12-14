@@ -26,12 +26,21 @@ import type {
   SessionEvent,
   SessionMode,
   SessionPolicy,
+  SessionPullRequest,
   SessionQuestions,
   SessionSource,
   SessionStatus,
 } from "../../contract/session.ts";
-import { policyWidening } from "../../contract/session.ts";
-import { SERVICE_EVENT_PAGE_SIZE, SERVICE_EVENT_RETENTION_DAYS, SERVICE_REQUEST_EVENT_TYPES, type ServiceEvent, type ServiceEventType } from "../../contract/service.ts";
+import { MAX_SESSION_PULL_REQUESTS, policyWidening } from "../../contract/session.ts";
+import {
+  SERVICE_EVENT_PAGE_SIZE,
+  SERVICE_EVENT_RETENTION_DAYS,
+  SERVICE_PULL_REQUEST_EVENT_TYPES,
+  SERVICE_REQUEST_EVENT_TYPES,
+  type ServiceEvent,
+  type ServiceEventPullRequest,
+  type ServiceEventType,
+} from "../../contract/service.ts";
 import { cleanRepoKey, MAX_REPOS, type RepoRef } from "../../contract/repo.ts";
 import { sumUsageEvents, type UsageEventData, type UsageTotals } from "@sand/client-core/usage.ts";
 import type { Db, Tx } from "./db.ts";
@@ -343,12 +352,56 @@ interface ServiceEventRow {
   at: string;
   request_id?: string | null;
   request_kind?: string | null;
+  pull_request?: string | null;
 }
 
-/** E4: what the feed may give besides the status rows. `requests`: the `request.*` and `session.parked` rows. */
+/**
+ * E4: what the feed may give besides the status rows. `requests`: the `request.*` and `session.parked` rows.
+ * `pullRequests`: the `pull_request.opened` rows (docs/git.md, "The pull requests of a session").
+ */
 export interface ServiceEventInclude {
   requests?: boolean;
+  pullRequests?: boolean;
 }
+
+/** A pull request that the relay saw the Git host create or update (src/control/pull-requests.ts). */
+export interface PullRequestRecord {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  head: string | null;
+  base: string | null;
+  draft: boolean | null;
+}
+
+/** A row of `session_pull_requests`. */
+interface PullRequestRow {
+  session_id: string;
+  repository: string;
+  number: number;
+  host: string;
+  sandbox_id: string;
+  url: string;
+  head: string | null;
+  base: string | null;
+  draft: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const toPullRequest = (row: PullRequestRow): SessionPullRequest => ({
+  host: row.host,
+  repository: row.repository,
+  number: num(row.number),
+  url: row.url,
+  head: row.head,
+  base: row.base,
+  draft: row.draft === null || row.draft === undefined ? null : num(row.draft) === 1,
+  sandboxId: row.sandbox_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
 
 /** E4: a request that a projection opened, answered, canceled or escalated: one feed row. */
 interface RequestChange {
@@ -386,6 +439,7 @@ const toSession = (
   policy?: PolicyRow,
   questions?: QuestionsRow,
   park?: ParkRow,
+  pullRequests: PullRequestRow[] = [],
 ): Session => ({
   id: row.id,
   projectId: row.project_id,
@@ -418,6 +472,7 @@ const toSession = (
   policy: toPolicy(policy),
   questions: toQuestions(questions, row),
   parked: park ? { at: park.at, promptId: park.prompt_id } : null,
+  pullRequests: pullRequests.map(toPullRequest),
 });
 
 const toEvent = (row: EventRow): SessionEvent => ({
@@ -570,13 +625,13 @@ export class SessionStore {
        WHERE s.id = ?`,
       userId, id,
     );
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id), (await this.pullRequestsOf([id])).get(id)) : null;
   }
 
   /** The session with no access check. Only for the bridge path, which has its own token check. */
   async sessionById(id: string): Promise<Session | null> {
     const row = await this.db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
-    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id)) : null;
+    return row ? toSession(row, (await this.reposOf([id])).get(id), (await this.labelsOf([id])).get(id), (await this.limitsOf([id])).get(id), (await this.policiesOf([row])).get(id), (await this.questionsOf([id])).get(id), (await this.parksOf([id])).get(id), (await this.pullRequestsOf([id])).get(id)) : null;
   }
 
   /**
@@ -627,6 +682,65 @@ export class SessionStore {
   /** E8a: the park rows of sessions. A session that is not parked is not in the map. */
   private parksOf(ids: string[]): Promise<Map<string, ParkRow>> {
     return this.rowsBySession<ParkRow>("session_parks", ids);
+  }
+
+  /**
+   * The pull-request rows of sessions, the oldest first (docs/git.md, "The pull requests of a session"). At most
+   * MAX_SESSION_PULL_REQUESTS for each session (the store writes no more). A session with none is not in the map.
+   */
+  private async pullRequestsOf(ids: string[]): Promise<Map<string, PullRequestRow[]>> {
+    const out = new Map<string, PullRequestRow[]>();
+    for (let start = 0; start < ids.length; start += 200) {
+      const chunk = ids.slice(start, start + 200);
+      const rows = await this.db.all<PullRequestRow>(
+        `SELECT * FROM session_pull_requests WHERE session_id IN (${chunk.map(() => "?").join(", ")}) ORDER BY created_at, repository, number`,
+        ...chunk,
+      );
+      for (const row of rows) {
+        const list = out.get(row.session_id) ?? [];
+        list.push(row);
+        out.set(row.session_id, list);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Record a pull request that the relay saw the Git host create (`kind: "create"`) or update for the session on this
+   * sandbox (docs/git.md, "The pull requests of a session"). A new row of a create writes the feed row
+   * `pull_request.opened`. A create of a row that exists, or an update of a row that exists, changes the fields that the
+   * answer gives (null keeps the old value). An update of a pull request that this session did not open: nothing.
+   * Returns `opened`, `updated`, or null (nothing written: no such session, no row, or the session has
+   * MAX_SESSION_PULL_REQUESTS).
+   */
+  async recordPullRequest(sessionId: string, sandboxId: string, kind: "create" | "update", pr: PullRequestRecord): Promise<"opened" | "updated" | null> {
+    return this.db.tx(async (tx) => {
+      if (!(await tx.get("SELECT 1 FROM sessions WHERE id = ?", sessionId))) return null;
+      const at = this.now();
+      const draft = pr.draft === null ? null : pr.draft ? 1 : 0;
+      const existing = await tx.get("SELECT 1 FROM session_pull_requests WHERE session_id = ? AND repository = ? AND number = ?", sessionId, pr.repository, pr.number);
+      if (existing) {
+        await tx.run(
+          `UPDATE session_pull_requests SET url = ?, head = COALESCE(?, head), base = COALESCE(?, base), draft = COALESCE(?, draft), updated_at = ?
+           WHERE session_id = ? AND repository = ? AND number = ?`,
+          pr.url, pr.head, pr.base, draft, at, sessionId, pr.repository, pr.number,
+        );
+        return "updated";
+      }
+      if (kind !== "create") return null;
+      const count = await tx.get<{ n: number }>("SELECT COUNT(*) AS n FROM session_pull_requests WHERE session_id = ?", sessionId);
+      if (num(count?.n) >= MAX_SESSION_PULL_REQUESTS) return null;
+      await tx.run(
+        `INSERT INTO session_pull_requests (session_id, repository, number, host, sandbox_id, url, head, base, draft, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sessionId, pr.repository, pr.number, pr.host, sandboxId, pr.url, pr.head, pr.base, draft, at, at,
+      );
+      const pullRequest: ServiceEventPullRequest = {
+        host: pr.host, repository: pr.repository, number: pr.number, url: pr.url, head: pr.head, base: pr.base, draft: pr.draft, sandboxId,
+      };
+      await this.writeServiceEvent(tx, sessionId, "pull_request.opened", at, { pullRequest });
+      return "opened";
+    });
   }
 
   /** The rows of a table keyed by `session_id`, for many sessions, in chunks of 200. */
@@ -729,7 +843,8 @@ export class SessionStore {
     const policies = await this.policiesOf(rows);
     const questions = await this.questionsOf(rows.map((row) => row.id));
     const parks = await this.parksOf(rows.map((row) => row.id));
-    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id), questions.get(row.id), parks.get(row.id)));
+    const pullRequests = await this.pullRequestsOf(rows.map((row) => row.id));
+    return rows.map((row) => toSession(row, repos.get(row.id), labels.get(row.id), limits.get(row.id), policies.get(row.id), questions.get(row.id), parks.get(row.id), pullRequests.get(row.id)));
   }
 
   /**
@@ -1469,7 +1584,7 @@ export class SessionStore {
     sessionId: string,
     type: ServiceEventType,
     at: string,
-    fields: { promptId?: string; status?: string; errorCode?: string; requestId?: string; requestKind?: string } = {},
+    fields: { promptId?: string; status?: string; errorCode?: string; requestId?: string; requestKind?: string; pullRequest?: ServiceEventPullRequest } = {},
   ): Promise<void> {
     const session = await tx.get<{ via: string | null }>("SELECT via FROM sessions WHERE id = ?", sessionId);
     if (!session?.via) return;
@@ -1478,10 +1593,11 @@ export class SessionStore {
     const allocated = await tx.get<{ cursor: number }>("UPDATE service_event_state SET cursor = cursor + 1 WHERE id = 1 RETURNING cursor");
     if (!allocated) throw new Error("the service event cursor is not initialized");
     await tx.run(
-      `INSERT INTO service_events (cursor, via, session_id, type, prompt_id, status, error_code, labels, at, request_id, request_kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO service_events (cursor, via, session_id, type, prompt_id, status, error_code, labels, at, request_id, request_kind, pull_request)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       num(allocated.cursor), session.via, sessionId, type, fields.promptId ?? null, fields.status ?? null,
       fields.errorCode ?? null, JSON.stringify(labels), at, fields.requestId ?? null, fields.requestKind ?? null,
+      fields.pullRequest ? JSON.stringify(fields.pullRequest) : null,
     );
     await this.pruneServiceEvents(tx, at);
   }
@@ -1564,9 +1680,10 @@ export class SessionStore {
     if (expired || invalid) return { events: [], cursor: after, more: false, latestCursor, expired, invalid };
     const where = ["e.via = ?", "e.cursor > ?", "e.at >= ?"];
     const params: unknown[] = [via, after, cutoff];
-    if (!include.requests) {
-      where.push(`e.type NOT IN (${SERVICE_REQUEST_EVENT_TYPES.map(() => "?").join(", ")})`);
-      params.push(...SERVICE_REQUEST_EVENT_TYPES);
+    const hidden = [...(include.requests ? [] : SERVICE_REQUEST_EVENT_TYPES), ...(include.pullRequests ? [] : SERVICE_PULL_REQUEST_EVENT_TYPES)];
+    if (hidden.length) {
+      where.push(`e.type NOT IN (${hidden.map(() => "?").join(", ")})`);
+      params.push(...hidden);
     }
     for (const [key, value] of Object.entries(labels)) {
       where.push("EXISTS (SELECT 1 FROM session_labels l WHERE l.session_id = e.session_id AND l.key = ? AND l.value = ?)");
@@ -1588,6 +1705,7 @@ export class SessionStore {
       ...(row.error_code ? { errorCode: row.error_code } : {}),
       ...(row.request_id ? { requestId: row.request_id } : {}),
       ...(row.request_kind ? { requestKind: row.request_kind as ServiceEvent["requestKind"] } : {}),
+      ...(row.pull_request ? { pullRequest: JSON.parse(row.pull_request) as ServiceEventPullRequest } : {}),
     }));
     return { events, cursor: events.at(-1)?.cursor ?? after, more, latestCursor, expired: false, invalid: false };
   }

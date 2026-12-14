@@ -174,6 +174,9 @@ export const ServiceEventType = z.enum([
   // `GET /v1/events?include=requests` (SERVICE_REQUEST_EVENT_TYPES). E8a: `session.parked` (with `promptId`, status
   // `paused`) in place of `session.stopped` when the control plane parks the session.
   "request.opened", "request.answered", "request.canceled", "request.escalated", "session.parked",
+  // The session opened a pull request (docs/git.md, "The pull requests of a session"), with `pullRequest`. Only with
+  // `GET /v1/events?include=pull_requests` (SERVICE_PULL_REQUEST_EVENT_TYPES).
+  "pull_request.opened",
 ]);
 export type ServiceEventType = z.infer<typeof ServiceEventType>;
 
@@ -181,6 +184,22 @@ export type ServiceEventType = z.infer<typeof ServiceEventType>;
 export const SERVICE_REQUEST_EVENT_TYPES: readonly ServiceEventType[] = [
   "request.opened", "request.answered", "request.canceled", "request.escalated", "session.parked",
 ];
+
+/** The types that a feed page has only with `include=pull_requests`. Without it the page is as before. */
+export const SERVICE_PULL_REQUEST_EVENT_TYPES: readonly ServiceEventType[] = ["pull_request.opened"];
+
+/** The pull request of a `pull_request.opened` row: the fields of `SessionPullRequest` that the row needs. */
+export const ServiceEventPullRequest = z.object({
+  host: z.string(),
+  repository: z.string(),
+  number: z.number().int().positive(),
+  url: z.string(),
+  head: z.string().nullable(),
+  base: z.string().nullable(),
+  draft: z.boolean().nullable(),
+  sandboxId: z.string(),
+});
+export type ServiceEventPullRequest = z.infer<typeof ServiceEventPullRequest>;
 
 export const ServiceEvent = z.object({
   cursor: z.number().int().positive(),
@@ -195,6 +214,8 @@ export const ServiceEvent = z.object({
   requestId: z.string().optional(),
   /** E4: `permission`, `question`, `choice` or `plan`. */
   requestKind: z.enum(["permission", "question", "choice", "plan"]).optional(),
+  /** The pull request of a `pull_request.opened` row. */
+  pullRequest: ServiceEventPullRequest.optional(),
 });
 export type ServiceEvent = z.infer<typeof ServiceEvent>;
 

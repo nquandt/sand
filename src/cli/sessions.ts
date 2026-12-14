@@ -5,7 +5,7 @@
  * - `sand sessions show <id> [--json]`: the record and the transcript of one session.
  * - `sand sessions search <text> [--json]`: the transcript items that contain the text.
  */
-import type { Item, Session } from "../contract/session.ts";
+import type { Item, Session, SessionPullRequest } from "../contract/session.ts";
 import { SandError } from "../contract/types.ts";
 import type { SessionSearchHit } from "../client/control.ts";
 
@@ -48,6 +48,7 @@ export async function sessionsCommand(
       out(`${session.title}  (${session.id})`);
       out(`${session.mode} ${session.source}, ${session.harness} on ${session.backend}, ${session.status}${session.attention === "none" ? "" : ` (${session.attention})`}`);
       out(`Created ${session.createdAt}, changed ${session.updatedAt}${session.archivedAt ? `, archived ${session.archivedAt}` : ""}`);
+      for (const line of pullRequestLines(session.pullRequests ?? [])) out(line);
       if (items.length === 0) {
         out("");
         out(session.mode === "terminal" ? "A terminal session has no transcript. Open it with: sand agent <sandbox name>" : "No items.");
@@ -86,6 +87,19 @@ export function sessionRows(sessions: Session[]): string[] {
   ];
   const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
   return rows.map((row) => row.map((cell, column) => cell.padEnd(widths[column]!)).join("  ").trimEnd());
+}
+
+/**
+ * The pull requests that the session opened (docs/git.md, "The pull requests of a session"): one line each, for
+ * example `Pull request: https://github.com/o/r/pull/7 (o/r#7, agent/x -> main, draft)`.
+ */
+export function pullRequestLines(pullRequests: SessionPullRequest[]): string[] {
+  return pullRequests.map((pr) => {
+    const parts = [`${pr.repository}#${pr.number}`];
+    if (pr.head || pr.base) parts.push(`${pr.head ?? "?"} -> ${pr.base ?? "?"}`);
+    if (pr.draft) parts.push("draft");
+    return `Pull request: ${pr.url} (${parts.join(", ")})`;
+  });
 }
 
 /** The transcript as text: one block for each item. */

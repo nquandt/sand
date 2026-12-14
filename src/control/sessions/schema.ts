@@ -164,6 +164,13 @@ const COMMON = [
   `CREATE TABLE IF NOT EXISTS session_parks (
     session_id TEXT PRIMARY KEY, prompt_id TEXT NOT NULL, request_ids TEXT NOT NULL, checkpoint_id TEXT, process INTEGER,
     resume_command_id TEXT NOT NULL, at TEXT NOT NULL)`,
+  // The pull requests of a session (docs/git.md, "The pull requests of a session"): the relay saw the answer of the Git
+  // host to a create tool call. One row for each session, repository and number; a later update changes `head`,
+  // `base`, `draft` and `updated_at`. `draft`: 1, 0 or null (not known). A new table: an old database needs no ALTER TABLE.
+  `CREATE TABLE IF NOT EXISTS session_pull_requests (
+    session_id TEXT NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL, host TEXT NOT NULL, sandbox_id TEXT NOT NULL,
+    url TEXT NOT NULL, head TEXT, base TEXT, draft INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, repository, number))`,
 ];
 
 const SQLITE_TEXT = [
@@ -205,7 +212,8 @@ export async function migrate(db: SqliteDb): Promise<void> {
   }
   await db.exec("CREATE INDEX IF NOT EXISTS requests_escalate ON requests (escalate_at) WHERE status = 'open' AND escalated_at IS NULL AND escalate_at IS NOT NULL");
   // E4 (docs/elicitation.md, section 3.2): the request of a `request.*` row of the service event feed. Null: another row.
-  for (const column of ["request_id", "request_kind"]) {
+  // The pull request of a `pull_request.opened` row (JSON). Null: another row.
+  for (const column of ["request_id", "request_kind", "pull_request"]) {
     if (!(await db.all<{ name: string }>("PRAGMA table_info(service_events)")).some((entry) => entry.name === column)) {
       await db.exec(`ALTER TABLE service_events ADD COLUMN ${column} TEXT`);
     }
