@@ -223,10 +223,14 @@ The life of one copy of the service:
 2. It tries to get the lease (30 seconds) one time each second. Session tables are opened only after writer promotion; until then the session, search, person stream, service event feed, bridge, and GitHub paths return 503 with `Retry-After`. A transient store-open failure retries with exponential backoff from 1 to 30 seconds. While it does not have the lease, a write waits for a maximum of 5 seconds. Then the write gets the status 503 with `Retry-After`. The `sand` CLI tries again.
 3. With the lease, it increases the epoch number in the metadata of the lock blob, restores the latest database to its local disk (`/data`, an `EmptyDir` volume), opens it, and starts `litestream replicate` as a child process. Only the writer makes or changes the tables.
 4. It renews the lease each 10 seconds. If the lease is lost, it stops Litestream immediately with no sync, closes the file, and becomes a reader again.
-5. Each second, the writer looks for a request from a different copy (the blob `control/leader.wanted`). If there is one, the writer does a last sync, releases the lease, and stays a reader. It does not ask for the role again.
-6. On SIGTERM it refuses writes, stops Litestream (Litestream does a last sync), releases the lease, completes the requests in progress, and exits.
+5. Each second, the writer looks for a request from a different copy (the blob `control/leader.wanted`). If there is one, the writer closes its write gate, does a last sync, releases the lease, and stays a reader. It does not ask for the role again.
+6. On SIGTERM it refuses writes, closes its write gate, stops Litestream (Litestream does a last sync), releases the lease, completes the requests in progress, and exits.
 
 Thus a rollout loses no write: the old revision syncs before it releases, and the new revision restores after it gets the lease.
+
+**The write gate.** Before the last sync, the writer waits until no write transaction is open on its database, then sets `PRAGMA query_only = ON`. After that, each write and each `BEGIN IMMEDIATE` on that connection fails at once, and reads continue. Thus no write can commit after the last sync. A transaction of the session store holds the database across `await`, thus without the gate its commit could come after the last sync and be lost. The gate does not use a SQLite lock on a second connection (as sqliteless does with a child process): in one Bun process a write would then wait for `busy_timeout` and stop the event loop. The option `closeGate` of the library changes the gate.
+
+**A last sync that fails.** If the last sync fails (Litestream stops with an error), the writer does not release the lease and logs `the last sync failed ... does not release the lease`. The lease ends after its time (30 seconds) with no renewals, as after a crash. Then the next copy restores the last good sync. The writes after it are only on the disk of the old copy: they are lost, as in a crash. The library does not record the position of the last sync, thus the next writer cannot see the loss.
 
 **Why a copy asks for the role.** Container Apps moves the traffic to a new revision when the revision is ready. It stops the old revision later: a test on Azure measured 27 seconds. In that time the old revision has the lease and the new revision has the writes. Thus a copy that gets a write, and is not the writer, writes the blob `leader.wanted`. The traffic shows where the writer must be.
 
@@ -236,6 +240,7 @@ CAUTION: Keep the maximum of the copies that can write at 1. Two such copies tha
 |---|---|---|
 | Rollout | The new revision reads at once. Its first write asks the old revision for the role, and waits. | None. |
 | Crash of the writer | The lease ends after a maximum of 30 seconds. Then the next copy restores and writes. | The writes after the last sync. |
+| The last sync fails | The old copy keeps the lease until it ends (a maximum of 30 seconds), and logs the error. Then the next copy restores and writes. | The writes after the last good sync. |
 | Scale to zero | The last copy syncs and releases the lease. | None. |
 | Start from zero | The copy gets the lease at once and restores. | None. |
 

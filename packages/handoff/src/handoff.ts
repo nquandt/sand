@@ -3,8 +3,10 @@
  * that Litestream keeps in a blob store.
  *
  * Each instance starts as a reader. It becomes the writer only after it holds
- * the lease and has restored the latest data. The writer before it syncs
- * before it releases the lease, thus the restore gets each committed write.
+ * the lease and has restored the latest data. The writer before it closes its
+ * write gate (it waits for a write transaction that runs, then refuses each
+ * write), syncs, and only then releases the lease, thus the restore gets each
+ * committed write. If the last sync fails, it does not release the lease.
  *
  * A platform can move the traffic to a new instance a long time before it
  * stops the old one. Thus an instance that gets a write and is not the writer
@@ -101,8 +103,37 @@ export interface HandoffOptions<D> {
   holdMs?: number;
   /** The time between two checks of the writer for a request to give the role away. Default 1 000. */
   checkMs?: number;
+  /**
+   * Close the write gate of the writer database before the last sync. Return false while a write transaction runs:
+   * the library tries again after a short time. Return true when the gate is closed: from then on the database must
+   * refuse each write, and reads must continue. Default: `closeSqliteGate`.
+   */
+  closeGate?: (db: D) => boolean;
   log?: (message: string) => void;
 }
+
+/** The part of a bun:sqlite `Database` that the default write gate uses. */
+interface SqliteLike {
+  readonly inTransaction: boolean;
+  exec(sql: string): unknown;
+}
+
+/**
+ * The default write gate, for a bun:sqlite database (one connection). It waits until no transaction is open, then sets
+ * `PRAGMA query_only`: each later write and each `BEGIN IMMEDIATE` on the connection fails at once, and reads continue.
+ * A lock on a second connection cannot do this in one process: a write would wait for `busy_timeout` and stop the
+ * event loop, thus the transaction that the gate waits for could not end. A database that is not SQLite has no gate.
+ */
+export function closeSqliteGate(db: unknown): boolean {
+  const sqlite = db as Partial<SqliteLike>;
+  if (typeof sqlite.exec !== "function" || typeof sqlite.inTransaction !== "boolean") return true;
+  if (sqlite.inTransaction) return false;
+  sqlite.exec("PRAGMA query_only = ON");
+  return true;
+}
+
+/** The time between two tries to close the write gate. */
+const GATE_RETRY_MS = 10;
 
 interface Closable {
   close(): void;
@@ -210,8 +241,9 @@ export class Handoff<D extends Closable> {
   }
 
   /**
-   * The first part of a shutdown: refuse writes, do the last sync, and release
-   * the lease. Reads continue until `close`.
+   * The first part of a shutdown: refuse writes, close the write gate, do the
+   * last sync, and release the lease (not if the last sync fails). Reads
+   * continue until `close`.
    */
   async release(): Promise<void> {
     if (this.state === "stopped") return;
@@ -224,15 +256,12 @@ export class Handoff<D extends Closable> {
     await this.loop?.catch(() => {});
     this.stopRenewals();
     if (!wasWriter) return;
+    await this.closeGate();
     const replication = this.replication;
     this.replication = null;
-    try {
-      await replication?.stop();
-      this.log("the last sync is complete");
-    } finally {
-      await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
-      this.log("released the lease");
-    }
+    if (!(await this.lastSync(replication))) return;
+    await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
+    this.log("released the lease");
   }
 
   /** The last part of a shutdown: close the databases. */
@@ -264,23 +293,57 @@ export class Handoff<D extends Closable> {
       this.state = "starting";
       this.retiredUntil = monotonicNow() + this.leaseSeconds * 1000;
       this.stopRenewals();
+      await this.closeGate();
       const replication = this.replication;
       this.replication = null;
-      try {
-        await replication?.stop();
-        this.log("the last sync is complete");
-      } catch (error) {
-        this.log(`the last sync failed: ${error}`);
-      }
+      const synced = await this.lastSync(replication);
       this.writer?.close();
       this.writer = null;
-      await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
-      this.log("released the lease");
+      if (synced) {
+        await this.options.lock.release().catch((error) => this.log(`the release of the lease failed: ${error}`));
+        this.log("released the lease");
+      }
       await this.openReader();
     } catch (error) {
       this.log(`the check for a request failed: ${error}`);
     } finally {
       this.busy = false;
+    }
+  }
+
+  /**
+   * The write fence before the last sync: wait until no write transaction runs, then make the writer database refuse
+   * each write. Thus no write can commit after the last sync and be lost.
+   */
+  private async closeGate(): Promise<void> {
+    const db = this.writer;
+    if (!db) return;
+    const close = this.options.closeGate ?? closeSqliteGate;
+    let waited = false;
+    while (!close(db)) {
+      if (!waited) this.log("the write gate waits for a write transaction to end");
+      waited = true;
+      await new Promise((resolve) => setTimeout(resolve, GATE_RETRY_MS));
+    }
+    this.log("the write gate is closed");
+  }
+
+  /**
+   * Stop the replication with its last sync. True: the blob store has each committed write, and the lease can go.
+   * False: the sync failed. Then the instance does not release the lease: it ends after its time, with no renewals,
+   * as after a crash. A release would tell the next writer that the copy in the blob store is complete, and it is not.
+   */
+  private async lastSync(replication: Replication | null): Promise<boolean> {
+    try {
+      await replication?.stop();
+      this.log("the last sync is complete");
+      return true;
+    } catch (error) {
+      this.log(
+        `the last sync failed: ${error}; this instance does not release the lease, it ends in ${this.leaseSeconds} s. ` +
+          "The writes after the last good sync are only on the local disk, and the next writer does not get them",
+      );
+      return false;
     }
   }
 
