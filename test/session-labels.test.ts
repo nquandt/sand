@@ -293,6 +293,26 @@ describe("the schema change", () => {
     }
   });
 
+  test("sessions.switchboard_profile: added to an old sessions table, twice; an old row has none", async () => {
+    const db = new Database(":memory:");
+    db.exec(`CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+      visibility TEXT NOT NULL, mode TEXT NOT NULL, source TEXT NOT NULL, harness TEXT NOT NULL,
+      status TEXT NOT NULL, status_version INTEGER NOT NULL, attention TEXT NOT NULL,
+      current_sandbox_id TEXT, backend TEXT NOT NULL, capabilities TEXT NOT NULL, native TEXT, config TEXT,
+      native_key TEXT, payer TEXT, agent_identity TEXT,
+      last_seq INTEGER NOT NULL, last_turn_end_seq INTEGER NOT NULL, bridge_seq INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT)`);
+    db.exec(`INSERT INTO sessions (id, project_id, title, owner_user_id, visibility, mode, source, harness, status, status_version,
+      attention, backend, capabilities, last_seq, last_turn_end_seq, created_at, updated_at)
+      VALUES ('ses_old', 'prj_1', 'old', 'u', 'private', 'chat', 'bridge', 'omp', 'idle', 1, 'none', 'fake', '[]', 0, 0, 't', 't')`);
+    const sessions = new SqliteDb({ read: () => db, write: async () => db });
+    await migrate(sessions);
+    await migrate(sessions);
+    expect(db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all().some((c) => c.name === "switchboard_profile")).toBe(true);
+    expect(db.query("SELECT switchboard_profile FROM sessions WHERE id = 'ses_old'").get()).toEqual({ switchboard_profile: null });
+  });
+
   test("openDatabase adds usage.session_id to a database file of an older version, twice", async () => {
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { join } = await import("node:path");

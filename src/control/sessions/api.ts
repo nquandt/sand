@@ -1342,6 +1342,8 @@ export class SessionApi {
         ...(user.chain?.length ? { viaChain: user.chain } : {}),
         labels: body.labels,
         ...(plan && body.policy ? { policy: body.policy } : {}),
+        // Checked by `CreateSessionBody` (`SWITCHBOARD_PROFILE_PATTERN`); fixed for the life of the session.
+        ...(body.switchboardProfile !== undefined ? { switchboardProfile: body.switchboardProfile } : {}),
         // The deadline is absolute from the create, on the clock of the control plane: a restart does not move it.
         ...(body.limits && (body.limits.timeoutSeconds !== undefined || body.limits.maxTurns !== undefined)
           ? {

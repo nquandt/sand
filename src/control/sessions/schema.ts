@@ -186,6 +186,9 @@ const ADDED_COLUMNS: [string, string, string][] = [
   // The chain of services of a session of an agent host with `x-via` (docs/agent-host.md, section 15): principals,
   // comma-separated, the origin first and the host last. Null: no chain.
   ["sessions", "via", "TEXT"], ["sessions", "last_checkpoint_at", "TEXT"], ["sessions", "turn_actor", "TEXT"], ["sessions", "via_chain", "TEXT"],
+  // The Switchboard profile of the session (`switchboardProfile` of the create call), fixed for its life; the relay
+  // sends it as `x-sand-profile`. Null: none.
+  ["sessions", "switchboard_profile", "TEXT"],
   // The `bridgeSeq` of a bridge event (docs/session-state.md, section 5): a restore gives the tool calls after the
   // checkpoint. Null for the events of the control plane and for the bridge events before this column.
   ["events", "bridge_seq", "INTEGER"],
