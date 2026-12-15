@@ -17,10 +17,13 @@ Nothing for the default store: a profile without `store` (or with `store: "sqlit
 The second store is optional (docs/control-plane.md, "The two stores"). To use a sqliteless database:
 
 1. Make the database in the sqliteless service, and its bearer token.
-2. Put the token in the GitHub secret `SAND_DB_TOKEN` of the `poc` environment (or in the environment variable `SAND_DB_TOKEN` for a deploy by hand). The token is never in the profile: a profile with `store.token` is refused.
-3. Set the profile field `store` to `{ "url": "https://<host>/<db>/" }`.
+2. Stop the control plane, so that nothing writes (for example, deactivate its active revision). The writer does its last sync to Blob Storage at the stop.
+3. Get the current database: `litestream restore -o control.db abs://<storage account>@sqlite/control` (a sign-in with read access to the storage account). Check it with `PRAGMA integrity_check`, and drop the tables `_litestream_seq` and `_litestream_lock` from the copy.
+4. Import it with `warden import --db <db> control.db` (the sqliteless README has the settings; the import is refused while a sqliteless instance holds the lease of the database). The one file holds the control store and the session store, so users, sealed logins, sandboxes and sessions all move.
+5. Put the token in the GitHub secret `SAND_DB_TOKEN` of the `poc` environment (or in the environment variable `SAND_DB_TOKEN` for a deploy by hand). The token is never in the profile: a profile with `store.token` is refused.
+6. Set the profile field `store` to `{ "url": "https://<host>/<db>/" }`.
 
-The data of the file store does not move by itself: the new store starts empty. Engineers log in again, and the sandboxes and sessions of the file store are not in it.
+Without steps 2 to 4 the new store starts empty: engineers log in again, and the sandboxes and sessions of the file store are not in it.
 
 ## The deploy
 
