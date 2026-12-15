@@ -82,6 +82,42 @@ function rig(welcome: Record<string, unknown>) {
   return { bridge, posted, next, endTurn, reposMessages, setWorkspace: (repos: string[]) => (workspace = repos), discoveries: () => discoveries };
 }
 
+function deferred<T = void>() {
+  const { promise, resolve } = Promise.withResolvers<T>();
+  return { promise, resolve };
+}
+
+function controlledBridge(fetch: (request: Request) => Promise<Response>, repos?: () => Promise<string[]>) {
+  const folder = mkdtempSync(join(tmpdir(), "sand-bridge-stop-"));
+  const bridge = new Bridge({
+    baseUrl: "http://control.test",
+    token: null,
+    sessionId: "ses_1",
+    spool: Spool.open(join(folder, "spool")),
+    fetch,
+    ...(repos ? { repos } : {}),
+    log: () => {},
+  });
+  bridge.adapter = { harness: "fake", capabilities: [], harnessVersion: undefined, native: () => undefined, processNumber: 1 } as never;
+  const running = bridge.run();
+  cleanups.push(async () => {
+    bridge.stop();
+    await running;
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return { bridge, running };
+}
+
+function commandResponse(repos = true): Response {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(`event: welcome\ndata: ${JSON.stringify({ type: "welcome", ackedBridgeSeq: 0, repos })}\n\n`));
+    },
+  });
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
 test("at the end of a turn the bridge sends the list again when it changed, and only then", async () => {
   const r = rig({ repos: true });
   // Set before the bridge connects (the connection starts with an awaited fetch): the hello has it.
@@ -127,4 +163,84 @@ test("an older control plane (no `repos` in the welcome) gets no repos message",
   expect(r.reposMessages()).toEqual([]);
   // No discovery at the turn end either.
   expect(r.discoveries()).toBe(before);
+});
+
+test("stop during command fetch ends the run and cancels a late stream", async () => {
+  const started = deferred<Request>();
+  const release = deferred();
+  const canceled = deferred();
+  const r = controlledBridge(async (request) => {
+    started.resolve(request);
+    await release.promise;
+    return new Response(new ReadableStream<Uint8Array>({ cancel: () => canceled.resolve() }), { status: 200 });
+  });
+  const request = await started.promise;
+
+  r.bridge.stop();
+  await r.running;
+  release.resolve();
+  await canceled.promise;
+  expect(request.signal.aborted).toBe(true);
+});
+
+test("stop during the welcome repository callback ends the run", async () => {
+  const reposStarted = deferred();
+  const reposRelease = deferred();
+  const r = controlledBridge(async (request) => {
+    if (new URL(request.url).pathname.endsWith("/commands")) return commandResponse();
+    return Response.json({});
+  }, async () => {
+    reposStarted.resolve();
+    await reposRelease.promise;
+    return [];
+  });
+  await reposStarted.promise;
+
+  r.bridge.stop();
+  await r.running;
+  reposRelease.resolve();
+});
+
+test("stop during the hello post ends the run", async () => {
+  const postStarted = deferred();
+  const postRelease = deferred();
+  const postFinished = deferred();
+  const r = controlledBridge(async (request) => {
+    if (new URL(request.url).pathname.endsWith("/commands")) return commandResponse();
+    postStarted.resolve();
+    await postRelease.promise;
+    postFinished.resolve();
+    return Response.json({});
+  });
+  await postStarted.promise;
+
+  r.bridge.stop();
+  await r.running;
+  postRelease.resolve();
+  await postFinished.promise;
+});
+
+test("stop during a turn-end repository callback ends the run", async () => {
+  const helloPosted = deferred();
+  const reposStarted = deferred();
+  const reposRelease = deferred();
+  let discoveries = 0;
+  const r = controlledBridge(async (request) => {
+    if (new URL(request.url).pathname.endsWith("/commands")) return commandResponse();
+    const { messages } = (await request.json()) as { messages: BridgeUp[] };
+    if (messages.some((message) => message.type === "hello")) helloPosted.resolve();
+    return Response.json({});
+  }, async () => {
+    if (++discoveries === 1) return [];
+    reposStarted.resolve();
+    await reposRelease.promise;
+    return ["nquandt/sand"];
+  });
+  await helloPosted.promise;
+  const reporting = r.bridge.reportRepos();
+  await reposStarted.promise;
+
+  r.bridge.stop();
+  await Promise.all([r.running, reporting]);
+  reposRelease.resolve();
 });

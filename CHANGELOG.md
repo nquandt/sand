@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+- Fix (bridge): stopping the bridge now ends in-flight fetches, repository discovery and event posts.
+- Image recipe 43 (the bridge stop fix).
 
 ## 0.38.1
 - Add (deploy, docs/control-plane.md, "The two stores"): the deploy takes `store.url` also from the environment variable `SAND_STORE_URL` when the profile has no `store` (the profile field wins, the same checks apply, and a URL from it is not printed); the deploy workflow passes the secret `SAND_STORE_URL` to the Deploy step only.
