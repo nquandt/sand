@@ -1782,7 +1782,7 @@ async function imageExposedPorts(engine: EngineAddress, image: unknown): Promise
 async function imageLabels(engine: EngineAddress, name: string): Promise<Record<string, string> | null> {
   const found = await engineRequest(engine, "GET", `/images/${encodeURIComponent(name)}/json`);
   if (found.status !== 200) return null;
-  return ((((JSON.parse(found.body.toString()) as Json).Config as Json | undefined)?.Labels ?? {}) as Record<string, string> | null) ?? {};
+  return (((JSON.parse(found.body.toString()) as Json).Config as Json | undefined)?.Labels ?? {}) as Record<string, string>;
 }
 
 /** The engine names of the image names that the sandbox reads: the name of its namespace if the engine has it. */
