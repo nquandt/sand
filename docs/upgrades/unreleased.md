@@ -21,9 +21,11 @@ The usual command.
 ## After the deploy
 
 - The POC (deploy-poc workflow): the job "image" pushes the base image to the GitHub Container Registry package
-  `ghcr.io/<owner>/sand-base` the first time. A new package is private. Make it public one time (GitHub > Packages >
-  `sand-base` > Package settings > Change visibility > Public; the image has only open-source content). Until then the
-  job "image" gives a warning and a deploy that needs a new disk image builds it from the source, as before (about 25
+  `ghcr.io/<owner>/sand-base` the first time. A package that the workflow token pushes from a public repository gets
+  the visibility of the repository (as `sand-control` and `iroh-relay`), so it is public. Check it once (GitHub >
+  Packages > `sand-base`); if it is private, change it in Package settings > Change visibility > Public (the image has
+  only open-source content). While it is private, the job "image" gives a warning and a deploy that needs a new disk
+  image builds it from the source, as before (about 25
   minutes). Nothing else changes: a deploy with no `--base-image-ref` (docs/deploy-new-tenant.md) works as before.
 
 ## Checks
