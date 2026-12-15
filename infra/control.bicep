@@ -150,6 +150,13 @@ param tokenAudienceDeny string = ''
 @description('The time between two syncs of the SQLite file to Blob Storage. A crash of the writer loses the writes after the last sync.')
 param syncInterval string = '1s'
 
+@description('The sqliteless database of the store, https://<host>/<db>/ (docs/control-plane.md, "The two stores"). Empty: the SQLite file with Litestream.')
+param storeUrl string = ''
+
+@description('The bearer token of the sqliteless database (storeUrl). The deploy reads it from SAND_DB_TOKEN.')
+@secure()
+param storeToken string = ''
+
 @description('The secret key of the status endpoint for the platform dashboard (platform ADR 0009), 64 hex characters. Empty: no status endpoint.')
 @secure()
 param platformStatusKey string = ''
@@ -167,6 +174,9 @@ param cpu string = '0.5'
 @description('The memory of the service container.')
 param memory string = '1Gi'
 
+
+// The store is the sqliteless database of storeUrl, not the SQLite file.
+var remoteStore = !empty(storeUrl)
 
 // The secrets of the sharedKey gateways (docs/mcp.md). For-expressions stay out of concat() (BCP138).
 // The address is built from the vault name: a for-body of a variable cannot use a runtime value (BCP182).
@@ -413,6 +423,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
           ? [{ name: 'relay-token', keyVaultUrl: '${vault.properties.vaultUri}secrets/relay-token', identity: identity.id }]
           : [],
         notifyTeams ? [{ name: 'notify-teams-url', keyVaultUrl: '${vault.properties.vaultUri}secrets/notify-teams-url', identity: identity.id }] : [],
+        remoteStore ? [{ name: 'sand-db-token', value: storeToken }] : [],
         gatewaySecretRefs
       )
     }
@@ -485,22 +496,33 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
                 ]
               : [],
             empty(buildkitImage) ? [] : [{ name: 'SAND_DOCKER_BUILDKIT_IMAGE', value: buildkitImage }],
-            // The store: a SQLite file that Litestream keeps in Blob Storage (one writer, selected by a blob lease).
-            [
-              { name: 'SAND_DB', value: '${dataPath}/control.db' }
-              { name: 'SAND_REPLICA_ACCOUNT', value: storageName }
-              { name: 'SAND_RELEASE_ACCOUNT', value: storageName }
-              { name: 'SAND_RELEASE_CONTAINER', value: releaseContainer }
-              { name: 'SAND_REPLICA_CONTAINER', value: replicaContainer }
-              { name: 'SAND_REPLICA_PATH', value: replicaPath }
-              { name: 'SAND_SESSION_FILES_ACCOUNT', value: storageName }
-              { name: 'SAND_SESSION_FILES_CONTAINER', value: sessionFilesContainer }
-              { name: 'SAND_REPLICA_SYNC_INTERVAL', value: syncInterval }
-              // The read extension of Litestream reads this value when it loads.
-              { name: 'LITESTREAM_REPLICA_URL', value: 'abs://${storageName}@${replicaContainer}/${replicaPath}' }
-            ]
+            // The store. With storeUrl: the sqliteless database (its service keeps the lease and the replica); the
+            // storage account and its replica container stay for a rollback to the file store.
+            remoteStore
+              ? [
+                  { name: 'SAND_DB_URL', value: storeUrl }
+                  { name: 'SAND_DB_TOKEN', secretRef: 'sand-db-token' }
+                  { name: 'SAND_RELEASE_ACCOUNT', value: storageName }
+                  { name: 'SAND_RELEASE_CONTAINER', value: releaseContainer }
+                  { name: 'SAND_SESSION_FILES_ACCOUNT', value: storageName }
+                  { name: 'SAND_SESSION_FILES_CONTAINER', value: sessionFilesContainer }
+                ]
+              // Else a SQLite file that Litestream keeps in Blob Storage (one writer, selected by a blob lease).
+              : [
+                  { name: 'SAND_DB', value: '${dataPath}/control.db' }
+                  { name: 'SAND_REPLICA_ACCOUNT', value: storageName }
+                  { name: 'SAND_RELEASE_ACCOUNT', value: storageName }
+                  { name: 'SAND_RELEASE_CONTAINER', value: releaseContainer }
+                  { name: 'SAND_REPLICA_CONTAINER', value: replicaContainer }
+                  { name: 'SAND_REPLICA_PATH', value: replicaPath }
+                  { name: 'SAND_SESSION_FILES_ACCOUNT', value: storageName }
+                  { name: 'SAND_SESSION_FILES_CONTAINER', value: sessionFilesContainer }
+                  { name: 'SAND_REPLICA_SYNC_INTERVAL', value: syncInterval }
+                  // The read extension of Litestream reads this value when it loads.
+                  { name: 'LITESTREAM_REPLICA_URL', value: 'abs://${storageName}@${replicaContainer}/${replicaPath}' }
+                ]
           )
-          volumeMounts: [{ volumeName: 'data', mountPath: dataPath }]
+          volumeMounts: remoteStore ? [] : [{ volumeName: 'data', mountPath: dataPath }]
           probes: [
             { type: 'Startup', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 3, failureThreshold: 40 }
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 30 }
@@ -510,7 +532,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
         }
       ]
       // The SQLite file is on a disk that only this copy has. SQLite locks are not reliable on a network share.
-      volumes: [{ name: 'data', storageType: 'EmptyDir' }]
+      volumes: remoteStore ? [] : [{ name: 'data', storageType: 'EmptyDir' }]
       // Time for the last sync to Blob Storage and for the release of the lease.
       terminationGracePeriodSeconds: 30
       // One copy only: two copies must not refresh the same login at the same time.

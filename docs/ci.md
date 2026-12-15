@@ -31,6 +31,16 @@ runner on a public repository would run the code of each pull request.
   those steps are skipped and the tests with a local relay skip with a warning (as they do locally with no binaries).
   The check is `test` in both cases.
 
+## The job `test-sqliteless`
+
+The full suite with the second store (docs/control-plane.md, "The two stores"): two service containers, Azurite and
+sqliteless (`ghcr.io/nquandt/sqliteless`, pinned to the tag of the version the tests were run on), in open mode with no
+token. The step "Wait for sqliteless" waits until the database answers (at most 60 seconds); then `bun test` runs with
+`SAND_TEST_SQLITELESS_URL=http://localhost:7775/app/` and `SAND_TEST_DOCKER=0`. With that URL the store, session store,
+egress ticket and `Db` tests also run on the remote database (`test/test-db.ts`). To run them on your computer, start the
+same two containers (the compose file of sqliteless) and set the variable. The tests reset the database: use a database
+for the tests only.
+
 ## The job `buildkit`
 
 BuildKit in a sandbox on a real engine (`docs/docker-design.md`, "Tested on a real engine (CI)"): the engine of the

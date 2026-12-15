@@ -539,7 +539,10 @@ CREATE TABLE IF NOT EXISTS computer_sandboxes (
 );
 `;
 
-interface ComputerRow {
+/** The statements of SCHEMA, one at a time (a remote database takes them in one batch: store-db.ts). */
+export const SCHEMA_STATEMENTS = SCHEMA.split(";").map((statement) => statement.trim()).filter(Boolean);
+
+export interface ComputerRow {
   id: string;
   user_id: string;
   name: string;
@@ -552,7 +555,7 @@ interface ComputerRow {
   revoked_at: string | null;
 }
 
-const toComputer = (row: ComputerRow): ComputerRecord => ({
+export const toComputer = (row: ComputerRow): ComputerRecord => ({
   id: row.id,
   userId: row.user_id,
   name: row.name,
@@ -688,7 +691,7 @@ export const toUsageSum = (row: UsageSumRow): UsageSum => ({
   costUsd: Number(row.cost_usd),
 });
 
-interface CredentialRow {
+export interface CredentialRow {
   user_id: string;
   provider: string;
   sealed: string;
@@ -698,7 +701,7 @@ interface CredentialRow {
   updated_at: string;
 }
 
-interface TokenRow {
+export interface TokenRow {
   hash: string;
   user_id: string;
   sandbox_id: string;
@@ -707,7 +710,7 @@ interface TokenRow {
   revoked_at: string | null;
 }
 
-const toCredential = (row: CredentialRow): Credential => ({
+export const toCredential = (row: CredentialRow): Credential => ({
   userId: row.user_id,
   provider: row.provider,
   sealed: row.sealed,
@@ -717,7 +720,7 @@ const toCredential = (row: CredentialRow): Credential => ({
   updatedAt: row.updated_at,
 });
 
-const toToken = (row: TokenRow): SandboxToken => ({
+export const toToken = (row: TokenRow): SandboxToken => ({
   hash: row.hash,
   userId: row.user_id,
   sandboxId: row.sandbox_id,

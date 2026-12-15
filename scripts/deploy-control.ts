@@ -97,8 +97,15 @@
  * that Litestream keeps in Blob Storage, and a service that sleeps when there
  * are no requests. During a deploy, the old and the new revision run together.
  * A blob lease selects the one writer: the old revision syncs and releases
- * the lease, then the new revision restores the file and writes. SQLite with
- * Litestream is the only store (the PostgreSQL store was removed).
+ * the lease, then the new revision restores the file and writes.
+ *
+ * The other store (docs/control-plane.md, "The two stores"): the profile field
+ * `store: { "url": "https://<host>/<db>/" }`, a sqliteless database. The token
+ * is never in the profile: the script reads it from SAND_DB_TOKEN and gives it
+ * to the app as a secret. The app then gets SAND_DB_URL and SAND_DB_TOKEN and
+ * none of the file store (no file, replica, Litestream variable or disk); the
+ * storage account and its replica stay for a rollback. The PostgreSQL store
+ * was removed.
  */
 
 import { reusePatches } from "./registration-reuse.ts";
@@ -112,19 +119,28 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, tarExtractCall, waitForRelayProvisioningState } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, storeParameters, tarExtractCall, waitForRelayProvisioningState } from "./deployment-config.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
 
 // Read the profile before applying flags. Neither parsing nor validation changes Azure.
 const configPath = parseArgs({ options: { config: { type: "string" } }, strict: false, allowPositionals: true }).values.config;
-const { values, reuse, budget, notes } = parseDeploymentArgs(
+const { values, reuse, budget, notes, storeUrl } = parseDeploymentArgs(
   process.argv.slice(2),
   typeof configPath === "string" ? await Bun.file(configPath).text() : undefined,
 );
 for (const note of notes) console.warn(`note: ${note}`);
 const gitListWarning = gitRepositoriesWarning(values);
 if (gitListWarning) console.warn(`warning: ${gitListWarning}`);
+// The store (profile field store.url): read the token before a change in Azure. None for the file store.
+let store: ReturnType<typeof storeParameters>;
+try {
+  store = storeParameters(storeUrl, process.env);
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(2);
+}
+if (storeUrl) console.log(`store: the sqliteless database ${storeUrl} (the token is a secret of the app)`);
 const subscription = required("subscription");
 const githubAppId = values["github-app-id"]!;
 let githubAppKey = values["github-app-key"]!;
@@ -1215,6 +1231,8 @@ const outputs = await deployment({
   relayAddressSpace: relaySpace,
   buildkitImage,
   ...(relay ? { ...relay, relayToken } : {}),
+  // Only with store.url: a profile without it gives the parameters as before.
+  ...store,
 });
 
 const url = outputs.url!.value;

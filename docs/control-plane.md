@@ -211,7 +211,28 @@ The defaults give the lowest cost. Each part has a cost only when it does work:
 
 **Scale to zero.** With `--min-replicas 0` (the default) the service sleeps when there are no requests, and the refresh timer does not run. Thus a gateway request refreshes the due logins of its caller before it uses them. The first request after a sleep is slower, because the container must start. A login that nobody uses for longer than its grant life ends, and the engineer must log in again.
 
-**No PostgreSQL.** SQLite with Litestream is the only store. The PostgreSQL store is removed: `--store postgres` (or the profile `store: "postgres"`) stops the deploy, and a service with `SAND_DB_HOST` or another `SAND_DB_*` PostgreSQL variable set does not start. Both say "PostgreSQL is no longer supported; Sand uses SQLite with Litestream.".
+**No PostgreSQL.** The store is SQLite: the file with Litestream (the default), or a sqliteless database (see "The two stores"). The PostgreSQL store is removed: `--store postgres` (or the profile `store: "postgres"`) stops the deploy, and a service with `SAND_DB_HOST` or another `SAND_DB_*` PostgreSQL variable set does not start. Both say "PostgreSQL is no longer supported; Sand uses SQLite with Litestream.".
+
+## The two stores
+
+The control plane has two stores. Both are SQLite, with the same tables; the second one is new and the first one stays the default.
+
+| | The file store (default) | The sqliteless store |
+|---|---|---|
+| Selected by | no `SAND_DB_URL` | `SAND_DB_URL` (and `SAND_DB_TOKEN`) |
+| Where the data is | A SQLite file on the disk of the copy; Litestream keeps it in Blob Storage (next section). | A database of [sqliteless](https://github.com/nquandt/sqliteless), reached over Hrana (HTTP). Its service keeps the lease, the restore and the replica. |
+| Code | `SqliteStore` (`src/control/store.ts`), `@sand/handoff` | `DbStore` (`src/control/store-db.ts`) and the session store on `LibsqlDb` (`src/control/db-libsql.ts`) |
+| Profile | no `store`, or `"sqlite"` | `store: { "url": "https://<host>/<db>/" }` |
+
+**The settings.** `SAND_DB_URL` is the HTTP(S) URL of the database, for example `https://<host>/sand/`; `SAND_DB_TOKEN` is its bearer token (a URL on `localhost` needs none). The control store and the session store use one client and one write mutex. With `SAND_DB_URL` the service does not start the handoff: no lease, no Litestream, no local file. The service does not start when `SAND_DB_URL` is set with a setting of the file store (`SAND_DB`, `SAND_REPLICA_ACCOUNT`, `SAND_DB_ROLE`, `SAND_DB_ACCEPT_BEHIND`), when `SAND_DB_TOKEN` is set without `SAND_DB_URL`, or when the URL is not HTTP(S), has credentials, or is not on `localhost` and has no token. The deploy (`scripts/deploy-control.ts`) reads the token from its environment variable `SAND_DB_TOKEN` (never from the profile; the release workflow passes the secret `SAND_DB_TOKEN` to the Deploy step only) and gives it to the app as the secret `sand-db-token`. Then the app has no file, replica or Litestream variable and no disk. The storage account and its replica container stay: the release files and the session files are there, and a rollback to the file store restores from the replica.
+
+**Writes.** Each write is atomic as with the file: a multi-statement write (`Db.write`) is one Hrana batch, one request and one transaction on the server. A transaction that reads between its writes (`Db.tx`) is a Hrana interactive transaction; its writes wait in the client and go with its next read or with the commit, thus a transaction costs one request per read plus one. The migration at start is three requests for each of the two schemas.
+
+**Unavailable.** A refused or reset connection, a 502, 503 or 504 of the ingress, or a closed stream of the database gives `UnavailableError`: the request gets 503 with `Retry-After`, as during a handoff of the file store. The client does not retry. A commit that fails this way may have committed on the server.
+
+**Limits of the sqliteless store.** The control plane runs one copy (`maxReplicas: 1`), but there is no lease in the control plane: during a deploy the old and the new revision run together and both run the periodic work (the egress renewal, the notifications, the Docker idle checks, the relay life, the retirement sweep). Their writes are atomic, but one item can be done twice. Some state is in the memory of the process (the waiters of a rule change and of a renewal, a cache of the backfill); the other revision does not see it. Two revisions that start at the same time can run the migration together: one of them can fail its start with `duplicate column name`, and the platform starts it again. A process that ends in a transaction leaves the transaction open on the server until its stream expires (about 20 to 40 seconds with the tested version); the writes of other copies get `SQLITE_BUSY` until then.
+
+**Tests.** `test/test-db.ts` runs the store tests, the session store tests, the egress ticket tests and the `Db` tests (`test/db-libsql.test.ts`) on the file store, on `DbStore` over a local SQLite memory database, and, with `SAND_TEST_SQLITELESS_URL` (and `SAND_TEST_SQLITELESS_TOKEN` for a server with auth), on a sqliteless database. The CI job `test-sqliteless` runs the full suite with a sqliteless image and Azurite. The other tests use the file store.
 
 ## The store: one SQLite writer with Litestream
 

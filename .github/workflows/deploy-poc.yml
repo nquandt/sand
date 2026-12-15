@@ -242,6 +242,9 @@ jobs:
           # Optional (platform ADR 0009): the status endpoint for the platform dashboard. Both or nothing.
           PLATFORM_STATUS_KEY: ${{ secrets.PLATFORM_STATUS_KEY }}
           PLATFORM_DASHBOARD_IDS: ${{ vars.PLATFORM_DASHBOARD_IDS }}
+          # Only with the profile field store.url (the sqliteless store): the bearer token of the database. Only this
+          # step gets it; the deploy gives it to the app as a secret and never prints it.
+          SAND_DB_TOKEN: ${{ secrets.SAND_DB_TOKEN }}
         run: |
           dir="$RUNNER_TEMP/sand-poc"
           # --base-image-if-needed: a new disk image only when the newest one has an older recipe (or there is none).

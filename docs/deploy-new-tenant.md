@@ -187,7 +187,7 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
    | `--prefix <prefix>` | The start of the resource names. Default `sand`. |
    | `--app-name <app name>` | The name of the API app registration. Default `sand-control-plane`. |
    | `--sandbox-resource-group <name>`, `--sandbox-region <region>`, `--sandbox-image <disk image>` | Where the sandbox group is, and the default disk image. |
-   | `--min-replicas 0\|1`, `--sync-interval <time>` | The store is SQLite with Litestream (the only store; `--store` takes only `sqlite`). `--min-replicas 0` (the default) scales to zero and has the lowest cost. See `docs/control-plane.md`. |
+   | `--min-replicas 0\|1`, `--sync-interval <time>` | The store is SQLite with Litestream by default (`--store` takes only `sqlite`); the profile field `store: { "url": "https://<host>/<db>/" }` selects a sqliteless database, with its token in the environment variable `SAND_DB_TOKEN` ("The two stores"). `--min-replicas 0` (the default) scales to zero and has the lowest cost. See `docs/control-plane.md`. |
    | `--release-dir <folder>`, `--no-release` | The `sand` programs for `sand update`. |
    | `--no-web` | No web app and no terminals. |
    | `--build local` | Build a missing image (`sand-control`, and `iroh-relay` with `--docker-relay`) with the local `docker buildx` and push it. Without it, a missing image stops the deploy. |

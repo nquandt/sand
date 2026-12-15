@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, tarExtractCall, waitForRelayProvisioningState } from "../scripts/deployment-config.ts";
+import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, parseStoreUrl, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, storeParameters, tarExtractCall, waitForRelayProvisioningState } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -168,6 +168,45 @@ test("a profile or a flag that asks for the removed PostgreSQL store fails with 
   // The flag wins over the profile, as for every option: an explicit --store sqlite deploys SQLite.
   expect(parseDeploymentArgs(["--store", "sqlite"], profile({ store: "postgres" })).values.store).toBe("sqlite");
   expect(parseDeploymentArgs([], profile()).values.store).toBe("sqlite");
+});
+
+test("the profile field store { url } selects the sqliteless store; the token is never in the profile", () => {
+  const remote = parseDeploymentArgs([], profile({ store: { url: "https://db.example.test/sand/" } }));
+  expect(remote.values.store).toBe("sqliteless");
+  expect(remote.storeUrl).toBe("https://db.example.test/sand/");
+  // No store field, or "sqlite": the file store, with no URL.
+  expect(parseDeploymentArgs([], profile()).storeUrl).toBeUndefined();
+  expect(parseDeploymentArgs([], profile({ store: "sqlite" })).storeUrl).toBeUndefined();
+  // The flag wins over the profile: --store sqlite deploys the file store.
+  const flag = parseDeploymentArgs(["--store", "sqlite"], profile({ store: { url: "https://db.example.test/sand/" } }));
+  expect(flag.values.store).toBe("sqlite");
+  expect(flag.storeUrl).toBeUndefined();
+  // "sqliteless" with no URL, as a profile string or a flag, is refused.
+  expect(() => parseDeploymentArgs([], profile({ store: "sqliteless" }))).toThrow("--store must be sqlite");
+  expect(() => parseDeploymentArgs(["--store", "sqliteless"], profile())).toThrow("--store must be sqlite");
+  expect(() => parseStoreUrl({ url: "https://db.example.test/sand/", token: "x" })).toThrow("the token is not in the profile; give it in the environment variable SAND_DB_TOKEN");
+  expect(() => parseStoreUrl({ url: "https://db.example.test/sand/", authToken: "x" })).toThrow("SAND_DB_TOKEN");
+  expect(() => parseStoreUrl({ url: "https://db.example.test/sand/", other: 1 })).toThrow('unknown field "other"');
+  for (const url of ["http://db.example.test/sand/", "https://u:p@db.example.test/sand/", "https://db.example.test/sand/?a=1", "https://db.example.test/sand/#x"]) {
+    expect(() => parseStoreUrl({ url })).toThrow("HTTPS URL without credentials");
+  }
+  for (const url of ["https://db.example.test/", "https://db.example.test/sand"]) expect(() => parseStoreUrl({ url })).toThrow('ends with "/"');
+  for (const value of [null, [], { url: 42 }, { url: "not a url" }]) expect(() => parseStoreUrl(value)).toThrow();
+});
+
+test("the store parameters of the template: none for the file store; the URL and the token of SAND_DB_TOKEN otherwise", () => {
+  // The file store adds no parameter: the deployment of a profile without store stays the same.
+  expect(storeParameters(undefined, { SAND_DB_TOKEN: "ignored" })).toEqual({});
+  expect(storeParameters("https://db.example.test/sand/", { SAND_DB_TOKEN: " secret " })).toEqual({ storeUrl: "https://db.example.test/sand/", storeToken: "secret" });
+  for (const env of [{}, { SAND_DB_TOKEN: " " }]) {
+    let message = "";
+    try {
+      storeParameters("https://db.example.test/sand/", env);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("SAND_DB_TOKEN is missing or empty");
+  }
 });
 
 test("reuse requires explicit UUID API and public-client IDs and an exposed scope name", () => {

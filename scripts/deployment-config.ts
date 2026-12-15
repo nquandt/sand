@@ -122,6 +122,45 @@ export const POSTGRES_REMOVED =
   "There is no migration tool for the data of a PostgreSQL deployment: read the upgrade note of the release that " +
   "removed it (docs/upgrades, \"PostgreSQL store removed\") before a deploy";
 
+/**
+ * The other store (docs/control-plane.md, "The two stores"): the profile field `store: { "url": "https://<host>/<db>/" }`,
+ * a sqliteless database over Hrana. The token is never in the profile: the deploy reads it from SAND_DB_TOKEN.
+ */
+export function parseStoreUrl(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error('store must be "sqlite" or an object { "url": "https://<host>/<db>/" }');
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (key === "token" || key === "authToken") throw new Error(`store.${key} is refused: the token is not in the profile; give it in the environment variable SAND_DB_TOKEN`);
+    if (key !== "url") throw new Error(`store has an unknown field "${key}"`);
+  }
+  let url: URL;
+  try {
+    if (typeof raw.url !== "string") throw new Error();
+    url = new URL(raw.url);
+  } catch {
+    throw new Error('store.url must be the HTTPS URL of the sqliteless database, for example "https://<host>/sand/"');
+  }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw new Error("store.url must be an HTTPS URL without credentials, query, or fragment");
+  }
+  if (url.pathname === "/" || !url.pathname.endsWith("/")) throw new Error('store.url must name the database with a path that ends with "/", for example "https://<host>/sand/"');
+  return url.href;
+}
+
+/**
+ * The template parameters of the store: none for the file store (the parameters stay as before), else the URL and the
+ * token from the environment (SAND_DB_TOKEN; the release workflow gives the secret). The token is never in a message.
+ */
+export function storeParameters(storeUrl: string | undefined, env: Record<string, string | undefined>): { storeUrl: string; storeToken: string } | Record<string, never> {
+  if (!storeUrl) return {};
+  const token = env.SAND_DB_TOKEN?.trim() ?? "";
+  if (!token) {
+    throw new Error("the profile sets store.url (sqliteless), but the environment variable SAND_DB_TOKEN is missing or empty: " +
+      "set it to the bearer token of the database (it is never in the profile)");
+  }
+  return { storeUrl, storeToken: token };
+}
+
 /** The text of a profile or a flag with `gateway: "bundled"`, removed in 0.19.0. */
 export const BUNDLED_REMOVED =
   'gateway "bundled" is removed: Sand no longer deploys Switchboard (0.19.0). Deploy Switchboard from its repository ' +
@@ -369,6 +408,7 @@ export function sandboxGroupIdentityKinds(shown: string): string[] {
 /** Merge defaults, a JSON profile, then only explicitly supplied command-line flags. No Azure calls. */
 export function parseDeploymentArgs(args: string[], profileText?: string, now = new Date()) {
   const profile: Partial<Record<keyof typeof options, string | boolean>> = {};
+  let storeUrl: string | undefined;
   if (profileText !== undefined) {
     const raw: unknown = JSON.parse(profileText);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("deployment config must be a JSON object");
@@ -401,6 +441,9 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
       } else if (key === "token-audience-deny") {
         const list = parseTokenAudienceDeny(JSON.stringify(value), "tokenAudienceDeny");
         if (list) profile[key] = JSON.stringify(list);
+      } else if (key === "store" && typeof value === "object") {
+        storeUrl = parseStoreUrl(value);
+        profile[key] = "sqliteless";
       } else if (key === "budget-amount" || key === "min-replicas") {
         if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${field} must be a number`);
         profile[key] = String(value);
@@ -502,7 +545,12 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
   if (serviceId) throw new Error(`services app ${serviceId} cannot be the Sand API or CLI app`);
   if (values.build !== undefined && values.build !== "local") throw new Error("--build must be local (a build with the local docker buildx); CI builds the images otherwise");
   if (values.store === "postgres") throw new Error(POSTGRES_REMOVED);
-  if (values.store !== "sqlite") throw new Error("--store must be sqlite (the only store)");
+  // The sqliteless store comes only from the profile (it has the URL); a flag --store sqlite wins over it.
+  if (values.store === "sqliteless" && !explicit.has("store") && storeUrl) {
+    // The file store's flags do not apply: the database service keeps its own lease and replica.
+  } else if (values.store !== "sqlite") {
+    throw new Error('--store must be sqlite (the file store); the sqliteless store is the profile field store: { "url": "https://<host>/<db>/" }');
+  } else storeUrl = undefined;
   if (!["0", "1"].includes(values["min-replicas"]!)) throw new Error("--min-replicas must be 0 or 1");
   let budget: { budgetAmount: number; budgetEmail: string; budgetStartDate: string; budgetEndDate: string } | undefined;
   if (["budget-amount", "budget-email", "budget-start-date", "budget-end-date"].some((key) => values[key as keyof typeof values] !== undefined)) {
@@ -525,7 +573,7 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
     }
     budget = { budgetAmount: amount, budgetEmail: email, budgetStartDate: `${start}T00:00:00Z`, budgetEndDate: `${end}T00:00:00Z` };
   }
-  return { values, reuse, budget, notes };
+  return { values, reuse, budget, notes, storeUrl };
 }
 
 /** Values passed to Bicep; person callers always include the Sand CLI and web app client IDs. */
