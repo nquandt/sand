@@ -29,9 +29,9 @@ const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_user
 const enabled = process.env.SAND_TEST_BUILDKIT === "1" && process.platform === "linux";
 const root = join(import.meta.dir, "..");
 
-/** The images of the test, by digest (alpine 3.22, and oven/bun 1.3.14 alpine for the egress proxy). */
+/** The images of the test, by digest (alpine 3.22, and oven/bun 1.4.5 alpine for the egress proxy). */
 const ALPINE = `${MIRROR}/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`;
-const BUN = `${MIRROR}/oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0`;
+const BUN = `${MIRROR}/oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b`;
 /** A `# syntax=` frontend, by digest (docker/dockerfile 1.29.0). */
 const FRONTEND = `${MIRROR}/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183`;
 /**
