@@ -63,6 +63,9 @@ const options = {
   "base-image-if-needed": { type: "boolean", default: false },
   // A disk image under a test name, made the same way, and nothing else: no service, no settings (stageImagePlan).
   "stage-image": { type: "string" },
+  // The base image in a registry, by digest (ghcr.io/<owner>/sand-base@sha256:<digest>): the disk image is made from it
+  // (aca --image), not built by the platform from this checkout (aca --source). GitHub Actions builds it (deploy-poc.yml).
+  "base-image-ref": { type: "string" },
   // The relay of the Docker tunnel (docs/docker-design.md, "Slice 3 of the relay: built"). Off by default.
   "docker-relay": { type: "boolean", default: false },
   "relay-address-space": { type: "string", default: "10.61.0.0/16" },
@@ -87,7 +90,7 @@ const fields = {
   identities: "identities", releaseDir: "release-dir", services: "services",
   personClients: "person-clients", webOrigins: "web-origins", gateway: "gateway", gateways: "gateway",
   mcpServers: "mcp-servers", noRelease: "no-release", noWeb: "no-web", appsOnly: "apps-only",
-  baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", stageImage: "stage-image", diskIdentity: "disk-identity",
+  baseImage: "base-image", baseImageIfNeeded: "base-image-if-needed", stageImage: "stage-image", baseImageRef: "base-image-ref", diskIdentity: "disk-identity",
   dockerRelay: "docker-relay", relayAddressSpace: "relay-address-space", buildkitMirror: "buildkit-mirror",
   notifyTeams: "notify-teams",
   gitRepositories: "git-repositories", tokenAudienceDeny: "token-audience-deny", feeds: "feeds",
@@ -349,6 +352,45 @@ export function diskImagePlan(
   };
 }
 
+/** The repository of the base image in the registry (GitHub Actions builds and pushes it; deploy-poc.yml, job "image"). */
+export const BASE_REPOSITORY = "sand-base";
+
+/**
+ * The tags of the base image: `recipe-<recipe>` (one image for each recipe: the same tag is never built again) and the
+ * release version. The deploy takes the image by digest, never by tag.
+ */
+export function baseImageTags(recipe: number, version: string): string[] {
+  return [`recipe-${recipe}`, version];
+}
+
+/** An image by digest: `<registry>/<repository>@sha256:<64 hex>`, lower case. */
+const IMAGE_BY_DIGEST = /^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$/;
+
+/**
+ * The option `--base-image-ref` (profile "baseImageRef"): the base image by digest. A tag is refused, so the disk image
+ * is the image that the workflow built and checked, and a moved tag cannot change it.
+ */
+export function parseBaseImageRef(value: string): string {
+  const ref = value.trim();
+  if (!IMAGE_BY_DIGEST.test(ref)) {
+    throw new Error(`--base-image-ref: "${value}" is not an image by digest (<registry>/<repository>@sha256:<64 hex digits>, lower case; for example ghcr.io/<owner>/${BASE_REPOSITORY}@sha256:...)`);
+  }
+  return ref;
+}
+
+/**
+ * The arguments of `aca sandboxgroup disk create` (after the global options): from the image `imageRef` (`--image`; a
+ * public image needs no `--username`, `--token` or `--identity`), else from the build context in the working folder
+ * (`--source .`; the platform builds images/base/Dockerfile). The labels are the same in both cases.
+ */
+export function diskCreateArgs(input: { group: string; name: string; recipe: number; version: string; imageRef?: string }): string[] {
+  return [
+    "sandboxgroup", "disk", "create", "--group", input.group, "--name", input.name,
+    ...(input.imageRef ? ["--image", input.imageRef] : ["--source", "."]),
+    "--label", `sand.recipe=${input.recipe}`, "--label", `sand.version=${input.version}`, "-o", "json",
+  ];
+}
+
 /** A name of a disk image of the sandbox group: letters, digits, `.`, `_` and `-`, at most 63, a letter or digit first. */
 const DISK_IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
@@ -367,6 +409,7 @@ export function stageImagePlan(values: {
   "sandbox-image"?: string;
   "base-image"?: boolean;
   "base-image-if-needed"?: boolean;
+  "base-image-ref"?: string;
   "apps-only"?: boolean;
 }): { name: string; notes: string[] } | null {
   const name = values["stage-image"];
@@ -389,6 +432,7 @@ export function stageImagePlan(values: {
   const notes = [
     `--stage-image ${name}: only the disk image "${name}" is made; the service, its settings and the default disk image do not change`,
     ...(left.length ? [`--stage-image: ${left.join(" and ")} ${left.length === 1 ? "is" : "are"} left out (a deploy with no --stage-image makes the default disk image)`] : []),
+    ...(values["base-image-ref"] ? [`--stage-image ${name}: made from the image ${values["base-image-ref"]} (--base-image-ref), not built from this checkout`] : []),
   ];
   return { name, notes };
 }
@@ -533,8 +577,10 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
   const personIds = values["person-clients"] ? (JSON.parse(values["person-clients"]) as string[]) : [];
   const overlap = serviceIds.find((id) => personIds.includes(id));
   if (overlap) throw new Error(`services app ${overlap} cannot also be in personClients`);
+  // Empty (a workflow with no image) is the same as not set: the disk image is built from the source.
+  if (values["base-image-ref"] !== undefined) values["base-image-ref"] = values["base-image-ref"].trim() ? parseBaseImageRef(values["base-image-ref"]) : undefined;
   if (values["disk-identity"] !== undefined) {
-    console.warn("warning: diskIdentity / --disk-identity is obsolete and has no effect: the platform builds the disk image from the source, with no pull");
+    console.warn("warning: diskIdentity / --disk-identity is obsolete and has no effect: the disk image needs no identity (built from the source, or a public image of --base-image-ref)");
   }
   const users = allowedUsers(values["allowed-users"] === undefined ? undefined : userList(values["allowed-users"], "allowedUsers / --allowed-users"));
   values["allowed-users"] = JSON.stringify(users);

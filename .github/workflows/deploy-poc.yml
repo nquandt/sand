@@ -3,6 +3,8 @@ name: deploy-poc
 # Deploy the control plane to the POC (scripts/deploy-control.ts). A tag "v<version>" deploys it after the release
 # workflow made the GitHub Release (release.yml calls this workflow). By hand: Actions > deploy-poc > Run workflow, with a tag.
 # The job "image" builds and pushes the images (GitHub Actions builds, the registry only stores); the deploy does not build.
+# That includes the base image of the sandboxes (sand-base): the deploy makes the disk image of the sandbox group from
+# it, by digest (--base-image-ref), when the recipe is newer than the newest disk image.
 # The setup (Azure federated credential, roles, the "poc" environment and its secrets) is in docs/deploy-github-actions.md.
 # All jobs run on GitHub-hosted runners.
 on:
@@ -28,10 +30,20 @@ jobs:
   # profile; the registry only stores them (no ACR Task: its build time is billed). The layers are cached in the
   # GitHub Actions cache. A tag that is in the registry is not
   # built again (the relay image is built only for a new version or content of images/relay).
+  # The base image sand-base (images/base/Dockerfile) is ensured on each run, but built only for a new recipe: the
+  # tag recipe-<recipe> names one image for each recipe (test/base-recipe.test.ts keeps a recipe to one content). This
+  # job has no Azure login, so it cannot see whether the deploy needs a new disk image; a check of the tag is a few
+  # seconds, and the build of a new recipe happens once (the first deploy of that recipe), not on each deploy. Its
+  # digest goes to the deploy job (output base_image_ref); the deploy uses it only when it makes a new disk image.
   image:
     runs-on: ubuntu-24.04
     environment: poc
-    timeout-minutes: 45
+    # A new recipe of the base image with a cold layer cache builds sand-link, sand-iroh and the bridge from source.
+    timeout-minutes: 60
+    outputs:
+      # ghcr.io/<owner>/sand-base@sha256:<digest>, or empty when the package is not public yet (the deploy then builds
+      # the disk image from the source, as before).
+      base_image_ref: ${{ steps.base.outputs.ref }}
     # The images go to the GitHub Container Registry (ghcr.io/<owner>) with the GITHUB_TOKEN.
     permissions:
       contents: read
@@ -83,6 +95,7 @@ jobs:
           CONTROL_TAG: ${{ steps.plan.outputs.control_tag }}
           RELAY: ${{ steps.plan.outputs.relay }}
           RELAY_TAG: ${{ steps.plan.outputs.relay_tag }}
+          BASE_RECIPE: ${{ steps.plan.outputs.base_recipe }}
         run: |
           # True when the repository $1 has the tag $2. A repository with no image yet has no tags.
           has() {
@@ -99,6 +112,11 @@ jobs:
             echo "iroh-relay:$RELAY_TAG is in the registry"; echo "relay=false" >> "$GITHUB_OUTPUT"
           else
             echo "iroh-relay:$RELAY_TAG: build"; echo "relay=true" >> "$GITHUB_OUTPUT"
+          fi
+          if has sand-base "recipe-$BASE_RECIPE"; then
+            echo "sand-base:recipe-$BASE_RECIPE is in the registry: not built again"; echo "base=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sand-base:recipe-$BASE_RECIPE: build"; echo "base=true" >> "$GITHUB_OUTPUT"
           fi
       # The pinned BuildKit image of the sandboxes, copied by digest (no build) when the profile has buildkitMirror.
       - name: Mirror the BuildKit image
@@ -118,7 +136,7 @@ jobs:
           if [ "$digest" != "$DIGEST" ]; then echo "::error::$MIRROR:$TAG has the digest $digest, not $DIGEST"; exit 1; fi
           echo "$MIRROR:$TAG = $DIGEST"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.registry.outputs.control == 'true' || steps.registry.outputs.relay == 'true'
+        if: steps.registry.outputs.control == 'true' || steps.registry.outputs.relay == 'true' || steps.registry.outputs.base == 'true'
       # One image manifest for linux/amd64: no provenance or SBOM attestation, thus no image index.
       - name: Build and push sand-control
         if: steps.registry.outputs.control == 'true'
@@ -155,12 +173,76 @@ jobs:
           provenance: false
           sbom: false
           tags: ${{ steps.plan.outputs.registry }}/iroh-relay:${{ steps.plan.outputs.relay_tag }}
+          cache-from: type=gha,scope=iroh-relay
+          cache-to: type=gha,mode=max,scope=iroh-relay
+      # The base image: the same build context as the deploy gives `aca sandboxgroup disk create --source` (the
+      # committed files, images/base/Dockerfile at the root with the recipe in SAND_IMAGE_VERSION; writeBaseContext of
+      # scripts/images.ts).
+      - name: Base image build context
+        id: base_context
+        if: steps.registry.outputs.base == 'true'
+        env:
+          BASE_RECIPE: ${{ steps.plan.outputs.base_recipe }}
+        run: |
+          dir="$RUNNER_TEMP/base-context"
+          recipe=$(bun scripts/images.ts base-context "$dir")
+          if [ "$recipe" != "$BASE_RECIPE" ]; then echo "::error::the base context has the recipe $recipe, not $BASE_RECIPE"; exit 1; fi
+          echo "context=$dir" >> "$GITHUB_OUTPUT"
+      # Tagged recipe-<recipe> and <version> (baseImageTags of scripts/deployment-config.ts). The package must be public
+      # (one time, after its first push): the platform pulls it with no credential.
+      - name: Build and push sand-base
+        id: base_build
+        if: steps.registry.outputs.base == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.base_context.outputs.context }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.plan.outputs.base_tags }}
+          cache-from: type=gha,scope=sand-base
+          cache-to: type=gha,mode=max,scope=sand-base
+      # The digest of sand-base:recipe-<recipe> for the deploy. An image of an earlier run also gets the version tag
+      # (a copy of the tag, the same manifest). The platform pulls with no credential: an anonymous pull of the
+      # manifest checks that the package is public. If it is not, the ref is empty and the deploy builds the disk image
+      # from the source (slow, but it works), with a warning here.
+      - name: Base image digest
+        id: base
+        env:
+          IMAGE: ${{ steps.plan.outputs.registry }}/sand-base
+          RECIPE: ${{ steps.plan.outputs.base_recipe }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BUILT: ${{ steps.registry.outputs.base }}
+          BUILT_DIGEST: ${{ steps.base_build.outputs.digest }}
+        run: |
+          if [ "$BUILT" != "true" ]; then
+            docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE:recipe-$RECIPE"
+          fi
+          # The manifest in a file (a failed read stops the step; a pipe would hash an empty text).
+          manifest="$RUNNER_TEMP/sand-base-manifest.json"
+          docker buildx imagetools inspect --raw "$IMAGE:recipe-$RECIPE" > "$manifest"
+          digest="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
+          rm -f "$manifest"
+          if [ "$BUILT" = "true" ] && [ "$digest" != "$BUILT_DIGEST" ]; then
+            echo "::error::$IMAGE:recipe-$RECIPE has the digest $digest, not $BUILT_DIGEST of the build"; exit 1
+          fi
+          echo "$IMAGE:recipe-$RECIPE = $digest"
+          path="${IMAGE#ghcr.io/}"
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:$path:pull" | jq -r '.token // empty' || true)
+          accept="application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+          if [ -n "$token" ] && curl -fsS -o /dev/null -H "Authorization: Bearer $token" -H "Accept: $accept" "https://ghcr.io/v2/$path/manifests/$digest"; then
+            echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::$IMAGE cannot be pulled with no credential: make the package public (GitHub > Packages > sand-base > Package settings > Change visibility). Until then the deploy builds the disk image from the source (about 25 minutes)."
+          fi
 
   deploy:
     needs: image
     runs-on: ubuntu-24.04
     environment: poc
-    # A new disk image of the base image (a new recipe) adds about 25 minutes.
+    # A new disk image (a new recipe) is made from the base image of the job "image" (a pull); from the source (no
+    # public package yet) it adds about 25 minutes.
     timeout-minutes: 90
     # One deploy at a time, also when release.yml calls this workflow. A second run waits; it does not stop a running deploy.
     concurrency:
@@ -235,6 +317,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          # The base image by digest from the job "image" (empty: the package is not public; the disk image is then
+          # built from the source).
+          BASE_IMAGE_REF: ${{ needs.image.outputs.base_image_ref }}
           # For a new Azure login after a disk image (the federated assertion of azure/login lives about 5 minutes,
           # AADSTS700024): the script logs in again with a new GitHub OIDC token (scripts/deploy-control.ts, githubRelogin).
           SAND_LOGIN_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
@@ -254,6 +339,8 @@ jobs:
           args=(--config "$dir/poc.json" --skip-entra --base-image-if-needed)
           if [ -f "$dir/identities.json" ]; then args+=(--identities "$dir/identities.json"); fi
           if [ "$RELEASE" != "true" ]; then args+=(--no-release); fi
+          # Used only when the deploy makes a new disk image.
+          if [ -n "$BASE_IMAGE_REF" ]; then args+=(--base-image-ref "$BASE_IMAGE_REF"); fi
           bun scripts/deploy-control.ts "${args[@]}"
 
       # Optional (platform ADR 0009): tell the platform dashboard about this deploy. It never fails the deploy.

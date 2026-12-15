@@ -1,73 +1,19 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { baseDigest, imageFiles, inputPaths, RECIPE_LOCK } from "../scripts/base-recipe.ts";
 import { IMAGE_VERSION } from "../src/version.ts";
+
+// The inputs and their digest are in scripts/base-recipe.ts (CI also reads the list: it builds the base image on a pull
+// request that changes one of them).
+export { importClosure } from "../scripts/base-recipe.ts";
 
 // A deploy rebuilds the sand-base disk only when IMAGE_VERSION changes. Thus a change in
 // images/base (or in a program that the image builds) without a new recipe never reaches the sandboxes (see commit ca32bb1).
 // images/base/recipe.lock keeps one line "<recipe> <sha256>" for each recipe.
 const root = join(import.meta.dir, "..");
 const base = join(root, "images", "base");
-const LOCK = "recipe.lock";
-
-function files(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(dir, entry.name);
-    return entry.isDirectory() ? files(path) : [path];
-  });
-}
-
-// The image also has programs that its Dockerfile builds or copies from outside images/base: sand-bridge (compiled
-// from src/bridge/main.ts and its imports), the egress proxy (src/proxy/proxy.ts and its imports), the Docker broker
-// and the port forwarder (src/docker-broker/broker.ts and forwarder.ts with names.ts, from recipe 17) and sand-link (link/). Their files are in the digest too (from recipe
-// 11). The lines of recipes 10 and older have the digest of images/base only.
-const IMAGE_ENTRIES = ["src/bridge/main.ts", "src/proxy/proxy.ts", "src/docker-broker/broker.ts", "src/docker-broker/forwarder.ts", "src/docker-host/tunnel.ts", "src/docker-host/dial.ts"];
-const IMAGE_TREES = ["link/src", "tools/sand-iroh/src"];
-const IMAGE_FILES = ["link/Cargo.toml", "link/Cargo.lock", "tools/sand-iroh/Cargo.toml", "tools/sand-iroh/Cargo.lock"];
-
-/** The files that an entry imports, with the entry, not the node: modules. "@sand/<package>" is packages/<package>/src. */
-export function importClosure(entries: string[]): string[] {
-  const transpiler = new Bun.Transpiler({ loader: "ts" });
-  const seen = new Set<string>();
-  const visit = (path: string) => {
-    if (seen.has(path)) return;
-    seen.add(path);
-    const source = readFileSync(path, "utf8").replace(/^#!.*/, "");
-    for (const { path: spec } of transpiler.scanImports(source)) {
-      let target: string;
-      if (spec.startsWith(".")) target = join(dirname(path), spec);
-      else if (spec.startsWith("@sand/")) {
-        const [, pkg, ...rest] = spec.split("/");
-        target = join(root, "packages", pkg!, "src", ...(rest.length ? rest : ["index.ts"]));
-      } else if (spec.startsWith("node:")) continue;
-      else throw new Error(`${relative(root, path)} imports "${spec}": the image build has no node_modules for it`);
-      if (!existsSync(target) && existsSync(`${target}.ts`)) target = `${target}.ts`;
-      if (!existsSync(target)) throw new Error(`${relative(root, path)} imports "${spec}", and ${relative(root, target)} does not exist`);
-      visit(target);
-    }
-  };
-  for (const entry of entries) visit(join(root, entry));
-  return [...seen];
-}
-
-function imageFiles(): Array<{ name: string; path: string }> {
-  const fromBase = files(base).filter((p) => relative(base, p) !== LOCK).map((path) => ({ name: relative(base, path), path }));
-  const fromRoot = [...importClosure(IMAGE_ENTRIES), ...IMAGE_TREES.flatMap((d) => files(join(root, d))), ...IMAGE_FILES.map((f) => join(root, f))]
-    .map((path) => ({ name: `/${relative(root, path)}`, path }));
-  return [...fromBase, ...fromRoot].map((f) => ({ ...f, name: f.name.replaceAll("\\", "/") }))
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-}
-
-function baseDigest(): string {
-  const hash = createHash("sha256");
-  for (const { name, path } of imageFiles()) {
-    // Git checks out text with LF; normalize CRLF so a Windows checkout gets the same digest.
-    const body = readFileSync(path).toString("latin1").replaceAll("\r\n", "\n");
-    hash.update(`${name}\0${body.length}\0`).update(body, "latin1");
-  }
-  return hash.digest("hex");
-}
+const LOCK = RECIPE_LOCK;
 
 function lock(): Array<{ recipe: number; digest: string }> {
   return readFileSync(join(base, LOCK), "utf8").split("\n").map((line) => line.trim())
@@ -99,4 +45,14 @@ test("a change in images/base has a new IMAGE_VERSION", () => {
   if (!current) throw new Error(`images/base/${LOCK} has no line for recipe ${IMAGE_VERSION}. Add "${IMAGE_VERSION} ${digest}".`);
   if (current.digest !== digest) throw new Error(message);
   expect(Math.max(...lock().map((e) => e.recipe))).toBe(IMAGE_VERSION);
+});
+
+test("the input paths of CI are the files of the digest, with recipe.lock", () => {
+  const paths = inputPaths();
+  expect(paths).toContain("images/base/Dockerfile");
+  expect(paths).toContain("images/base/recipe.lock");
+  expect(paths).toContain("src/bridge/main.ts");
+  expect(paths).toContain("link/Cargo.lock");
+  expect(paths.length).toBe(imageFiles().length + 1);
+  for (const path of paths) expect(path).not.toMatch(/^\/|\\/);
 });

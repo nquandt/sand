@@ -116,7 +116,12 @@ before and after a disk image build, and before the relay and the service (`fres
 `scripts/deployment-config.ts`). A deploy from a computer (the `az login` of a person) does not do this.
 
 The workflow deploys with `--base-image-if-needed`: when the newest disk image of the sandbox group has an older recipe
-than the tag (or there is none), the deploy makes a new one (about 25 minutes more); else it shows "not made again". The
+than the tag (or there is none), the deploy makes a new one; else it shows "not made again". The job "image" builds the
+base image `ghcr.io/<owner>/sand-base` for a new recipe (GitHub Actions layer cache, tags `recipe-<recipe>` and
+`<version>`) and gives its digest to the deploy (`--base-image-ref`), so the platform makes the disk image from that
+image, not from the source. The package must be public (one time, after its first push: GitHub > Packages > `sand-base`
+> Package settings > Change visibility); until then the job "image" gives a warning and the deploy builds the disk image
+from the source (about 25 minutes more). The
 sign-in of the workflow gets the role "Container Apps SandboxGroup Data Owner" on the sandbox group for it
 (`docs/deploy-new-tenant.md`, section 4).
 

@@ -280,8 +280,11 @@ The image is the name or the ID of a private disk image of the sandbox group,
 or the name of a public disk image (for example `ubuntu`). The default is
 `sand-base`. Make that disk image one time for each sandbox group. This is a
 deployment task, thus it uses the `aca` program (Azure Container Apps CLI).
-The platform builds the disk image from the source of this repository: no
-registry, no pull, so the sandbox group needs no managed identity.
+The platform builds the disk image from the source of this repository (no
+registry, no pull), or makes it from the public base image
+`ghcr.io/<owner>/sand-base` by digest (`--base-image-ref`; the deploy-poc
+workflow builds that image). Either way the sandbox group needs no managed
+identity.
 
 `bun scripts/deploy-control.ts --base-image` does this and adds the labels
 `sand.recipe` and `sand.version` to the disk image (see
