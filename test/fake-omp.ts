@@ -3,7 +3,8 @@
  * with fewer fields. The text of a prompt selects the script:
  *
  * - "tool": a bash tool call with an approval. "Approve" runs it; a different answer denies it.
- * - "slow": a bash tool call that runs until `abort`, or 5 seconds.
+ * - "slow": a bash tool call that runs until `abort`, the end of the standard input, or 5 seconds.
+ * - "until stopped": as "slow", with no end after 5 seconds.
  * - "crash": the process stops with the exit code 3 in the turn.
  * - "question": an `ask` call with one `select` request, in the order of omp 18.22.2: the request, then
  *   `tool_execution_start`; the answer ends the call.
@@ -17,7 +18,8 @@
  *
  * The end of the standard input (the client disconnected) acts as omp 18.22.2 (recorded with a fake model, E8a fix):
  * each open `ask` call fails with "RPC client disconnected before extension UI response completed", then omp sends
- * `cancel` for its request and an aborted model turn, and exits with 0 (no `agent_end`, no `prompt_result`). SIGTERM
+ * `cancel` for its request and an aborted model turn, and exits with 0 (no `agent_end`, no `prompt_result`). With no
+ * open `ask` call, a running turn is aborted the same way (its running tool ends as aborted). SIGTERM
  * stops it with nothing more on the standard output (the default signal action, as omp).
  *
  * SAND_FAKE_OMP_LOG: a file. The fake appends its arguments and each command to it.
@@ -49,8 +51,25 @@ function waitForAnswer(id: string): Promise<any> {
   return promise;
 }
 
-/** The end of the standard input with open `ask` dialogs: the order of omp 18.22.2 (`RpcPendingExtensionRequests.rejectAll`, then the abort of the agent). */
+/**
+ * The end of the standard input: the order of omp 18.22.2 (`RpcPendingExtensionRequests.rejectAll` for the open `ask`
+ * dialogs, then the abort of the agent), and the exit with 0. A running turn gets no `agent_end` and no `prompt_result`.
+ */
 async function disconnected() {
+  const turn = running;
+  if (turn && !asks.size) {
+    // The abort of the agent ends a running tool (as "slow"), and the model turn ends as aborted. `running` is null
+    // first: the script of the prompt stops after its tool and sends no end of the prompt.
+    running = null;
+    turn.aborted = true;
+    turn.wake?.();
+    await sleep(0);
+    const aborted = { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request was aborted" };
+    const abortedId = `msg-${++messages}`;
+    send({ type: "message_start", messageId: abortedId, message: aborted });
+    send({ type: "message_end", messageId: abortedId, message: aborted });
+    send({ type: "turn_end", message: aborted });
+  }
   for (const [requestId, toolCallId] of asks) {
     const error = "RPC client disconnected before extension UI response completed";
     const result = { content: [{ type: "text", text: error }], details: {} };
@@ -165,9 +184,10 @@ async function prompt(id: string, text: string) {
     });
     if (turn.aborted) return end(id, "aborted");
     await say(ok ? "The folder has notes.txt." : "I did not run the command.");
-  } else if (text.includes("slow")) {
+  } else if (text.includes("slow") || text.includes("until stopped")) {
+    const endless = text.includes("until stopped");
     await tool("sleep 30", (t) => new Promise((resolve) => {
-      const timer = setTimeout(() => resolve({ ok: true, text: "slept" }), 5000);
+      const timer = endless ? undefined : setTimeout(() => resolve({ ok: true, text: "slept" }), 5000);
       t.wake = () => (clearTimeout(timer), resolve({ ok: false, text: "Command aborted" }));
     }));
     if (turn.aborted) return end(id, "aborted");
@@ -248,4 +268,4 @@ for await (const chunk of Bun.stdin.stream()) {
     if (line) await handle(JSON.parse(line));
   }
 }
-if (asks.size) await disconnected();
+await disconnected();
