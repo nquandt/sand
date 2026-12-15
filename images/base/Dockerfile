@@ -44,7 +44,7 @@ RUN bun build --compile --target=bun-linux-x64-baseline src/docker-broker/forwar
 # forwarder there (it uses forwarder.ts, thus it is compiled). The control plane starts it.
 RUN bun build --compile --target=bun-linux-x64-baseline src/docker-host/tunnel.ts --outfile /usr/local/bin/sand-docker-tunnel
 
-FROM ubuntu:24.04 AS build
+FROM ubuntu:26.04 AS build
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -57,7 +57,7 @@ RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/sand-session /src/sa
 # BUILDKIT_LOCAL_IMAGE. skopeo checks the index, the manifest and each layer against their digests (the signature
 # policy is not used: the digest is the pin). The broker loads it into the engine of the Docker host, so the builder
 # needs no pull, also with the egress deny. Agent sandboxes do not use it (one disk image for both).
-FROM ubuntu:24.04 AS buildkit-image
+FROM ubuntu:26.04 AS buildkit-image
 ARG BUILDKIT_IMAGE=docker.io/moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
 ARG BUILDKIT_LOCAL_IMAGE=sand-builder.invalid/moby/buildkit:v0.35.2-rootless
 RUN apt-get update \
@@ -70,7 +70,7 @@ RUN echo '{"default":[{"type":"insecureAcceptAnything"}]}' > /tmp/policy.json \
     && gzip -9 /buildkit-image.tar \
     && ls -l /buildkit-image.tar.gz
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG OMP_VERSION=18.22.2
 ARG OMP_SHA256=80a692c5adb9c71124bb11e77bd7edb3cf8fbbab6980db3206dcb6a4cb2905b5
