@@ -56,6 +56,12 @@ export const EGRESS_RENEW_MS = 2 * 60 * 60 * 1000;
  */
 export const EGRESS_GRACE_MS = 10 * 60 * 1000;
 export const EGRESS_REPLACED_MAX = 4;
+/**
+ * How long the ticket of a change of the rules holds before the change records it (`RulesRecord.pending`): the backend
+ * puts the rules into effect and then waits to see the effect, and the egress sends the new ticket in that wait. The
+ * same 10 minutes as the grace; a change that ends writes the record at once, and one that fails takes it away.
+ */
+export const EGRESS_PENDING_MS = EGRESS_GRACE_MS;
 
 export interface EgressTicketFacts {
   /** The owner. */

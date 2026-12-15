@@ -48,6 +48,13 @@ class RulesBackend extends FakeBackend {
   ruleCalls = 0;
   lag = false;
   readonly applied = new Map<string, RequestRule[]>();
+  /**
+   * Runs after the egress sends the new policy and before `setRules` returns: on Azure the call waits until the rules
+   * take effect, thus the egress can send the new ticket before the control plane has the answer.
+   */
+  inEffect: ((ref: string) => Promise<void>) | null = null;
+  /** The next `setRules` fails after the egress sends the new policy (a timeout of the wait for the effect). */
+  failNext = false;
   constructor() {
     super({ kind: "azure", requestRules: true });
     const rules = this.requestRules!;
@@ -56,6 +63,13 @@ class RulesBackend extends FakeBackend {
       this.ruleCalls += 1;
       await setRules(placement, list);
       if (!this.lag) this.applied.set(placement.ref, structuredClone(list));
+      const hook = this.inEffect;
+      this.inEffect = null;
+      if (hook) await hook(placement.ref);
+      if (this.failNext) {
+        this.failNext = false;
+        throw new Error("the rules did not take effect in time");
+      }
     };
   }
 
@@ -471,6 +485,38 @@ describe("the swap: a change of the rules while the egress still sends the ticke
     await store.putSandbox({ ...entry, cloud: { ...entry.cloud!, generation: entry.cloud!.generation + 1 } });
     expect(await answer(ticket)).toBe("401 unauthenticated");
     expect(await answer(next)).toBe("401 unauthenticated");
+  });
+
+  test("the new ticket holds as soon as the egress sends it, before the change of the rules returns", async () => {
+    const { id, ticket } = await sandbox();
+    const rules = (await entryOf(id)).rules!;
+    await store.setSandboxRules("id-alice", id, { ...rules, expiresAt: new Date(clock).toISOString() });
+    const seen: (string | number)[] = [];
+    cloud.inEffect = async () => {
+      // The egress sends the new ticket now (a relay that starts, a renewal), and the old one can still come.
+      seen.push(await answer(await ticketOf(id)), await answer(ticket));
+    };
+    expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).body.rules).toBe("set");
+    expect(seen).toEqual([200, 200]);
+    expect(await answer(await ticketOf(id))).toBe(200);
+    expect(await answer(ticket)).toBe(200);
+  });
+
+  test("a change of the rules that fails keeps the ticket before; the new ticket stops", async () => {
+    const { id, ticket } = await sandbox();
+    const rules = (await entryOf(id)).rules!;
+    await store.setSandboxRules("id-alice", id, { ...rules, expiresAt: new Date(clock).toISOString() });
+    let next = "";
+    cloud.inEffect = async () => {
+      next = await ticketOf(id);
+      expect(await answer(next)).toBe(200);
+    };
+    cloud.failNext = true;
+    expect((await api("alice", "POST", `/v1/sandboxes/${id}/token`)).status).not.toBe(200);
+    expect(next).not.toBe(ticket);
+    expect(await answer(next)).toBe("401 unauthenticated");
+    expect(await answer(ticket)).toBe(200);
+    expect((await entryOf(id)).rules!.hash).toBe(rules.hash);
   });
 
   test("changes in a row: each ticket before holds in its grace; the oldest beyond EGRESS_REPLACED_MAX stops", async () => {

@@ -129,6 +129,13 @@ export interface RulesRecord {
    * swap"). Each holds until `until` (ISO time) as the caller of `hash` above. Not there: none.
    */
   replaced?: { hash: string; shape: string; until: string }[];
+  /**
+   * The ticket of the rules that the control plane sets now (`hash`: its token record). The backend can put the rules
+   * into effect before `setRules` returns, thus the egress can send this ticket before the record above names it. It
+   * holds as the caller of its own record until `until`, or until the change ends and writes the record again. Not
+   * there: no change runs.
+   */
+  pending?: { hash: string; shape: string; until: string };
 }
 
 /** A placement on the cloud backend of the control plane. */
