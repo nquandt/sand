@@ -1,5 +1,5 @@
 import { openDatabase, type DatabaseSource } from "../store.ts";
-import { SqliteDb } from "./db.ts";
+import { SqliteDb, type Db } from "./db.ts";
 import { migrate } from "./schema.ts";
 import { SessionStore } from "./store.ts";
 
@@ -44,4 +44,13 @@ async function started(store: SessionStore): Promise<SessionStore> {
     console.error(`the backfill of the session repositories failed: ${error instanceof Error && error.name === "AbortError" ? "startup fetch was aborted" : error instanceof Error ? error.message : "unknown error"}`),
   );
   return store;
+}
+
+/**
+ * The session store on a `Db` of its own engine (db-libsql.ts: a remote database). The control store (store-db.ts)
+ * must use the same instance: one write mutex for the process.
+ */
+export async function dbSessionStore(db: Db): Promise<SessionStore> {
+  await migrate(db);
+  return await started(new SessionStore(db));
 }

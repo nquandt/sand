@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { type ConnectionGrant, MAX_ACTIVITY_ROWS, SqliteStore, type Store } from "../src/control/store.ts";
+import { openDbStore } from "../src/control/store-db.ts";
+import { memoryDb, openTestStores, storeKinds } from "./test-db.ts";
 
-/** The checks of the store (SQLite, the only store). */
+/**
+ * The checks of the store: the file store (SqliteStore), the control store over Db on a local SQLite database, and with
+ * SAND_TEST_SQLITELESS_URL the same on sqliteless (test-db.ts).
+ */
 
-const stores: [string, () => Promise<Store>][] = [["sqlite", async () => new SqliteStore()]];
+const stores: [string, () => Promise<Store>][] = storeKinds.map((kind) => [kind, async () => (await openTestStores(kind)).store]);
 
 for (const [name, open] of stores) {
   describe(`store: ${name}`, () => {
@@ -314,4 +319,29 @@ test("sqlite: a database of version 0.3 gets the new columns, and its rows have 
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
+});
+
+test("db: a database of version 0.3 gets the new columns from the migration of the store over Db", async () => {
+  const db = memoryDb();
+  await db.write([
+    {
+      sql:
+        "CREATE TABLE sandboxes (user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, name TEXT NOT NULL, backend TEXT NOT NULL, " +
+        "location TEXT NOT NULL, endpoint TEXT, state TEXT NOT NULL, command TEXT, updated_at TEXT NOT NULL, cloud TEXT, identity TEXT, " +
+        "PRIMARY KEY (user_id, sandbox_id))",
+    },
+    { sql: "INSERT INTO sandboxes VALUES ('u', 'sbx_old', 'old', 'azure', 'region', NULL, 'running', NULL, '2026-01-01T00:00:00.000Z', NULL, NULL)" },
+    { sql: "CREATE TABLE usage (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, user_id TEXT NOT NULL, sandbox_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cost_usd REAL NOT NULL)" },
+  ]);
+  const store = await openDbStore(db);
+  const entry = (await store.getSandbox("u", "sbx_old"))!;
+  expect(entry.credentialsOutside).toBe(false);
+  expect(entry.createdAt).toBe("2026-01-01T00:00:00.000Z");
+  await store.putSandbox({ ...entry, credentialsOutside: true });
+  expect((await store.getSandbox("u", "sbx_old"))?.credentialsOutside).toBe(true);
+  await store.addUsage({ at: "2026-01-02T00:00:00.000Z", userId: "u", sandboxId: null, provider: "p", model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, costUsd: 0, via: "app", sessionId: "s" });
+  expect(await store.sumUsage("u", "2026-01-01", { via: "app" })).toHaveLength(1);
+  // A second start finds the columns and changes nothing.
+  await openDbStore(db);
+  expect((await store.getSandbox("u", "sbx_old"))?.credentialsOutside).toBe(true);
 });

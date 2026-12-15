@@ -25,7 +25,9 @@ import { BlobReleases, DirReleases } from "./release.ts";
 import { BlobSessionFiles, DirSessionFiles } from "./session-files.ts";
 import { ControlPlane, type ServiceOptions } from "./service.ts";
 import { openDatabase, SqliteStore, type DatabaseSource, type Store } from "./store.ts";
-import { openStores, type OpenedStores } from "./sessions/open.ts";
+import { dbSessionStore, openStores, type OpenedStores } from "./sessions/open.ts";
+import { LibsqlDb, type LibsqlSettings } from "./db-libsql.ts";
+import { openDbStore } from "./store-db.ts";
 import type { SessionStore } from "./sessions/store.ts";
 import { AzureBackend, DEFAULT_AZURE_IMAGE } from "../backends/azure.ts";
 import { AZURE_RESOURCE } from "../backends/azure-api.ts";
@@ -61,6 +63,11 @@ const DRAIN_MS = 18_000;
  *   2592000) and `limits.maxTurns` (default 1000, 1 to 100000) of a session (docs/control-plane.md).
  * - SAND_SEAL_KEY: 32 bytes as base64. In Azure it comes from a Key Vault secret.
  * - SAND_DB: the path of the SQLite file (default: memory, for local tests only).
+ * - SAND_DB_URL: the second store, a remote SQLite database over Hrana (sqliteless, platform ADR 0017), as
+ *   "https://<host>/<db>/". The lease, the restore and Litestream run in the database service; this service starts no
+ *   handoff. SAND_DB_TOKEN: the bearer token of that database (required, except for a server on this computer:
+ *   localhost, 127.0.0.1 or ::1). SAND_DB_URL with SAND_DB, SAND_REPLICA_ACCOUNT, SAND_DB_ROLE or SAND_DB_ACCEPT_BEHIND:
+ *   no start. SAND_DB_TOKEN with no SAND_DB_URL: no start. Not set: the SQLite file (the default).
  * - SAND_REPLICA_ACCOUNT: the storage account that holds the copy of the SQLite file. With it, the
  *   service uses the handoff library: Litestream sends the file to Blob Storage, and a blob lease
  *   selects the one writer. SAND_DB must be on a disk that only this copy of the service has.
@@ -169,9 +176,50 @@ interface Opened {
 export const POSTGRES_VARIABLES = ["SAND_DB_HOST", "SAND_DB_PORT", "SAND_DB_USER", "SAND_DB_PASSWORD", "SAND_DB_NAME", "SAND_DB_TLS"];
 export const POSTGRES_UNSUPPORTED = "PostgreSQL is no longer supported; Sand uses SQLite with Litestream.";
 
+/** The variables of the file store that SAND_DB_URL replaces. One of them with SAND_DB_URL: no start. */
+export const FILE_STORE_VARIABLES = ["SAND_DB", "SAND_REPLICA_ACCOUNT", "SAND_DB_ROLE", "SAND_DB_ACCEPT_BEHIND"];
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * SAND_DB_URL and SAND_DB_TOKEN: the remote store (db-libsql.ts), or null for the file store. A setting that mixes the
+ * two stores, a URL that is not HTTP(S) or has credentials in it, or no token for a server on another computer stops
+ * the start.
+ */
+export function remoteStoreSettings(env: Record<string, string | undefined>): LibsqlSettings | null {
+  const url = env.SAND_DB_URL?.trim();
+  const authToken = env.SAND_DB_TOKEN?.trim();
+  if (!url) {
+    if (authToken) throw new Error("SAND_DB_TOKEN is set with no SAND_DB_URL: set both for the remote store, or unset SAND_DB_TOKEN");
+    return null;
+  }
+  const both = FILE_STORE_VARIABLES.filter((name) => env[name]);
+  if (both.length > 0) throw new Error(`SAND_DB_URL replaces the SQLite file and its replica: unset ${both.join(", ")}, or unset SAND_DB_URL`);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("SAND_DB_URL must be an HTTP(S) URL");
+  }
+  if (!(parsed.protocol === "https:" || parsed.protocol === "http:") || parsed.username || parsed.password) {
+    throw new Error("SAND_DB_URL must be an HTTP(S) URL without credentials");
+  }
+  if (!authToken && !LOOPBACK.has(parsed.hostname)) throw new Error("SAND_DB_URL needs SAND_DB_TOKEN, the bearer token of the database");
+  return { url, ...(authToken ? { authToken } : {}) };
+}
+
 async function openStore(): Promise<Opened> {
   const postgres = POSTGRES_VARIABLES.filter((name) => process.env[name]);
   if (postgres.length > 0) throw new Error(`${POSTGRES_UNSUPPORTED} Unset ${postgres.join(", ")}; there is no migration tool (the upgrade note "PostgreSQL store removed").`);
+  const remote = remoteStoreSettings(process.env);
+  if (remote) {
+    // One Db for the control store and the session store: one write mutex. No handoff: sqliteless keeps the lease.
+    const db = LibsqlDb.open(remote);
+    const store = await openDbStore(db);
+    const sessions = await dbSessionStore(db);
+    console.log(`control plane: the store is the remote database ${new URL(remote.url).host} (SAND_DB_URL)`);
+    return { store, sessions };
+  }
   const account = process.env.SAND_REPLICA_ACCOUNT;
   if (!account) {
     const db = openDatabase(process.env.SAND_DB);

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AdapterEvent } from "../src/contract/session.ts";
-import { sqliteSessionStore } from "../src/control/sessions/open.ts";
+import { openTestStores, storeKinds } from "./test-db.ts";
 import { attentionOf, Transcript } from "../src/control/sessions/reducer.ts";
 import { ftsQuery, type SessionStore } from "../src/control/sessions/store.ts";
 
@@ -9,7 +9,8 @@ const B = "user-b";
 const T = "tenant-1";
 const ev = (event: AdapterEvent, promptId?: string) => ({ type: event.type, data: event, actor: "bridge", promptId });
 
-const stores: [string, () => Promise<SessionStore>][] = [["sqlite", () => sqliteSessionStore()]];
+/** The file store, the store over Db on a local SQLite database, and with SAND_TEST_SQLITELESS_URL sqliteless (test-db.ts). */
+const stores: [string, () => Promise<SessionStore>][] = storeKinds.map((kind) => [kind, async () => (await openTestStores(kind, { reset: true })).sessions()]);
 
 for (const [name, open] of stores) {
   describe(`session store: ${name}`, () => {

@@ -2484,13 +2484,15 @@ export class SessionApi {
         if (this.hub.hasBridge(id)) return;
         this.clearPending(id);
 
-        void this.store
+        // In the background, but `settled` waits for it: the write must not outlive the plane (a remote store keeps the
+        // transaction of a process that ended open until its stream expires).
+        this.later(this.store
           .append(id, [{ type: "bridge.disconnected", actor: "control", data: {} }])
           .then(async (events) => {
             await this.changed(id, events);
             void this.recoverProcessing();
           })
-          .catch((error) => console.error(`cannot record the end of a bridge stream: ${error instanceof Error ? error.message : "unknown error"}`));
+          .catch((error) => console.error(`cannot record the end of a bridge stream: ${error instanceof Error ? error.message : "unknown error"}`)));
       };
     }, this.heartbeatMs);
   }

@@ -1,7 +1,7 @@
 /**
  * The session tables (docs/ui-architecture.md, section 6), on SQLite. The text index uses FTS5.
  */
-import type { SqliteDb } from "./db.ts";
+import type { Db } from "./db.ts";
 
 const COMMON = [
   `CREATE TABLE IF NOT EXISTS projects (
@@ -178,44 +178,45 @@ const SQLITE_TEXT = [
     session_id UNINDEXED, item_id UNINDEXED, kind UNINDEXED, text, tokenize = 'unicode61')`,
 ];
 
-export async function migrate(db: SqliteDb): Promise<void> {
-  for (const statement of [...COMMON, ...SQLITE_TEXT]) await db.exec(statement);
+/** The columns that a database of an older version lacks: table, column, type. */
+const ADDED_COLUMNS: [string, string, string][] = [
   // Service callers (docs/service-callers.md): the app ID of the service that made the session. Null: the owner.
-  // Idempotent: SQLite has no ADD COLUMN IF NOT EXISTS, thus it checks the columns first.
   // The time of the last checkpoint (docs/session-state.md): the "Saved at" of the session.
   // The actor of the current turn (docs/agent-host.md, section 5): the author of the running prompt.
   // The chain of services of a session of an agent host with `x-via` (docs/agent-host.md, section 15): principals,
   // comma-separated, the origin first and the host last. Null: no chain.
-  for (const column of ["via", "last_checkpoint_at", "turn_actor", "via_chain"]) {
-    if (!(await db.all<{ name: string }>("PRAGMA table_info(sessions)")).some((entry) => entry.name === column)) {
-      await db.exec(`ALTER TABLE sessions ADD COLUMN ${column} TEXT`);
-    }
-  }
+  ["sessions", "via", "TEXT"], ["sessions", "last_checkpoint_at", "TEXT"], ["sessions", "turn_actor", "TEXT"], ["sessions", "via_chain", "TEXT"],
   // The `bridgeSeq` of a bridge event (docs/session-state.md, section 5): a restore gives the tool calls after the
   // checkpoint. Null for the events of the control plane and for the bridge events before this column.
-  if (!(await db.all<{ name: string }>("PRAGMA table_info(events)")).some((entry) => entry.name === "bridge_seq")) {
-    await db.exec("ALTER TABLE events ADD COLUMN bridge_seq INTEGER");
-  }
+  ["events", "bridge_seq", "INTEGER"],
   // The feeds of the policy of a sandbox (docs/package-feeds.md, section 5.2) and its repositories (S7, docs/git.md):
   // JSON lists. Null: no limit.
-  for (const column of ["feeds", "repositories"]) {
-    if (!(await db.all<{ name: string }>("PRAGMA table_info(sandbox_policies)")).some((entry) => entry.name === column)) {
-      await db.exec(`ALTER TABLE sandbox_policies ADD COLUMN ${column} TEXT`);
-    }
-  }
+  ["sandbox_policies", "feeds", "TEXT"], ["sandbox_policies", "repositories", "TEXT"],
   // E2: the time the bridge got the answer. E6: `escalate_at`, the due time of the escalate timer (a restart keeps it),
   // and `escalated_at`, the time of the escalation (by the parent or by the timer).
-  for (const column of ["delivered_at", "escalate_at", "escalated_at"]) {
-    if (!(await db.all<{ name: string }>("PRAGMA table_info(requests)")).some((entry) => entry.name === column)) {
-      await db.exec(`ALTER TABLE requests ADD COLUMN ${column} TEXT`);
-    }
-  }
-  await db.exec("CREATE INDEX IF NOT EXISTS requests_escalate ON requests (escalate_at) WHERE status = 'open' AND escalated_at IS NULL AND escalate_at IS NOT NULL");
+  ["requests", "delivered_at", "TEXT"], ["requests", "escalate_at", "TEXT"], ["requests", "escalated_at", "TEXT"],
   // E4 (docs/elicitation.md, section 3.2): the request of a `request.*` row of the service event feed. Null: another row.
   // The pull request of a `pull_request.opened` row (JSON). Null: another row.
-  for (const column of ["request_id", "request_kind", "pull_request"]) {
-    if (!(await db.all<{ name: string }>("PRAGMA table_info(service_events)")).some((entry) => entry.name === column)) {
-      await db.exec(`ALTER TABLE service_events ADD COLUMN ${column} TEXT`);
-    }
-  }
+  ["service_events", "request_id", "TEXT"], ["service_events", "request_kind", "TEXT"], ["service_events", "pull_request", "TEXT"],
+];
+
+/**
+ * Make the tables, and add the columns that an older database lacks. Three round trips on a remote database: the
+ * tables in one write batch, the columns of the changed tables in one read, the new columns in one write batch.
+ * Idempotent: SQLite has no ADD COLUMN IF NOT EXISTS, thus it reads the columns first.
+ */
+export async function migrate(db: Db): Promise<void> {
+  await db.write([...COMMON, ...SQLITE_TEXT].map((sql) => ({ sql })));
+  const tables = [...new Set(ADDED_COLUMNS.map(([table]) => table))];
+  const have = await db.all<{ tbl: string; name: string }>(
+    `SELECT m.name AS tbl, p.name AS name FROM sqlite_master m JOIN pragma_table_info(m.name) p ` +
+      `WHERE m.type = 'table' AND m.name IN (${tables.map(() => "?").join(", ")})`,
+    ...tables,
+  );
+  const present = new Set(have.map((row) => `${row.tbl}.${row.name}`));
+  await db.write([
+    ...ADDED_COLUMNS.filter(([table, column]) => !present.has(`${table}.${column}`))
+      .map(([table, column, type]) => ({ sql: `ALTER TABLE ${table} ADD COLUMN ${column} ${type}` })),
+    { sql: "CREATE INDEX IF NOT EXISTS requests_escalate ON requests (escalate_at) WHERE status = 'open' AND escalated_at IS NULL AND escalate_at IS NOT NULL" },
+  ]);
 }

@@ -20,6 +20,7 @@
   "dependencies": {
     "@azure/identity": "^4.14.1",
     "@azure/storage-blob": "^12.34.0",
+    "@libsql/client": "^0.18.0",
     "@oh-my-pi/pi-ai": "18.22.2",
     "@oh-my-pi/pi-catalog": "18.22.2",
     "@sand/client-core": "workspace:*",
