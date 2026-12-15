@@ -19,7 +19,7 @@ COPY tools/sand-iroh/src ./src
 RUN cargo build --release --locked && cp target/release/sand-iroh /usr/local/bin/sand-iroh
 
 # sand-bridge: the chat bridge, one compiled file. See src/bridge/main.ts.
-FROM oven/bun:1.3.14 AS bridge
+FROM oven/bun:1.4.5 AS bridge
 WORKDIR /src
 COPY package.json bun.lock ./
 COPY packages/contract/package.json ./packages/contract/package.json
