@@ -6,6 +6,7 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 ## Unreleased
 
 - Image recipe 45: use Bun 1.4.5 for the bridge and Ubuntu 26.04 with libicu78.
+- Add (sessions, relay, docs/service-callers.md, "The Switchboard profile of a session"): `POST /v1/sessions` takes an optional `switchboardProfile` (`^[a-z][a-z0-9-]{0,31}$`, the profile name pattern of Switchboard; else `400 invalid`). The session stores it and shows it as `switchboardProfile` (null: none); a `PATCH` cannot change it (`400 invalid`). Each relayed call of the sandbox of the session (service relay, platform relay, MCP gateway with the identity headers) carries `x-sand-profile`; a session with no profile sends none, and an `x-sand-profile` of the sandbox is never passed on. A gateway cannot use `x-sand-profile` as its key header. New column `sessions.switchboard_profile` (nullable, additive). No image change. Tests: `test/agent-host.test.ts` ("the Switchboard profile of a session"), `test/relay.test.ts`, `test/session-labels.test.ts`.
 
 ## 0.39.0
 

@@ -169,7 +169,7 @@ A JSON array. Each entry:
 | `mcpPath` | string | no | The MCP endpoint under `url`. Default `/mcp`. |
 | `auth` | object | yes | How sand proves the call to the gateway (below). |
 | `default` | boolean | no | `true`: a required entry of every sandbox (when `SAND_MCP_SERVERS` is not set). |
-| `identityHeaders` | boolean | no | Send `x-sand-principal` (3.4), `x-sand-user`, `x-sand-sandbox`, `x-sand-session`, `x-sand-labels`, `x-sand-request-id`. Default `true` for `entra`, `false` else. |
+| `identityHeaders` | boolean | no | Send `x-sand-principal` (3.4), `x-sand-user`, `x-sand-sandbox`, `x-sand-session`, `x-sand-labels`, `x-sand-request-id`, and `x-sand-policy` and `x-sand-profile` when there is one. Default `true` for `entra`, `false` else. |
 | `tokenResources` | string[] | no | Entra resources (at most 4). For a sandbox with an agent identity, sand adds `x-switchboard-upstream-token: <resource>=<token>` with a token of the identity for each one (docs/mcp.md, "Agent identities and the gateway"). Needs the identity headers. |
 
 `auth.kind`:

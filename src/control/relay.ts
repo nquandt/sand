@@ -41,6 +41,12 @@ export interface RelayFacts {
   principal?: string;
   /** R-15: the Git and pull-request policy of the session of the sandbox, as `x-sand-policy`. Null: none. */
   policy?: SessionPolicy | null;
+  /**
+   * The Switchboard profile of the chat session of the sandbox (`switchboardProfile` of its create call), as
+   * `x-sand-profile`. Null: none; then the header is not sent. The sandbox cannot set it: `x-sand-profile` is not in
+   * `RELAY_REQUEST_HEADERS`.
+   */
+  profile?: string | null;
 }
 
 /** The source of the tokens of sand's own identity (the managed identity in Azure). */
@@ -108,6 +114,7 @@ export function setRelayFacts(out: Headers, facts: RelayFacts): void {
   out.set("x-sand-labels", asciiJson(facts.labels));
   out.set("x-sand-request-id", facts.requestId);
   if (facts.policy) out.set("x-sand-policy", asciiJson(facts.policy));
+  if (facts.profile) out.set("x-sand-profile", facts.profile);
 }
 
 /** The answer headers that go back to the sandbox: no cookie, no header of the connection. */

@@ -288,6 +288,16 @@ export function sessionPolicyProblem(policy: SessionPolicy): string | null {
   return null;
 }
 
+/**
+ * The name of a Switchboard profile: exactly the pattern of Switchboard (its `PROFILE_NAME`, for the path
+ * `/mcp/<profile>`), so that Sand never stores a profile that Switchboard refuses. A lower-case letter, then lower-case
+ * letters, digits and `-`, at most 32 characters.
+ */
+export const SWITCHBOARD_PROFILE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+export const SwitchboardProfile = z.string().regex(SWITCHBOARD_PROFILE_PATTERN, {
+  message: "a Switchboard profile name: a-z first, then a-z, 0-9 and -, at most 32 characters",
+});
+
 /** The order of the levels, from the narrowest. A field that is not there is no limit: wider than each level. */
 const GIT_RANK: Record<SessionGitPolicy, number> = { none: 0, read: 1, "push-branch": 2 };
 const PULL_REQUEST_RANK: Record<SessionPullRequestPolicy, number> = { none: 0, draft: 1, open: 2 };
@@ -504,6 +514,11 @@ export const Session = z.object({
   ended: z.object({ reason: SessionEndReason, at: z.string() }).nullable().default(null),
   /** R-15: the Git and pull-request policy of the sandbox of the session (`policy` of the create call). Null: none. */
   policy: SessionPolicy.nullable().default(null),
+  /**
+   * The Switchboard profile of the session (`switchboardProfile` of the create call), fixed for its life. The relay
+   * sends it as `x-sand-profile`. Null: none.
+   */
+  switchboardProfile: z.string().nullable().default(null),
   /**
    * E6: the routing of the questions of the agent (docs/elicitation.md, section 3.4). The control plane always sends it;
    * a session from before E6 has `parent` when it has `via` (a service or an agent host made it), else `human`.
@@ -862,6 +877,12 @@ export const CreateSessionBody = z.object({
    */
   policy: SessionPolicy.optional(),
   /**
+   * Optional: the Switchboard profile of the session (`SWITCHBOARD_PROFILE_PATTERN`; docs/service-callers.md, "Relay").
+   * The relay sends it as `x-sand-profile` on each call of the sandbox of the session; the sandbox cannot set or change
+   * it. Fixed at the create: a PATCH cannot change it.
+   */
+  switchboardProfile: SwitchboardProfile.optional(),
+  /**
    * E6, optional, only for a chat session: the question route (docs/elicitation.md, section 3.4). Not there: `parent`
    * for a service or an agent host, `human` for a person. A person's `parent` escalates after 30 minutes unless
    * `escalateAfterSeconds` says otherwise. `human` for an agent owner, and `off` with `approvalMode: "ask"`, are 400.
@@ -892,6 +913,10 @@ export const PatchSessionBody = z.object({
    * `policy_widening`. docs/git.md, "The policy of a session".
    */
   policy: SessionPolicy.optional(),
+  /** Fixed at the create: a PATCH with `switchboardProfile` is 400 (the session keeps its profile). */
+  switchboardProfile: z.unknown().refine((value) => value === undefined, {
+    message: "the Switchboard profile of a session is fixed at its create",
+  }).optional(),
   /**
    * E6: change the question route or the escalate time. It applies at once to who may answer and to the timer of the
    * open requests; a change to or from `off` reaches the agent at the next start of the harness. A service may change

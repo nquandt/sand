@@ -464,7 +464,9 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(notice?.text).toContain("select Retry");
   }, 20_000);
 
-  test("a SIGKILLed OMP process reports sandbox_resources and its signal", async () => {
+  // The bridge runs in a Linux sandbox. Windows has no signals: process.kill(pid, "SIGKILL") ends the process with the
+  // exit code 1 and no signal, thus the bridge cannot report one there.
+  test.skipIf(process.platform === "win32")("a SIGKILLed OMP process reports sandbox_resources and its signal", async () => {
     const r = await rig();
     await r.start();
     const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work" });

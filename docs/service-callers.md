@@ -125,7 +125,7 @@ An agent host (Agent Plane) is a service that owns sandboxes and chat sessions f
 - Each call of the agent path has `x-sand-owner: agent:<identity>`. The identity must be in the host's list, else 403. A person owner, a missing owner, and `x-sand-on-behalf-of` from a host without the mode `app` get 403. Each refusal is in the audit (`service.refused`, with `owner` in the detail).
 - Each call that changes something (not GET) has `x-sand-actor: user:<object ID>` or `agent:<agent id>`, else 400. `x-sand-actor-name` (optional, at most 200 characters) is the display name. Sand records the actor in `prompts.author`, on the events and in the audit (`actor`), and adds a participant row with the role `actor`. The source of a prompt is `host:<appId>`. An actor row gives no read access.
 - No grant and no admission: the host's list is the permission. A person cannot see or use the records of an agent owner, also an administrator.
-- A session: only `chat`, only on the cloud backend (`backend: "cloud"` or the backend name), with `sandbox: { new: {} }` or an existing sandbox of the host. Labels only with the prefix `agentplane.` (else 400). With `sandbox: { new: {} }`, the optional `mcp` (the MCP servers of the persona, the shape of `POST /v1/sandboxes`) and `instructions` (at most 32 KiB) are the sandbox layer of the new sandbox (0.19.1 and later; [agent-host.md](agent-host.md), section 11). The optional `policy` (`git`, `branchPrefix`, `pullRequest`, `repositories`) narrows Git and pull requests for the new sandbox ([git.md](git.md#the-policy-of-a-session)). For an agent owner `repositories` is optional; a host that makes a session for a person (R-7) must give `git` and `repositories`, else `400 policy_required` (no window).
+- A session: only `chat`, only on the cloud backend (`backend: "cloud"` or the backend name), with `sandbox: { new: {} }` or an existing sandbox of the host. Labels only with the prefix `agentplane.` (else 400). With `sandbox: { new: {} }`, the optional `mcp` (the MCP servers of the persona, the shape of `POST /v1/sandboxes`) and `instructions` (at most 32 KiB) are the sandbox layer of the new sandbox (0.19.1 and later; [agent-host.md](agent-host.md), section 11). The optional `policy` (`git`, `branchPrefix`, `pullRequest`, `repositories`) narrows Git and pull requests for the new sandbox ([git.md](git.md#the-policy-of-a-session)). For an agent owner `repositories` is optional; a host that makes a session for a person (R-7) must give `git` and `repositories`, else `400 policy_required` (no window). The optional `switchboardProfile` fixes the Switchboard profile of the session; the relay sends it as `x-sand-profile` ([The Switchboard profile of a session](#the-switchboard-profile-of-a-session)).
 - A sandbox: the identity is always the owner's identity. Another `identity`, `spec.env` and `spec.egress` get 400.
 - The host can read `GET /v1/sessions/<id>/items?after=<seq>` and the event feed `GET /v1/events`.
 - The identity token, the forward path, the gateway tokens and the sandbox token of an agent sandbox check the host's list on each call. Remove an identity from the list, and these calls get 403 at once.
@@ -164,7 +164,7 @@ The call:
 | Methods | `GET`, `POST`, `DELETE` (else 405). |
 | Body | At most 1 MiB (else 413). |
 | Request headers | Only `content-type`, `accept`, `mcp-protocol-version` and `mcp-session-id` of the sandbox. No cookie, no `authorization`. |
-| Added headers | `authorization: Bearer <token of sand>`, `x-sand-principal` (the owner of the sandbox: `user:<object ID>`, or `agent:<identity>` for a sandbox with an agent identity; see `docs/mcp.md`), `x-sand-user` (object ID of the person), `x-sand-sandbox`, `x-sand-session`, `x-sand-labels` (the labels of the session as JSON, non-ASCII as `\uXXXX`), `x-sand-request-id`. |
+| Added headers | `authorization: Bearer <token of sand>`, `x-sand-principal` (the owner of the sandbox: `user:<object ID>`, or `agent:<identity>` for a sandbox with an agent identity; see `docs/mcp.md`), `x-sand-user` (object ID of the person), `x-sand-sandbox`, `x-sand-session`, `x-sand-labels` (the labels of the session as JSON, non-ASCII as `\uXXXX`), `x-sand-request-id`, `x-sand-policy` (the policy of the sandbox, when it has one; [git.md](git.md#the-policy-of-a-session)), `x-sand-profile` (the Switchboard profile of the session, when it has one; below). |
 | Answer | Status, headers and body of the service, streamed; no `set-cookie`. Redirects are not followed. |
 | Time | 60 seconds, then 504. An error of the service connection or of the token is 502 with no address. |
 | Audit | `relay.call` with `sandboxId`, `service` (the name), `method`, `path` and `status`. No body, query or header. |
@@ -193,6 +193,20 @@ The differences from the relay above:
   of the sandbox's own service. A CLI before this change writes only the entry of the sandbox's own service.
 
 The headers, limits, time, token and audit are the same as above.
+
+### The Switchboard profile of a session
+
+`POST /v1/sessions` takes an optional `switchboardProfile`: the name of a Switchboard profile (`^[a-z][a-z0-9-]{0,31}$`,
+exactly the pattern of Switchboard for the path `/mcp/<profile>`, so that Sand never stores a profile that Switchboard
+refuses; another value is `400 invalid`). The session stores it and shows
+it as `switchboardProfile` (null: none). It is fixed for the life of the session: a `PATCH /v1/sessions/<id>` with
+`switchboardProfile` is `400 invalid`.
+
+Each relayed call of the sandbox of the session (a service relay, a platform relay, and an MCP gateway that gets the
+identity headers) carries `x-sand-profile: <profile>`. A session with no profile sends no such header. The sandbox
+cannot set it: `x-sand-profile` is not one of the request headers that the relay passes on, and a gateway cannot use
+it as its key header. Switchboard takes the profile from this header, thus the sandbox cannot widen its grants by the
+path that it calls. Agent Plane sets it from the `switchboardProfile` of the persona.
 
 ## The grant (mode `app`)
 

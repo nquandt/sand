@@ -107,6 +107,8 @@ export interface CreateSession {
   questions?: SessionQuestions;
   /** R-15: the policy of the new sandbox `currentSandboxId` (validated by the caller). Not there: none. */
   policy?: SessionPolicy;
+  /** The Switchboard profile of the session (validated by the caller), fixed for its life. Not there: none. */
+  switchboardProfile?: string | null;
 }
 
 /** R-15: the policy of a sandbox (`sandbox_policies`). */
@@ -310,6 +312,7 @@ interface SessionRow {
   archived_at: string | null;
   via?: string | null;
   via_chain?: string | null;
+  switchboard_profile?: string | null;
   last_read_seq?: number | null;
   last_checkpoint_at?: string | null;
 }
@@ -470,6 +473,7 @@ const toSession = (
   savedAt: row.last_checkpoint_at ?? null,
   ...toLimits(limits),
   policy: toPolicy(policy),
+  switchboardProfile: row.switchboard_profile ?? null,
   questions: toQuestions(questions, row),
   parked: park ? { at: park.at, promptId: park.prompt_id } : null,
   pullRequests: pullRequests.map(toPullRequest),
@@ -568,11 +572,12 @@ export class SessionStore {
     await this.db.tx(async (tx) => {
       await tx.run(
         `INSERT INTO sessions (id, project_id, title, owner_user_id, visibility, mode, source, harness, status, status_version,
-          attention, current_sandbox_id, backend, capabilities, native_key, last_seq, last_turn_end_seq, created_at, updated_at, via, via_chain)
-         VALUES (?, ?, ?, ?, 'private', ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+          attention, current_sandbox_id, backend, capabilities, native_key, last_seq, last_turn_end_seq, created_at, updated_at, via, via_chain,
+          switchboard_profile)
+         VALUES (?, ?, ?, ?, 'private', ?, ?, ?, ?, 1, 'none', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
         id, projectId, input.title, input.ownerUserId, input.mode, input.source, input.harness, status,
         input.currentSandboxId ?? null, input.backend, JSON.stringify(input.capabilities ?? []), input.nativeKey ?? null, at, at,
-        input.via ?? null, input.viaChain?.length ? input.viaChain.join(",") : null,
+        input.via ?? null, input.viaChain?.length ? input.viaChain.join(",") : null, input.switchboardProfile ?? null,
       );
       const approvalMode = input.approvalMode ?? "auto";
       const approvalStatus = input.mode === "chat" && input.source === "bridge" ? "pending" : "applied";

@@ -222,7 +222,7 @@ credential of the gateway. Any MCP gateway fits: switchboard, the LiteLLM MCP ga
 | `mcpPath` | The MCP endpoint under `url`. Default `/mcp`. |
 | `auth` | How sand proves the call (below). |
 | `default` | `true`: every sandbox gets the gateway as a server of its name (when `SAND_MCP_SERVERS` is not set). |
-| `identityHeaders` | Send `x-sand-principal`, `x-sand-user`, `x-sand-sandbox`, `x-sand-session`, `x-sand-labels`, `x-sand-request-id`. Default: `true` for `entra`, `false` else. |
+| `identityHeaders` | Send `x-sand-principal`, `x-sand-user`, `x-sand-sandbox`, `x-sand-session`, `x-sand-labels`, `x-sand-request-id`, and `x-sand-policy` and `x-sand-profile` when the sandbox or its session has them ([service-callers.md](service-callers.md#the-switchboard-profile-of-a-session)). Default: `true` for `entra`, `false` else. |
 | `tokenResources` | At most 4 Entra resources of the gateway's `entra` upstreams, for example Azure DevOps `499b84ac-1321-427f-aa17-267ca6975798`. A sandbox with an agent identity sends its own token for each one (below). Needs the identity headers. |
 
 | `auth.kind` | Fields | What sand sends |

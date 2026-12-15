@@ -2118,6 +2118,7 @@ export class ControlPlane {
       requestId: crypto.randomUUID(),
       principal: principalOf(entry),
       policy,
+      profile: session?.switchboardProfile ?? null,
     });
     // No body and no query in the audit: they can hold the data of the person.
     const audit = (status: number) =>
@@ -2282,6 +2283,7 @@ export class ControlPlane {
         requestId: crypto.randomUUID(),
         principal: principalOf(entry),
         policy,
+        profile: session?.switchboardProfile ?? null,
       });
       if (entry.identity && gateway.tokenResources?.length) await this.addAgentTokens(headers, caller, entry, gateway);
     }

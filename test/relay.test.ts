@@ -240,6 +240,7 @@ describe("the relay path", () => {
         cookie: "c=1",
         "x-api-key": "k",
         "x-sand-user": "someone-else",
+        "x-sand-profile": "admin",
         "x-other": "o",
       },
       body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
@@ -421,6 +422,7 @@ describe("MCP gateways (SAND_GATEWAYS)", () => {
     expect(() => parseGateways("{")).toThrow("SAND_GATEWAYS");
     expect(() => parseGateways(JSON.stringify([{ name: "a", url: "http://x", auth: { kind: "entra", audience: "x" } }]))).toThrow("https");
     expect(() => parseGateways(JSON.stringify([{ name: "a", url: GATEWAY_URL, auth: { kind: "sharedKey", header: "x-sand-user" } }]))).toThrow("SAND_GATEWAYS");
+    expect(() => parseGateways(JSON.stringify([{ name: "a", url: GATEWAY_URL, auth: { kind: "sharedKey", header: "X-Sand-Profile" } }]))).toThrow("SAND_GATEWAYS");
     expect(() => parseGateways(JSON.stringify([{ name: "a", url: GATEWAY_URL, auth: { kind: "magic" } }]))).toThrow("SAND_GATEWAYS");
     const two = { name: "a", url: GATEWAY_URL, auth: { kind: "entra", audience: "x" } };
     expect(() => parseGateways(JSON.stringify([two, two]))).toThrow("more than once");

@@ -777,6 +777,63 @@ describe("R-15: the policy of a session (docs/git.md, \"The policy of a session\
   });
 });
 
+describe("the Switchboard profile of a session (x-sand-profile)", () => {
+  const RELAY = { url: "https://agentplane.example.test/v1/run-tools", audience: "api://agentplane", mcp: true };
+  const withRelay = (): ServiceApp[] => services().map((item) => (item.appId === HOST ? { ...item, relay: RELAY } : item));
+
+  test("stored on create, shown by GET, fixed: a PATCH cannot change it; a value that is not an ID is 400", async () => {
+    const { make, call } = await setup();
+    const { sessionId } = await make(`user:${ALICE}`, { switchboardProfile: "reviewer" });
+    const get = async () => call("GET", `/v1/sessions/${sessionId}`, await appToken(HOST), undefined, as(`user:${ALICE}`));
+    expect((await get()).body.session.switchboardProfile).toBe("reviewer");
+    for (const value of ["builder", null, ""]) {
+      const patched = await call("PATCH", `/v1/sessions/${sessionId}`, await appToken(HOST), { switchboardProfile: value }, as(`user:${ALICE}`));
+      expect([JSON.stringify(value), patched.status]).toEqual([JSON.stringify(value), 400]);
+    }
+    expect((await get()).body.session.switchboardProfile).toBe("reviewer");
+    const create = async (switchboardProfile: unknown) =>
+      call("POST", "/v1/sessions", await appToken(HOST), { harness: "omp", backend: "cloud", sandbox: { new: {} }, title: "x", switchboardProfile }, as(`user:${ALICE}`));
+    for (const bad of ["", "Reviewer", "-reviewer", "0reviewer", "a b", "a_b", "a".repeat(33), "reviewer\n", 7, null]) {
+      const answer = await create(bad);
+      expect([JSON.stringify(bad), answer.status, answer.body?.error?.code ?? answer.body?.code]).toEqual([JSON.stringify(bad), 400, "invalid"]);
+    }
+    const longest = await make(`user:${ALICE}`, { switchboardProfile: `a${"0-".repeat(15)}z` });
+    expect(longest.made.body.session.switchboardProfile).toBe(`a${"0-".repeat(15)}z`);
+    const plain = await make();
+    expect(plain.made.body.session.switchboardProfile).toBeNull();
+  });
+
+  test("a gateway call carries x-sand-profile from the session; the header of the sandbox is never passed on", async () => {
+    const { make, call, relayed } = await setup();
+    const { token } = await make(`user:${ALICE}`, { switchboardProfile: "reviewer" });
+    const relay = (headers: Record<string, string> = {}) =>
+      call("POST", "/relay/switchboard/mcp", token, { jsonrpc: "2.0", id: 1, method: "tools/list" }, headers);
+    expect((await relay()).status).toBe(200);
+    expect(relayed.at(-1)!.headers.get("x-sand-profile")).toBe("reviewer");
+    expect((await relay({ "x-sand-profile": "admin" })).status).toBe(200);
+    expect(relayed.at(-1)!.headers.get("x-sand-profile")).toBe("reviewer");
+  });
+
+  test("a session with no profile sends no x-sand-profile, also when the sandbox sends one", async () => {
+    const { make, call, relayed } = await setup();
+    const { token } = await make();
+    const answer = await call("POST", "/relay/switchboard/mcp", token, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { "x-sand-profile": "admin" });
+    expect(answer.status).toBe(200);
+    expect(relayed.at(-1)!.headers.has("x-sand-profile")).toBe(false);
+  });
+
+  test("a service relay call carries it too", async () => {
+    const { make, call, relayed } = await setup({ services: withRelay() });
+    const { token } = await make(`user:${ALICE}`, {
+      switchboardProfile: "reviewer", mcp: { servers: { "agentplane-runs": { gateway: "agentplane", tools: ["*"] } } },
+    });
+    const answer = await call("POST", "/relay/agentplane/mcp", token, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { "x-sand-profile": "admin" });
+    expect(answer.status).toBe(200);
+    expect(relayed.at(-1)!.url.startsWith("https://agentplane.example.test/v1/run-tools/mcp")).toBe(true);
+    expect(relayed.at(-1)!.headers.get("x-sand-profile")).toBe("reviewer");
+  });
+});
+
 describe("R-7: an agent host that acts for a person (docs/agent-host.md, section 15)", () => {
   const FOOTING = "f0f0f0f0-0000-0000-0000-0000000000f0";
   const RELAY = { url: "https://agentplane.example.test/v1/run-tools", audience: "api://agentplane", mcp: true };

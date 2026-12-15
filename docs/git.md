@@ -193,7 +193,8 @@ Each relayed call of a sandbox with a policy also carries `x-sand-policy: <the p
 apply the same rules to tools that Sand does not know. The pull-request policy does not check other tool names (for example
 `wit_work_item_link_write`, which links a work item to a pull request); a session MCP entry with `enforce: true`
 separately constrains gateway tool calls (docs/mcp.md). The caller (Agent Plane) gives a persona with
-`pullRequest: "none"` no pull-request MCP server.
+`pullRequest: "none"` no pull-request MCP server. A session can also carry a fixed Switchboard profile (`switchboardProfile`),
+sent as `x-sand-profile` ([service-callers.md](service-callers.md#the-switchboard-profile-of-a-session)).
 
 ## The pull requests of a session
 

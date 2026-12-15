@@ -13,7 +13,7 @@ const HEADER = /^[A-Za-z0-9-]{1,64}$/;
 /** Headers that sand sets itself, or that would change the call: a gateway cannot use them for its key. */
 const RESERVED_HEADERS = new Set([
   "host", "content-type", "content-length", "accept", "mcp-protocol-version", "mcp-session-id", "cookie", "connection",
-  "x-sand-user", "x-sand-sandbox", "x-sand-session", "x-sand-labels", "x-sand-request-id", "x-sand-principal",
+  "x-sand-user", "x-sand-sandbox", "x-sand-session", "x-sand-labels", "x-sand-request-id", "x-sand-principal", "x-sand-profile",
   "x-switchboard-upstream-token",
 ]);
 
