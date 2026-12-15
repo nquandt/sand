@@ -194,6 +194,36 @@ test("the profile field store { url } selects the sqliteless store; the token is
   for (const value of [null, [], { url: 42 }, { url: "not a url" }]) expect(() => parseStoreUrl(value)).toThrow();
 });
 
+test("SAND_STORE_URL gives the store.url when the profile has no store; the profile field wins", () => {
+  const url = "https://db.example.test/sand/";
+  const fromEnv = parseDeploymentArgs([], profile(), now, { SAND_STORE_URL: ` ${url} ` });
+  expect(fromEnv.values.store).toBe("sqliteless");
+  expect(fromEnv.storeUrl).toBe(url);
+  expect(fromEnv.storeUrlFromEnv).toBe(true);
+  // The token is required as with the profile field.
+  expect(() => storeParameters(fromEnv.storeUrl, {})).toThrow("SAND_DB_TOKEN is missing or empty");
+  // Empty: the file store, as without the variable.
+  for (const value of ["", "  "]) {
+    const none = parseDeploymentArgs([], profile(), now, { SAND_STORE_URL: value });
+    expect(none).toEqual(parseDeploymentArgs([], profile(), now));
+    expect(none.values.store).toBe("sqlite");
+    expect(none.storeUrl).toBeUndefined();
+    expect(none.storeUrlFromEnv).toBe(false);
+  }
+  // The profile field wins: its URL, or "sqlite" (the file store).
+  const other = "https://other.example.test/sand/";
+  const wins = parseDeploymentArgs([], profile({ store: { url: other } }), now, { SAND_STORE_URL: url });
+  expect(wins.storeUrl).toBe(other);
+  expect(wins.storeUrlFromEnv).toBe(false);
+  expect(parseDeploymentArgs([], profile({ store: "sqlite" }), now, { SAND_STORE_URL: url }).storeUrl).toBeUndefined();
+  // A flag --store sqlite wins over it.
+  const flag = parseDeploymentArgs(["--store", "sqlite"], profile(), now, { SAND_STORE_URL: url });
+  expect(flag.values.store).toBe("sqlite");
+  expect(flag.storeUrl).toBeUndefined();
+  expect(flag.storeUrlFromEnv).toBe(false);
+  expect(() => parseDeploymentArgs([], profile(), now, { SAND_STORE_URL: "http://db.example.test/sand/" })).toThrow("SAND_STORE_URL: store.url must be an HTTPS URL");
+});
+
 test("the store parameters of the template: none for the file store; the URL and the token of SAND_DB_TOKEN otherwise", () => {
   // The file store adds no parameter: the deployment of a profile without store stays the same.
   expect(storeParameters(undefined, { SAND_DB_TOKEN: "ignored" })).toEqual({});

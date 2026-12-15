@@ -245,6 +245,9 @@ jobs:
           # Only with the profile field store.url (the sqliteless store): the bearer token of the database. Only this
           # step gets it; the deploy gives it to the app as a secret and never prints it.
           SAND_DB_TOKEN: ${{ secrets.SAND_DB_TOKEN }}
+          # The URL of that database (store.url), when the profile has no "store": a secret, so that the profile and
+          # the log do not name the host. The profile field wins; empty and no store: the file store.
+          SAND_STORE_URL: ${{ secrets.SAND_STORE_URL }}
         run: |
           dir="$RUNNER_TEMP/sand-poc"
           # --base-image-if-needed: a new disk image only when the newest one has an older recipe (or there is none).

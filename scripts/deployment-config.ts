@@ -405,8 +405,13 @@ export function sandboxGroupIdentityKinds(shown: string): string[] {
   ];
 }
 
-/** Merge defaults, a JSON profile, then only explicitly supplied command-line flags. No Azure calls. */
-export function parseDeploymentArgs(args: string[], profileText?: string, now = new Date()) {
+/**
+ * Merge defaults, a JSON profile, then only explicitly supplied command-line flags. No Azure calls. A profile without
+ * the field store takes the sqliteless URL from SAND_STORE_URL of env (a secret of the deploy workflow: the profile and
+ * the log then do not name the host); the profile field wins, the same checks apply, and a flag --store sqlite wins
+ * over both. storeUrlFromEnv is true when the URL came from there.
+ */
+export function parseDeploymentArgs(args: string[], profileText?: string, now = new Date(), env: Record<string, string | undefined> = {}) {
   const profile: Partial<Record<keyof typeof options, string | boolean>> = {};
   let storeUrl: string | undefined;
   if (profileText !== undefined) {
@@ -455,6 +460,17 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
         profile[key] = value;
       }
     }
+  }
+  const envStoreUrl = env.SAND_STORE_URL?.trim();
+  let storeUrlFromEnv = false;
+  if (profile.store === undefined && envStoreUrl) {
+    try {
+      storeUrl = parseStoreUrl({ url: envStoreUrl });
+    } catch (error) {
+      throw new Error(`SAND_STORE_URL: ${(error as Error).message}`);
+    }
+    profile.store = "sqliteless";
+    storeUrlFromEnv = true;
   }
   refuseRemoved(args, undefined);
   const parsed = parseArgs({ args, options, tokens: true });
@@ -550,7 +566,10 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
     // The file store's flags do not apply: the database service keeps its own lease and replica.
   } else if (values.store !== "sqlite") {
     throw new Error('--store must be sqlite (the file store); the sqliteless store is the profile field store: { "url": "https://<host>/<db>/" }');
-  } else storeUrl = undefined;
+  } else {
+    storeUrl = undefined;
+    storeUrlFromEnv = false;
+  }
   if (!["0", "1"].includes(values["min-replicas"]!)) throw new Error("--min-replicas must be 0 or 1");
   let budget: { budgetAmount: number; budgetEmail: string; budgetStartDate: string; budgetEndDate: string } | undefined;
   if (["budget-amount", "budget-email", "budget-start-date", "budget-end-date"].some((key) => values[key as keyof typeof values] !== undefined)) {
@@ -573,7 +592,7 @@ export function parseDeploymentArgs(args: string[], profileText?: string, now = 
     }
     budget = { budgetAmount: amount, budgetEmail: email, budgetStartDate: `${start}T00:00:00Z`, budgetEndDate: `${end}T00:00:00Z` };
   }
-  return { values, reuse, budget, notes, storeUrl };
+  return { values, reuse, budget, notes, storeUrl, storeUrlFromEnv };
 }
 
 /** Values passed to Bicep; person callers always include the Sand CLI and web app client IDs. */
