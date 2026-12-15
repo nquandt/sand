@@ -6,6 +6,7 @@ import { IdentityError, type UserVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { AzureDevOpsHost } from "../src/control/azure-devops.ts";
 import { CLONE_PRELUDE } from "../src/contract/repo-spec.ts";
+import { NETWORK_UNREACHABLE_EXIT, NETWORK_UNRESOLVED_EXIT, NETWORK_WAIT_MS, NETWORK_WAIT_SCRIPT, type NetworkWait } from "../src/contract/sandbox-network.ts";
 import { bridgeStartArgv, ControlPlane } from "../src/control/service.ts";
 import { sqliteSessionStore } from "../src/control/sessions/open.ts";
 import { SqliteStore } from "../src/control/store.ts";
@@ -66,8 +67,20 @@ afterAll(() => github.stop(true));
 class CloningCloud extends FakeBackend {
   clones: string[][] = [];
   failRepo: string | null = null;
+  /** The network waits: the arguments after the script, and the exec time-out. */
+  networkWaits: { args: string[]; timeoutMs: number | undefined }[] = [];
+  /** The exit code of the network wait (0: ready; NETWORK_UNRESOLVED_EXIT: the time-out). */
+  networkExit = 0;
+  /** The order of the network waits and the clones. */
+  order: string[] = [];
   override async exec(placement: Placement, request: ExecRequest): Promise<ExecResult> {
     const empty = new Uint8Array();
+    if (request.argv[0] === "sh" && request.argv[2] === NETWORK_WAIT_SCRIPT) {
+      this.networkWaits.push({ args: request.argv.slice(4), timeoutMs: request.timeoutMs });
+      this.order.push("network");
+      return { exitCode: this.networkExit, stdout: empty, stderr: empty };
+    }
+    if (request.argv[0] === "sh" && request.argv[2] === CLONE_PRELUDE) this.order.push("clone");
     if (request.argv[0] === "sh" && request.argv[2]?.includes("sand-link")) {
       return { exitCode: 0, stdout: new TextEncoder().encode(`${"ab".repeat(32)}\n`), stderr: empty };
     }
@@ -90,7 +103,7 @@ const verifier: UserVerifier = {
   },
 };
 
-async function setup(options: { login?: boolean; git?: boolean; ado?: boolean; adoLogin?: boolean; gitRepositories?: GitRepositories } = {}) {
+async function setup(options: { login?: boolean; git?: boolean; ado?: boolean; adoLogin?: boolean; gitRepositories?: GitRepositories; networkWait?: NetworkWait } = {}) {
   const link = new FakeLink();
   const cloud = new CloningCloud({ kind: "azure" });
   const store = new SqliteStore();
@@ -112,6 +125,7 @@ async function setup(options: { login?: boolean; git?: boolean; ado?: boolean; a
     cloud,
     cloudLocation: "testregion",
     ...(options.gitRepositories ? { gitRepositories: options.gitRepositories } : {}),
+    ...(options.networkWait ? { sandboxNetworkWait: options.networkWait } : {}),
     linkEndpoint: link.endpoint,
     link,
   });
@@ -239,6 +253,66 @@ test("a new sandbox clones the repositories before the agent starts; a failed cl
     ["info", "Cloning org/gone."],
     ["error", "The clone of org/gone failed: fatal: repository not found"],
   ]);
+});
+
+test("the network wait runs once before the first clone, for the host of the control plane, with the default bound", async () => {
+  const { cloud, call, settled } = await setup();
+  const made = await call("POST", "/v1/sessions", {
+    harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }, { repo: "org/lib" }],
+  });
+  expect(made.status).toBe(201);
+  await settled();
+  expect(cloud.order).toEqual(["network", "clone", "clone"]);
+  // The host and the URL of the origin (the Git proxy of the gitconfig), the bound in seconds, the pause in seconds.
+  expect(cloud.networkWaits).toEqual([{ args: ["control.test", "http://control.test", String(NETWORK_WAIT_MS / 1000), "1"], timeoutMs: NETWORK_WAIT_MS + 15_000 }]);
+});
+
+test("the bound of the network wait comes from the setting", async () => {
+  const { cloud, call, settled } = await setup({ networkWait: { timeoutMs: 3_000, intervalMs: 250 } });
+  await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }] });
+  await settled();
+  expect(cloud.networkWaits).toEqual([{ args: ["control.test", "http://control.test", "3", "0.25"], timeoutMs: 18_000 }]);
+  expect(cloud.clones).toEqual([["git", "clone", "--quiet", "--", `https://${HOST}/org/app.git`, "app"]]);
+});
+
+test("a network wait that times out: one clear error line, no clone attempt, and the agent starts", async () => {
+  const { link, cloud, call, notices, settled } = await setup({ networkWait: { timeoutMs: 2_000, intervalMs: 500 } });
+  cloud.networkExit = NETWORK_UNRESOLVED_EXIT;
+  const made = await call("POST", "/v1/sessions", {
+    harness: "omp", backend: "azure", prompt: "Fix the build", sandbox: { new: {} }, repos: [{ repo: "org/app" }, { repo: "org/lib" }],
+  });
+  expect(made.status).toBe(201);
+  const id = made.body.session.id;
+  await settled();
+  expect(cloud.order).toEqual(["network"]);
+  expect(cloud.clones).toEqual([]);
+  expect(await notices(id)).toEqual([
+    ["info", "Making the sandbox fix-the-build."],
+    ["error", "The sandbox network was not ready: control.test did not resolve within 2 s. Sand skipped the clones."],
+  ]);
+  expect(link.runs).toEqual([bridgeStartArgv(id, "omp")]);
+});
+
+test("a host that resolves but cannot be reached is a time-out too", async () => {
+  const { cloud, call, notices, settled } = await setup({ networkWait: { timeoutMs: 2_000, intervalMs: 500 } });
+  cloud.networkExit = NETWORK_UNREACHABLE_EXIT;
+  const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }] });
+  const id = made.body.session.id;
+  await settled();
+  expect(cloud.clones).toEqual([]);
+  expect((await notices(id)).filter(([level]) => level === "error")).toEqual([
+    ["error", "The sandbox network was not ready: control.test resolved, but no connection to it opened within 2 s. Sand skipped the clones."],
+  ]);
+});
+
+test("a network check that cannot run does not stop the clones", async () => {
+  const { cloud, call, notices, settled } = await setup();
+  cloud.networkExit = 127;
+  const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }] });
+  const id = made.body.session.id;
+  await settled();
+  expect(cloud.order).toEqual(["network", "clone"]);
+  expect((await notices(id)).filter(([level]) => level === "error")).toEqual([]);
 });
 
 test("with no GitHub login, the transcript tells the person to sign in, and the agent starts", async () => {

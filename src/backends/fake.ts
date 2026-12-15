@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, posix } from "node:path";
 import { IMAGE_VERSION_PATH } from "../version.ts";
+import { NETWORK_WAIT_SCRIPT } from "../contract/sandbox-network.ts";
 import type {
   Backend,
   BackendCapabilities,
@@ -163,6 +164,8 @@ export class FakeBackend implements Backend {
         return ok(fromBase64(file.data));
       }
       case "sh": {
+        // The network of a fake sandbox is ready at once (src/contract/sandbox-network.ts).
+        if (args[0] === "-c" && args[1] === NETWORK_WAIT_SCRIPT) return ok("");
         const match = args[0] === "-c" ? /^exit (\d+)$/.exec(args[1] ?? "") : null;
         if (match) return fail(Number(match[1]));
         return fail(127, "fake sh: only `sh -c \"exit N\"` is available\n");

@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Fix (cloud sandboxes): a fresh sandbox could run commands before it resolved names, so the first clone failed with "Could not resolve host" for the control plane. `prepare` now has a step `network` after `connect`: one exec waits in the sandbox until `getent hosts` resolves the host of the control plane (the Git proxy of the gitconfig) and a request to it gets past the name and the connection, at most 60 s (`NETWORK_WAIT_MS`, a check each second; option `sandboxNetworkWait`). On time-out the transcript gets one error line that names the host, and Sand skips the Azure sign-in and the clones; the agent starts all the same. A check that cannot run does not stop the steps. `sand new --repo` on the azure backend waits the same way. No image change. Tests: `test/sandbox-network.test.ts`, `test/repositories.test.ts`.
+
 ## 0.40.0
 
 - Image recipe 45: Ubuntu 26.04 with libicu78, and Bun 1.4.5 for the bridge and the egress proxy.

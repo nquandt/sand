@@ -4,6 +4,7 @@ import type { SessionStore } from "./sessions/store.ts";
 import { APP_PREFIX, WebApp } from "./web-app.ts";
 import { cleanRepoKey, MAX_REPOS } from "../contract/repo.ts";
 import { CLONE_PRELUDE, cloneSteps, type RepositoryCheck, type RepoSpec } from "../contract/repo-spec.ts";
+import { DEFAULT_NETWORK_WAIT, type NetworkWait, waitForNetwork } from "../contract/sandbox-network.ts";
 import { cleanRepoKey as cleanSharedRepoKey } from "@sand/repo-key";
 import { isReleaseTarget, OMP_FILE, OMP_RELEASE, toolPath } from "../contract/release.ts";
 import type { ReleaseStore } from "./release.ts";
@@ -201,6 +202,11 @@ export interface ServiceOptions {
   maxContextWindow?: number | null;
   /** The endpoint ID of the control plane for connections to sandboxes. Not there: the service opens no terminals. */
   linkEndpoint?: string;
+  /**
+   * The wait for the network of a cloud sandbox before its first network step (src/contract/sandbox-network.ts). Not
+   * there: DEFAULT_NETWORK_WAIT (60 s, a check each second). Tests give other values.
+   */
+  sandboxNetworkWait?: NetworkWait;
   /**
    * The connection to the sandboxes. With it, the control plane starts the chat bridge of a session
    * in its sandbox (`startBridge` in `POST /v1/sessions`). Its endpoint must be `linkEndpoint`.
@@ -638,6 +644,7 @@ export class ControlPlane {
   private readonly releases: ReleaseStore | undefined;
   private readonly sessionFiles: SessionFileStore | undefined;
   private readonly linkEndpoint: string | undefined;
+  private readonly networkWait: NetworkWait;
   private readonly hostDialer: HostDialer | undefined;
   private readonly computerStatus: ComputerStatus | undefined;
   private readonly web: WebSettings | undefined;
@@ -740,6 +747,7 @@ export class ControlPlane {
     this.mcpCatalog = options.mcpCatalog ?? {};
     this.plainRules = options.plainRules === true;
     this.linkEndpoint = options.linkEndpoint;
+    this.networkWait = options.sandboxNetworkWait ?? DEFAULT_NETWORK_WAIT;
     this.hostDialer = options.hostDialer;
     this.computerStatus = options.hostDialer ? new ComputerStatus(options.hostDialer, () => this.now()) : undefined;
     this.web = options.web;
@@ -4299,7 +4307,23 @@ export class ControlPlane {
         { id: entry.sandboxId, name: entry.name },
       );
     });
-    if (entry.identity) {
+    // The connect step only writes files through the API of the backend. The next steps need the network of the
+    // sandbox: a fresh sandbox can run commands before it resolves names. Thus one bounded wait for the host of the
+    // control plane (the Git proxy of its gitconfig), not a retry of each step (src/contract/sandbox-network.ts).
+    const networkReady = await run.step("network", async (log) => {
+      const answer = await waitForNetwork((request) => backend.exec(placement, request), origin, this.networkWait);
+      if (answer.state === "ready") return true;
+      if (answer.state === "unchecked") {
+        log.line(answer.message);
+        return true;
+      }
+      const skipped = [entry.identity ? "the Azure sign-in" : null, clone && clone.repos.length > 0 ? "the clones" : null].filter(Boolean);
+      const text = skipped.length > 0 ? `${answer.message} Sand skipped ${skipped.join(" and ")}.` : answer.message;
+      log.line(text, "error");
+      if (clone && clone.repos.length > 0) await clone.progress(text, "error");
+      return false;
+    });
+    if (entry.identity && networkReady) {
       await run.step("azure-login", async (log) => {
         log.line(`Signing in to Azure with the agent identity ${entry.identity}.`);
         const result = await backend.exec(placement, { argv: ["sh", "-c", AZURE_LOGIN], cwd: "/tmp" });
@@ -4310,15 +4334,19 @@ export class ControlPlane {
     }
     // The MCP servers (docs/mcp.md): the entries of the create call, the catalog and the gateways. Not fatal.
     if (clone && clone.repos.length > 0) {
-      // The selection of a person is the approval of the keys outside the repository list (Q4), before the clone.
+      // The selection of a person is the approval of the keys outside the repository list (Q4), before the clone. It
+      // holds also with no network: the agent can clone later.
       await this.selectionGrants(caller, user.id, entry.sandboxId, clone.repos.map((spec) => spec.repo));
-      await run.step("clone", (log) => this.cloneInto(user, entry, {
-        ...clone,
-        progress: async (text, level) => {
-          log.line(text, level);
-          await clone.progress(text, level);
-        },
-      }));
+      // No network: the wait wrote the error line, and no clone runs (each would fail with the same cause).
+      if (networkReady) {
+        await run.step("clone", (log) => this.cloneInto(user, entry, {
+          ...clone,
+          progress: async (text, level) => {
+            log.line(text, level);
+            await clone.progress(text, level);
+          },
+        }));
+      }
     }
     await run.step("mcp", (log) => this.prepareMcp(entry, origin, backend, placement, log));
     // The extra instructions of the harness (`instructions` of POST /v1/sessions), again at each prepare. Not fatal.
@@ -4820,7 +4848,8 @@ export class ControlPlane {
 
   /**
    * Clone repositories into /workspace of a new sandbox, through the Git proxy (the gitconfig of connectSandbox).
-   * A failure adds an error line to the transcript; the agent starts all the same.
+   * A failure adds an error line to the transcript; the agent starts all the same. `prepare` calls this only after
+   * the network wait (step "network") found the host of the control plane.
    */
   private async cloneInto(user: User, entry: SandboxEntry, clone: CloneRequest): Promise<void> {
     // Each Git host once: is there a credential (the login of the person, or the Git policy of an agent owner)?
