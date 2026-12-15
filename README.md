@@ -20,7 +20,7 @@ The Sand web app uses the responsive skeleton in `@sand/ui-session`.
 ## Compatibility
 
 `GET /v1/version` (no sign-in) gives the deployed version, the API version of Sand and what this version needs from
-the other products: `{ "version": "0.37.1", "api": 1, "minClient": "...", "image": 41, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
+the other products: `{ "version": "0.38.0", "api": 1, "minClient": "...", "image": 41, "requires": { "switchboard": { "version": ">=0.7.0", "api": 1 } } }`.
 
 What Sand needs from the other products:
 
