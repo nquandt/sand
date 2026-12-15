@@ -284,6 +284,16 @@ The web app keeps `icon.svg` for SVG tab icons and ships `favicon-32.png`, `appl
 
 The web app signs in with Entra (authorization code with PKCE). It keeps the tokens in `localStorage`.
 
+### The data layer
+
+The web app reads and writes through TanStack Query (`@tanstack/react-query`), with the setup of the Footing web app: one `QueryClient` (`apps/sand-web/src/data/query-client.ts`), `staleTime` 30 s, a load again on window focus, one retry.
+
+- Keys and reads: `packages/ui-session/src/lib/query-keys.ts` (one root for each resource) and `lib/queries.ts` (the `queryOptions` factories). Writes: `lib/mutations.ts`. No view calls the API outside a query or a mutation, except the terminal WebSocket, the streams and the sign-out.
+- A page shows cached data at once and loads it again in the background when it is stale. The route loaders call `ensureQueryData`; a hover or a focus of a link loads the page first (`defaultPreload: "intent"`). A loading state shows only after 300 ms. The large pages (session, terminal, new chat, sandboxes, settings, docs) are their own chunks.
+- The transcript of a session is its cached snapshot. The page subscribes after the `lastSeq` of the cached snapshot; each stream event goes into the cached snapshot and into the rows of the cached session lists. Thus a second visit of a session shows at once and gets only the new events. A `resync` frame loads the snapshot again.
+- The commands update the cache at once where it is safe (archive, mark read, delete sandbox, revoke computer, revoke service, answer request, cancel a queued prompt), put the old values back on an error, and invalidate the keys that they change. A prompt, a model change and the approval mode wait for the stream.
+- The cache is kept in IndexedDB (`@tanstack/react-query-persist-client`, an async storage persister over `idb-keyval`; `apps/sand-web/src/data/persist.ts`). The buster is the app version and the `oid` of the person; the cache is dropped after 24 h and at the sign-out. Only successful queries with a listed root are kept (`data/persist-rules.ts`): never the logins, the Teams settings, the users, the search, the repository checks, the activity rows, or a mutation (a device code or a download ticket comes only from a mutation). No response that the cache keeps has a token. A snapshot from IndexedDB shows at once and loads again once, because the client needs a full load for the state of its stream.
+
 ### A page out of use
 
 The control plane scales to zero (`minReplicas` 0). An open stream is an open request, and the ingress counts it, so a page that keeps a stream open keeps a replica up. A forgotten tab or app window must not do that.

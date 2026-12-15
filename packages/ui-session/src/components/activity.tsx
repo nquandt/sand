@@ -1,16 +1,17 @@
 // The activity timeline of a sandbox: how it started (the steps of each start, with their log lines folded), and its
 // lifecycle (made, started, stopped, retired). The chat view shows it as the "Activity" pane; the Sandboxes page shows
 // it under a sandbox. The logic is in @sand/client-core/activity.ts.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { CircleAlert, CircleCheck, History, LoaderCircle } from "lucide-react";
 import {
-  activityRunning, activityTimeline, fmtDuration, mergeActivity,
-  type ActivityEvent, type LifecycleView, type RunView, type StepView, type TimelineEntry,
+  activityRunning, activityTimeline, fmtDuration,
+  type LifecycleView, type RunView, type StepView, type TimelineEntry,
 } from "@sand/client-core/activity.ts";
-import { startPoll } from "@sand/client-core/page-activity.ts";
 import { useSandApi } from "../context.tsx";
 import { useNow } from "../lib/hooks.ts";
-import { pageActivity } from "../lib/page-activity.ts";
+import { usePageActive } from "../lib/page-activity.ts";
+import { activityQuery } from "../lib/queries.ts";
 import { cn, relTime } from "../lib/utils.ts";
 import { ErrorState, LoadingState } from "./app-state.tsx";
 
@@ -18,35 +19,23 @@ import { ErrorState, LoadingState } from "./app-state.tsx";
 const POLL_MS = 5_000;
 const POLL_RUNNING_MS = 2_000;
 
-/** The rows of a sandbox, with a poll for new rows. The poll stops while the page is out of use (lib/page-activity.ts). */
+/**
+ * The rows of a sandbox (a query), with a poll for new rows: each request asks only for the rows after the cursor of
+ * the cached rows. The poll stops while the page is out of use (lib/page-activity.ts).
+ */
 export function useSandboxActivity(sandboxId: string): { entries: TimelineEntry[] | undefined; error: string | null } {
   const api = useSandApi();
-  const [events, setEvents] = useState<ActivityEvent[]>();
-  const [error, setError] = useState<string | null>(null);
-  const next = useRef(0);
+  const active = usePageActive();
+  const query = useQuery({
+    ...activityQuery(api, sandboxId),
+    refetchInterval: (q) => (!active ? false : q.state.data && activityRunning(activityTimeline(q.state.data.events)) ? POLL_RUNNING_MS : POLL_MS),
+  });
+  // In use again: load at once, then poll.
+  const { refetch } = query;
+  useEffect(() => { if (active) void refetch(); }, [active, refetch]);
+  const events = query.data?.events;
   const entries = useMemo(() => (events ? activityTimeline(events) : undefined), [events]);
-  const running = entries ? activityRunning(entries) : false;
-  useEffect(() => {
-    setEvents(undefined);
-    setError(null);
-    next.current = 0;
-  }, [sandboxId]);
-  useEffect(() => {
-    let live = true;
-    const stop = startPoll(pageActivity, async () => {
-      try {
-        const page = await api.getSandboxActivity(sandboxId, next.current);
-        if (!live) return;
-        next.current = page.next;
-        setEvents((have) => mergeActivity(have ?? [], page.events));
-        setError(null);
-      } catch (e) {
-        if (live) setError(e instanceof Error ? e.message : String(e));
-      }
-    }, () => (running ? POLL_RUNNING_MS : POLL_MS));
-    return () => { live = false; stop(); };
-  }, [api, sandboxId, running]);
-  return { entries, error };
+  return { entries, error: query.error ? query.error.message : null };
 }
 
 /** The timeline of one sandbox, with its own poll. */

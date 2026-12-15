@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { sessionQuery, sessionsQuery } from "@sand/ui-session/lib/queries.ts";
 import { Columns2, X } from "lucide-react";
 import { api } from "@/api.ts";
 import { useWide } from "@/lib/media.ts";
@@ -64,15 +66,12 @@ export function WorkspaceTabs({ currentId }: { currentId: string }) {
   const { tabs, splitId, splitSession, closeTab } = useWorkspace();
   const navigate = useNavigate();
   const wide = useWide();
-  const [titles, setTitles] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    let live = true;
-    void api.listSessions().then((sessions) => {
-      if (live) setTitles(Object.fromEntries(sessions.map((session) => [session.id, session.title])));
-    }).catch(() => { /* Session IDs remain a usable fallback when the list is unavailable. */ });
-    return () => { live = false; };
-  }, []);
+  const client = useQueryClient();
+  // The titles come from the cached session list. With no list, a tab shows the short session ID.
+  const sessions = useQuery(sessionsQuery(api)).data;
+  const titles = useMemo(() => Object.fromEntries((sessions ?? []).map((session) => [session.id, session.title])), [sessions]);
+  /** A hover or a focus of a tab loads its session before the click. */
+  const prefetch = (id: string) => void client.prefetchQuery(sessionQuery(api, id));
 
   const close = (id: string) => {
     const remaining = tabs.filter((tab) => tab !== id);
@@ -93,6 +92,7 @@ export function WorkspaceTabs({ currentId }: { currentId: string }) {
         return (
           <div key={id} data-split={split || undefined} className={`group flex max-w-56 shrink-0 items-center border-r border-border ${active ? "bg-background text-foreground" : split ? "bg-accent/50 text-foreground" : "text-muted-foreground"}`}>
             <button type="button" aria-current={active ? "page" : undefined} onClick={() => void navigate({ to: "/s/$id", params: { id } })}
+              onPointerEnter={() => prefetch(id)} onFocus={() => prefetch(id)}
               className="min-w-0 flex-1 truncate px-3 text-left text-xs hover:text-foreground" title={title}>
               {title}
             </button>

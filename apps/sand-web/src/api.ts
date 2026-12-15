@@ -6,6 +6,7 @@ import { HttpApi } from "@sand/client-core/http.ts";
 import type { EntraSignIn, WebConfig } from "@sand/client-core/signin.ts";
 import { setupEntraSession } from "@sand/ui-session/lib/entra-session.ts";
 import { pageActivity } from "@sand/ui-session/lib/page-activity.ts";
+import { userOfToken } from "@/data/persist-rules.ts";
 
 export type { SandApi, SessionFilter } from "@sand/client-core/api.ts";
 
@@ -62,6 +63,16 @@ export async function prepareSignIn(): Promise<void> {
     replaceUrl: (url) => history.replaceState(null, "", url),
   })).primary;
   if (!entra.signedIn) await entra.start();
+}
+
+/**
+ * The person of this page, for the buster of the persisted query cache: the `oid` of the access token. It asks for
+ * no new sign-in. The mock: "mock".
+ */
+export async function currentUser(): Promise<string> {
+  if (apiMode === "mock") return "mock";
+  const current = devToken() ?? (await entra?.token().catch(() => null)) ?? null;
+  return userOfToken(current);
 }
 
 function choose(): SandApi {

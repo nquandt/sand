@@ -2,10 +2,12 @@
 // the agent, or a shell. The control plane starts, stops, repairs, and deletes only its own cloud sandboxes; a
 // sandbox on a computer gets a hint with the CLI command. The same rules as the old page (src/web/index.html).
 import { useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Activity, Archive, ArchiveRestore, Bot, Cloud, Container, MessageSquare, Play, RotateCcw, Square, SquareTerminal, Trash2, Wrench } from "lucide-react";
 import type { SandboxInfo, SandboxOverview } from "@sand/client-core/types.ts";
 import { useSandUi } from "../context.tsx";
 import { useNow } from "../lib/hooks.ts";
+import { archiveSessionMutation, createSandboxMutation, deleteSandboxMutation, runMutation, sandboxCommandMutation, startFreshMutation } from "../lib/mutations.ts";
 import { SandboxActivity } from "./activity.tsx";
 import { relTime } from "../lib/utils.ts";
 import { Badge } from "./ui/badge.tsx";
@@ -61,8 +63,13 @@ export function SandboxFilters({ sandboxes, filter, onChange }: { sandboxes: San
   );
 }
 
-export function SandboxCard({ sandbox: s, terminals, onChange, duplicate = false }: { sandbox: SandboxInfo; terminals: boolean; onChange: () => Promise<void>; /** More than one sandbox has the name: show the short ID and the start time. */ duplicate?: boolean }) {
+/**
+ * A sandbox with its commands. Each command is a mutation: it invalidates the sandbox list (and a delete takes the
+ * sandbox out of the cached list at once). `onChange`: called after each command, for an app that keeps its own list.
+ */
+export function SandboxCard({ sandbox: s, terminals, onChange, duplicate = false }: { sandbox: SandboxInfo; terminals: boolean; onChange?: () => Promise<void> | void; /** More than one sandbox has the name: show the short ID and the start time. */ duplicate?: boolean }) {
   const { api, navigate } = useSandUi();
+  const client = useQueryClient();
   const now = useNow();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +82,7 @@ export function SandboxCard({ sandbox: s, terminals, onChange, duplicate = false
     setError(null);
     try {
       await run();
-      await onChange();
+      await onChange?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -118,25 +125,25 @@ export function SandboxCard({ sandbox: s, terminals, onChange, duplicate = false
           {s.hasAgent && !s.chatSessionId && <Button size="sm" onClick={() => terminal("agent")}><Bot />Agent session</Button>}
           <Button size="sm" onClick={() => terminal("shell")}><SquareTerminal />Shell</Button>
         </>}
-        {s.owned && !running && <Button size="sm" disabled={!!busy} onClick={() => void act("start", () => api.startSandbox(s.id))}><Play />{busy === "start" ? "Starting…" : "Start"}</Button>}
-        {s.owned && running && !s.reachable && <Button size="sm" disabled={!!busy} onClick={() => void act("repair", () => api.startSandbox(s.id))}><Wrench />{busy === "repair" ? "Repairing…" : "Repair"}</Button>}
-        {s.owned && running && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => void act("stop", () => api.stopSandbox(s.id))}><Square />{busy === "stop" ? "Stopping…" : "Stop"}</Button>}
+        {s.owned && !running && <Button size="sm" disabled={!!busy} onClick={() => void act("start", () => runMutation(client, sandboxCommandMutation(api), { id: s.id, action: "start" }))}><Play />{busy === "start" ? "Starting…" : "Start"}</Button>}
+        {s.owned && running && !s.reachable && <Button size="sm" disabled={!!busy} onClick={() => void act("repair", () => runMutation(client, sandboxCommandMutation(api), { id: s.id, action: "start" }))}><Wrench />{busy === "repair" ? "Repairing…" : "Repair"}</Button>}
+        {s.owned && running && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => void act("stop", () => runMutation(client, sandboxCommandMutation(api), { id: s.id, action: "stop" }))}><Square />{busy === "stop" ? "Stopping…" : "Stop"}</Button>}
         {s.owned && (
           <Button size="sm" variant="ghost" disabled={!!busy} title="A new sandbox with this name, its repositories and labels, an empty workspace and a new session. This sandbox stays."
-            onClick={() => void act("fresh", async () => { const { sessionId } = await api.startFresh(s); navigate({ to: "session", id: sessionId }); })}>
+            onClick={() => void act("fresh", async () => { const { sessionId } = await runMutation(client, startFreshMutation(api), s); navigate({ to: "session", id: sessionId }); })}>
             <RotateCcw />{busy === "fresh" ? "Starting fresh…" : "Start fresh"}
           </Button>
         )}
         {s.archive && (
           <Button size="sm" variant="ghost" disabled={!!busy}
-            onClick={() => void act("archive", () => api.archiveSession(s.archive!.sessionId, !s.archive!.archived))}>
+            onClick={() => void act("archive", () => runMutation(client, archiveSessionMutation(api), { id: s.archive!.sessionId, archived: !s.archive!.archived }))}>
             {s.archive.archived ? <ArchiveRestore /> : <Archive />}
             {busy === "archive" ? (s.archive.archived ? "Restoring…" : "Archiving…") : (s.archive.archived ? "Restore" : "Archive")}
           </Button>
         )}
         {s.owned && (
           <Button size="sm" variant="ghost" className="text-danger" disabled={!!busy}
-            onClick={() => { if (confirm(`Delete the sandbox "${s.name}"? Its files go away.`)) void act("delete", () => api.deleteSandbox(s.id)); }}>
+            onClick={() => { if (confirm(`Delete the sandbox "${s.name}"? Its files go away.`)) void act("delete", () => runMutation(client, deleteSandboxMutation(api), s.id)); }}>
             <Trash2 />{busy === "delete" ? "Deleting…" : "Delete"}
           </Button>
         )}
@@ -167,25 +174,17 @@ export function NewSandbox({ cloud, onDone }: { cloud: NonNullable<SandboxOvervi
   const { api, Link } = useSandUi();
   const [name, setName] = useState("");
   const [harness, setHarness] = useState("omp");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const create = useMutation(createSandboxMutation(api));
+  // After a success the form stays busy until it closes.
+  const busy = create.isPending || create.isSuccess;
+  const error = create.error ? create.error.message : null;
   // The same rule as the old page.
   const valid = /^[a-z][a-z0-9-]{0,39}$/.test(name);
 
-  const submit = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await api.createSandbox({ name, ...(harness ? { harness } : {}) });
-      onDone();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
-  };
+  const submit = () => create.mutate({ name, ...(harness ? { harness } : {}) }, { onSuccess: () => onDone() });
 
   return (
-    <form className="space-y-3 rounded-md border border-border p-3" onSubmit={(e) => { e.preventDefault(); if (valid && !busy) void submit(); }}>
+    <form className="space-y-3 rounded-md border border-border p-3" onSubmit={(e) => { e.preventDefault(); if (valid && !busy) submit(); }}>
       <div className="text-[13px] font-semibold">New cloud sandbox</div>
       <p className="text-[11px] text-muted-foreground">{cloud.backend} · {cloud.location} · <span className="font-mono">{cloud.image}</span></p>
       <div className="grid gap-3 sm:grid-cols-2">

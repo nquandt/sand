@@ -19,10 +19,12 @@
     "tailwind-merge": "^3.7.3"
   },
   "peerDependencies": {
+    "@tanstack/react-query": "^5.108.7",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@tanstack/react-query": "^5.108.7",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "react": "19.3.1",
