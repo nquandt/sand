@@ -66,7 +66,7 @@ A row is `{seq, at, type, data}`. The types:
   (`automatic: true` after the hours with no activity), `recreate` (new compute), and `remove` (the compute only).
 - `startup.step`: one step of a start, with `{runId, run, step, source: "control", state, ms?, message?, lines?}`.
   `run` is `create`, `start`, or `recreate`; the rows of one start have one `runId`. `state` is `started`, then `done` or `failed`.
-  The steps: `compute`, `start`, `connect`, `azure-login`, `clone`, `mcp`, `instructions` (only with the `instructions` of a session with a new sandbox), `agent-setup`, `link`, and `bridge`.
+  The steps: `compute`, `start`, `connect`, `network` (the wait until the sandbox resolves and reaches the control plane, at most 60 s), `azure-login`, `clone`, `mcp`, `instructions` (only with the `instructions` of a session with a new sandbox), `agent-setup`, `link`, and `bridge`.
   A step that fails with an error (the compute, the start, the token, a clone) ends the start, as before; the steps that only report a problem
   (Azure sign-in, agent setup, connection program, chat bridge) have the state `failed`, and the next steps run.
 

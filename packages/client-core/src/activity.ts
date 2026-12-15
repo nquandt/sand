@@ -65,6 +65,7 @@ const STEP_LABELS: Record<string, string> = {
   compute: "Make the compute",
   start: "Start the compute",
   connect: "Sandbox token and settings",
+  network: "Sandbox network",
   "azure-login": "Azure sign-in",
   clone: "Clone the repositories",
   mcp: "MCP servers",

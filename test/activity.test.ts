@@ -107,7 +107,7 @@ describe("GET /v1/sandboxes/<id>/activity", () => {
     expect(events[0].data).toMatchObject({ run: "create", step: "compute", state: "started", source: "control" });
     // The fake backend has no agent setup and no connection program: those steps fail, and the start goes on to the
     // next step. (No Azure sign-in without a managed identity; no clone and no chat bridge in this request.)
-    expect(steps(events, createRun)).toEqual(["compute:done", "connect:done", "mcp:done", "agent-setup:failed", "link:failed"]);
+    expect(steps(events, createRun)).toEqual(["compute:done", "connect:done", "network:done", "mcp:done", "agent-setup:failed", "link:failed"]);
     expect(events.find((e) => e.type === "sandbox.lifecycle")?.data).toEqual({ action: "create", actor: "user:id-alice" });
 
     // A page from `after`, and a limit.

@@ -62,6 +62,7 @@ import {
 import { isSettled, type LocalCommand } from "../contract/backend.ts";
 import { reposOfWorkspaces, type RepoRef } from "../contract/repo.ts";
 import { CLONE_PRELUDE, cloneSteps, isCommitRef, repoFolder } from "../contract/repo-spec.ts";
+import { waitForNetwork } from "../contract/sandbox-network.ts";
 import { cloneTargets, repoOptions } from "./repo-options.ts";
 import { QuestionRoute, RequestDecision as RequestDecisionSchema, type ApprovalMode, type QuestionsInput, type Session } from "../contract/session.ts";
 import { callerLabels, matchesLabels, parseLabelFilter, patchLabels, RESERVED_LABEL_PREFIX } from "../contract/session.ts";
@@ -1642,6 +1643,7 @@ export async function main(argv: string[]): Promise<number> {
         if (Object.keys(mcpSelection).length > 0) await writeSelection(engine, record.id, mcpSelection);
         let mcpGateways: { base: string | null; relays: string[] } | undefined;
         let connected = false;
+        let networkReady = true;
         // The sandbox token and the gateway settings. `sand agent` does this again, thus a failure is not fatal.
         // A cloud sandbox gets them with no harness too: its Docker tunnel needs the token.
         if (connectsAtCreate({ harness: values.harness, credentials, backend, control: control !== null })) {
@@ -1654,7 +1656,17 @@ export async function main(argv: string[]): Promise<number> {
               engine.setGateway(record.id, control.url);
               mcpGateways = link.mcp;
               connected = true;
-              if (link.identity) await azureLogin(record);
+              // A fresh Azure sandbox can run commands before it resolves names: wait for the control plane (the Git
+              // proxy) before the steps that need the network (src/contract/sandbox-network.ts).
+              if (backend === "azure") {
+                progress("waiting for the network of the sandbox...");
+                const answer = await waitForNetwork((request) => engine.exec(record.id, request), control.url);
+                if (answer.state === "timeout") {
+                  networkReady = false;
+                  console.error(`sand: warning: ${answer.message.replace(/^The/, "the")}${link.identity || clones.length > 0 ? " No Azure sign-in and no --repo clone ran." : ""}`);
+                }
+              }
+              if (link.identity && networkReady) await azureLogin(record);
             } catch (error) {
               if (!(error instanceof SandError)) throw error;
               noAccess(record.name, error.message, true);
@@ -1663,7 +1675,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         if (clones.length > 0) {
           if (!connected) console.error(`sand: warning: the sandbox has no Git settings, thus no --repo is cloned. Run "sand new" again when the control plane answers.`);
-          else {
+          else if (networkReady) {
             for (const { spec, url } of clones) {
               progress(`cloning ${spec.repo}${spec.ref ? ` at ${spec.ref}` : ""}...`);
               // A fixed shell text, then each field as one argument (the same commands as the session API).
