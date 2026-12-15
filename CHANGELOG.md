@@ -4,6 +4,8 @@ Each version has an upgrade note in `docs/upgrades/<version>.md`: what an operat
 Add each change to `## Unreleased` in the same commit as the code. If the change needs an operator step, also change `docs/upgrades/unreleased.md`.
 
 ## Unreleased
+
+## 0.37.1
 - Fix (egress ticket): a change of a sandbox's egress rules (a renewal, a Docker relay that starts, new feeds) no longer stops a running turn. The backend puts the new rules into effect before `setRules` returns, so the egress sent the new ticket before the control plane recorded it; the control plane refused it with `401 the egress ticket is not valid`, and the bridge stopped omp in the middle of the turn. Now the control plane records the new ticket as `pending` on the rules record before `setRules` (`RulesRecord.pending`, `EGRESS_PENDING_MS`) and accepts it from then; a failed change takes it away and keeps the ticket before. Tests: `test/egress-ticket.test.ts`.
 - Fix (bridge): a turn that ends because the bridge stops (a refusal of the control plane) fails with the reason of the stop, not with `omp stopped with the exit code 0`. `ChatAdapter.stop(reason?)`. Test: `test/bridge.test.ts`.
 
