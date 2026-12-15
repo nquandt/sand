@@ -1,10 +1,16 @@
 // The panels of the Settings page that came from the old page (src/web/index.html): the provider logins, the
 // users of the control plane (administrators only), the install of the CLI, and the install of the app.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Download, ExternalLink, KeyRound, RefreshCw, Smartphone } from "lucide-react";
 import { api } from "@/api.ts";
-import type { NotifyEvent, ServiceList, TeamsNotifySettings } from "@sand/client-core/api.ts";
-import type { AdminUser, LoginPrompt, ProviderLogin, ReleaseDownload, ReleaseInfo } from "@sand/client-core/types.ts";
+import type { NotifyEvent } from "@sand/client-core/api.ts";
+import type { LoginPrompt, ReleaseDownload } from "@sand/client-core/types.ts";
+import { loginsQuery, notifyQuery, releaseQuery, servicesQuery, usersQuery } from "@sand/ui-session/lib/queries.ts";
+import {
+  deleteTeamsNotifyMutation, downloadMutation, grantServiceMutation, loginDone, pollLoginMutation, putTeamsNotifyMutation, putUserMutation,
+  revokeServiceMutation, runMutation, startLoginMutation, testTeamsNotifyMutation,
+} from "@sand/ui-session/lib/mutations.ts";
 import { ServicesPanelContent } from "@/components/service-grants.tsx";
 import { isAppleMobile, isInstalledApp, useInstallPrompt } from "@/lib/install.ts";
 import { useNow } from "@sand/ui-session/lib/hooks.ts";
@@ -22,31 +28,25 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * polls until the login completes. An "upload" login needs the CLI on the computer of the person.
  */
 export function LoginsPanel({ onChange }: { onChange?: () => void }) {
-  const [logins, setLogins] = useState<ProviderLogin[]>();
-  const [error, setError] = useState<string | null>(null);
+  const client = useQueryClient();
+  // Not persisted (data/persist-rules.ts): the logins load at each visit.
+  const query = useQuery(loginsQuery(api));
+  const logins = query.data;
+  const error = query.error ? query.error.message : null;
   const [prompts, setPrompts] = useState<Record<string, LoginPrompt>>({});
   const [failures, setFailures] = useState<Record<string, string>>({});
   const live = useRef(true);
   const now = useNow();
-
-  const load = useCallback(async () => {
-    try {
-      setLogins(await api.listLogins());
-      setError(null);
-    } catch (e) {
-      setError(message(e));
-    }
-  }, []);
   useEffect(() => {
     live.current = true;
-    void load();
     return () => { live.current = false; };
-  }, [load]);
+  }, []);
 
   const start = async (provider: string) => {
     setFailures(({ [provider]: _, ...rest }) => rest);
     try {
-      const started = await api.startLogin(provider);
+      // The device code and the ticket stay in this view: a mutation, never in the cache.
+      const started = await runMutation(client, startLoginMutation(api), provider);
       // A login with no step of the person (Azure DevOps, from the Entra sign-in) is complete at once.
       if (started.status !== "ok") {
         const { prompt, ticket } = started;
@@ -55,7 +55,7 @@ export function LoginsPanel({ onChange }: { onChange?: () => void }) {
         // Stop when the page closes. The ticket expires on the service.
         while (live.current) {
           await new Promise((resolve) => setTimeout(resolve, wait));
-          if (!live.current || await api.pollLogin(provider, ticket) === "ok") break;
+          if (!live.current || await runMutation(client, pollLoginMutation(api), { provider, ticket }) === "ok") break;
         }
       }
     } catch (e) {
@@ -63,7 +63,7 @@ export function LoginsPanel({ onChange }: { onChange?: () => void }) {
     }
     if (!live.current) return;
     setPrompts(({ [provider]: _, ...rest }) => rest);
-    await load();
+    await loginDone(client);
     onChange?.();
   };
 
@@ -123,43 +123,32 @@ const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 /** The users of the control plane. Only a configured administrator sees this panel. */
 export function UsersPanel() {
-  const [users, setUsers] = useState<AdminUser[]>();
-  const [busy, setBusy] = useState(false);
+  // Not persisted (data/persist-rules.ts): only an administrator sees the list.
+  const query = useQuery(usersQuery(api));
+  const users = query.data;
+  const put = useMutation(putUserMutation(api));
+  const busy = query.isFetching || put.isPending;
   const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
   const [email, setEmail] = useState("");
   const [objectId, setObjectId] = useState("");
   const now = useNow();
-
-  const load = useCallback(async () => {
-    setBusy(true);
-    try {
-      setUsers(await api.listUsers());
-      setStatus(null);
-    } catch (e) {
-      setStatus({ text: message(e), error: true });
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
+  const loadError = query.error ? query.error.message : null;
+  const load = async () => {
+    const result = await query.refetch();
+    setStatus(result.error ? { text: result.error.message, error: true } : null);
+  };
 
   const save = async (id: string, label: string, enabled: boolean, membershipChange: boolean) => {
     if (membershipChange && !confirm(`${enabled ? "Enable" : "Disable"} access for ${label || id} (${id})? This changes the access to all of the service. Sessions that run can continue after you disable the access.`)) return;
-    setBusy(true);
     setStatus({ text: "Saving…" });
     try {
-      const user = await api.putUser(id, { email: label, enabled });
-      setUsers((list) => {
-        const rest = (list ?? []).filter((u) => u.objectId !== user.objectId);
-        return [...rest, user].sort((a, b) => a.objectId.localeCompare(b.objectId));
-      });
+      // The answer goes into the cached list (sorted by object ID).
+      await put.mutateAsync({ objectId: id, email: label, enabled });
       setStatus({ text: "Saved. The e-mail is a label only: nobody verifies it." });
       return true;
     } catch (e) {
       setStatus({ text: message(e), error: true });
       return false;
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -221,6 +210,7 @@ export function UsersPanel() {
         </div>
       </form>
       {status && <p role={status.error ? "alert" : "status"} className={status.error ? "text-[12px] text-danger" : "text-[11px] text-muted-foreground"}>{status.text}</p>}
+      {!status && loadError && <p role="alert" className="text-[12px] text-danger">{loadError}</p>}
     </div>
   );
 }
@@ -256,50 +246,40 @@ export function installCommand(target: string, d: ReleaseDownload): string {
 }
 
 export function InstallCliPanel() {
-  const [release, setRelease] = useState<ReleaseInfo | null>();
-  const [target, setTarget] = useState("");
+  const query = useQuery(releaseQuery(api));
+  const [mine, setMine] = useState<string>();
+  const [chosen, setChosen] = useState<string>();
+  // The download address has a ticket: a mutation, thus never in the cache and never persisted.
+  const get = useMutation(downloadMutation(api));
   const [download, setDownload] = useState<{ target: string; value: ReleaseDownload } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let live = true;
-    void (async () => {
-      try {
-        const info = await api.getRelease();
-        const mine = await browserTarget();
-        if (!live) return;
-        setRelease(info);
-        if (info) setTarget(info.targets.includes(mine) ? mine : (info.targets[0] ?? ""));
-      } catch (e) {
-        if (live) { setRelease(null); setError(message(e)); }
-      }
-    })();
+    void browserTarget().then((t) => { if (live) setMine(t); });
     return () => { live = false; };
   }, []);
 
-  if (release === undefined) return <p className="text-xs text-muted-foreground">Loading…</p>;
-  if (release === null) return <p className="text-[13px] text-muted-foreground">{error ? `The release did not load: ${error}` : "This control plane has no release of the CLI."}</p>;
+  if (query.isPending || mine === undefined) return <p className="text-xs text-muted-foreground">Loading…</p>;
+  const release = query.data ?? null;
+  if (release === null) return <p className="text-[13px] text-muted-foreground">{query.error ? `The release did not load: ${query.error.message}` : "This control plane has no release of the CLI."}</p>;
+  const target = chosen ?? (release.targets.includes(mine) ? mine : (release.targets[0] ?? ""));
+  const setTarget = setChosen;
+  const busy = get.isPending;
+  const error = get.error ? get.error.message : null;
 
-  const make = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      setDownload({ target, value: await api.getDownload(target) });
-    } catch (e) {
-      setDownload(null);
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+  const make = () => {
+    get.mutate(target, {
+      onSuccess: (value) => setDownload({ target, value }),
+      onError: () => setDownload(null),
+    });
   };
   const command = download ? installCommand(download.target, download.value) : "";
 
   return (
     <div className="space-y-2">
       <p className="text-[11px] text-muted-foreground">This control plane has sand {release.version}. The command downloads the program, installs it, and connects it to this control plane.</p>
-      <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (target && !busy) void make(); }}>
+      <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (target && !busy) make(); }}>
         <div className="space-y-1">
           <Label htmlFor="cli-target">Computer</Label>
           <Select id="cli-target" value={target} onChange={(e) => { setTarget(e.target.value); setDownload(null); }}>
@@ -343,55 +323,28 @@ export function InstallAppPanel() {
 
 /** Lists services and keeps grant/revoke actions inside the Settings surface. */
 export function ServicesPanel() {
-  const [list, setList] = useState<ServiceList>();
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const live = useRef(false);
+  const query = useQuery(servicesQuery(api));
+  const grantMutation = useMutation(grantServiceMutation(api));
+  // A revoke shows at once (optimistic) and comes back on an error.
+  const revokeMutation = useMutation(revokeServiceMutation(api));
+  const [actionError, setActionError] = useState<string | null>(null);
   const now = useNow();
+  const list = query.data;
+  const error = actionError ?? (query.error ? query.error.message : null);
+  const busyId = grantMutation.isPending ? grantMutation.variables ?? null : revokeMutation.isPending ? revokeMutation.variables ?? null : null;
 
-  const load = useCallback(async () => {
-    try {
-      const current = await api.listServices();
-      if (live.current) { setList(current); setError(null); }
-    } catch (e) {
-      if (live.current) setError(message(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    live.current = true;
-    void load();
-    return () => { live.current = false; };
-  }, [load]);
-
-  const grant = async (appId: string) => {
-    setBusyId(appId);
-    setError(null);
-    try {
-      await api.grantService(appId);
-      await load();
-    } catch (e) {
-      if (live.current) setError(`Could not grant access: ${message(e)}`);
-    } finally {
-      if (live.current) setBusyId(null);
-    }
+  const grant = (appId: string) => {
+    setActionError(null);
+    grantMutation.mutate(appId, { onError: (e) => setActionError(`Could not grant access: ${message(e)}`) });
   };
 
-  const revoke = async (appId: string, label: string) => {
+  const revoke = (appId: string, label: string) => {
     if (!window.confirm(`Revoke access for ${label}? This service will stop acting for you at once, and its open service and bridge streams will end.`)) return;
-    setBusyId(appId);
-    setError(null);
-    try {
-      await api.revokeService(appId);
-      await load();
-    } catch (e) {
-      if (live.current) setError(`Could not revoke access: ${message(e)}`);
-    } finally {
-      if (live.current) setBusyId(null);
-    }
+    setActionError(null);
+    revokeMutation.mutate(appId, { onError: (e) => setActionError(`Could not revoke access: ${message(e)}`) });
   };
 
-  return <ServicesPanelContent list={list} error={error} loading={!list && !error} now={now} busyId={busyId} onGrant={(appId) => void grant(appId)} onRevoke={(appId, label) => void revoke(appId, label)} />;
+  return <ServicesPanelContent list={list} error={error} loading={!list && !error} now={now} busyId={busyId} onGrant={grant} onRevoke={revoke} />;
 }
 
 const NOTIFY_EVENT_OPTIONS: { kind: NotifyEvent; label: string }[] = [
@@ -404,81 +357,51 @@ const NOTIFY_EVENT_OPTIONS: { kind: NotifyEvent; label: string }[] = [
 
 /** Personal Teams Workflows destination. The webhook value is write-only and cleared after saving. */
 export function TeamsNotificationsPanel() {
-  const [settings, setSettings] = useState<TeamsNotifySettings>();
+  // Not persisted (data/persist-rules.ts). The webhook value never comes back: the answer tells only if it is set.
+  const query = useQuery(notifyQuery(api));
+  const settings = query.data;
+  const put = useMutation(putTeamsNotifyMutation(api));
+  const send = useMutation(testTeamsNotifyMutation(api));
+  const del = useMutation(deleteTeamsNotifyMutation(api));
+  const busy = put.isPending || send.isPending || del.isPending;
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<NotifyEvent[]>([]);
   const [text, setText] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const error = actionError ?? (query.error ? query.error.message : null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const live = useRef(true);
 
-  const load = useCallback(async () => {
-    try {
-      const current = await api.getNotifySettings();
-      if (live.current) {
-        setSettings(current);
-        setEvents(current.events);
-        setText(current.text);
-        setError(null);
-      }
-    } catch (e) {
-      if (live.current) setError(message(e));
-    }
-  }, []);
-
+  // The form starts from the loaded settings.
+  const loaded = query.dataUpdatedAt;
   useEffect(() => {
-    live.current = true;
-    void load();
-    return () => { live.current = false; };
-  }, [load]);
+    if (!query.data) return;
+    setEvents(query.data.events);
+    setText(query.data.text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded]);
 
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const current = await api.putTeamsNotify({ ...(url.trim() ? { url: url.trim() } : {}), events, text });
-      setSettings(current);
-      setUrl("");
-      setNotice("Teams notification settings saved.");
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+  const begin = () => { setActionError(null); setNotice(null); };
+  const fail = (e: Error) => setActionError(message(e));
+
+  const save = () => {
+    begin();
+    put.mutate({ ...(url.trim() ? { url: url.trim() } : {}), events, text }, {
+      onSuccess: () => { setUrl(""); setNotice("Teams notification settings saved."); },
+      onError: fail,
+    });
   };
 
-  const test = async () => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await api.testTeamsNotify();
-      setNotice(`Test message sent (HTTP ${result.status}).`);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+  const test = () => {
+    begin();
+    send.mutate(undefined, { onSuccess: (result) => setNotice(`Test message sent (HTTP ${result.status}).`), onError: fail });
   };
 
-  const remove = async () => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const current = await api.deleteTeamsNotify();
-      setSettings(current);
-      setEvents(current.events);
-      setText(current.text);
-      setUrl("");
-      setNotice("Personal Teams webhook removed.");
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+  const remove = () => {
+    begin();
+    del.mutate(undefined, {
+      onSuccess: (current) => { setEvents(current.events); setText(current.text); setUrl(""); setNotice("Personal Teams webhook removed."); },
+      onError: fail,
+    });
   };
 
   const toggleEvent = (kind: NotifyEvent, checked: boolean) => {
@@ -515,9 +438,9 @@ export function TeamsNotificationsPanel() {
       {error && <p role="alert" className="text-[12px] text-danger">{error}</p>}
       {notice && <p role="status" className="text-[12px] text-muted-foreground">{notice}</p>}
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={busy || (!url.trim() && !settings?.configured)} onClick={() => void save()}>Save</Button>
-        <Button size="sm" disabled={busy || !settings?.configured} onClick={() => void test()}>Send test</Button>
-        {settings?.configured && <Button size="sm" disabled={busy} onClick={() => void remove()}>Remove personal webhook</Button>}
+        <Button size="sm" disabled={busy || (!url.trim() && !settings?.configured)} onClick={save}>Save</Button>
+        <Button size="sm" disabled={busy || !settings?.configured} onClick={test}>Send test</Button>
+        {settings?.configured && <Button size="sm" disabled={busy} onClick={remove}>Remove personal webhook</Button>}
       </div>
     </div>
   );

@@ -12,7 +12,10 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowUp, Bot, Cpu, Cloud, Container, MessageSquare, RotateCw, ShieldCheck } from "lucide-react";
 import { RepositoryPicker } from "@sand/ui-session/components/repository-picker.tsx";
 import { api } from "@/api.ts";
-import { useAsync } from "@sand/ui-session/lib/hooks.ts";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { accountQuery, computersQuery, harnessesQuery, modelsQuery, repositoriesQuery, repositoryCheckQuery, sandboxesQuery, sessionQuery } from "@sand/ui-session/lib/queries.ts";
+import { createSessionMutation, startBridgeMutation } from "@sand/ui-session/lib/mutations.ts";
+import { chatApi } from "@/data/chat.ts";
 import type { BridgeStart, SandboxInfo } from "@sand/client-core/types.ts";
 import type { ApprovalMode } from "@sand/client-core/types.ts";
 import { PageHeader } from "@/components/shell.tsx";
@@ -36,16 +39,25 @@ function saveModel(harness: string, model: string) {
   try { localStorage.setItem(modelKey(harness), model); } catch { /* a private window: no memory, no problem */ }
 }
 
+/** A query as the page reads it: `undefined` while it loads, `null` when it failed. */
+function settled<T>(query: UseQueryResult<T>): T | null | undefined {
+  return query.isPending ? undefined : query.isError ? (query.data ?? null) : query.data;
+}
+
 export function NewSessionPage() {
   const navigate = useNavigate();
-  const overview = useAsync(() => api.getSandboxes(), []);
-  const repoList = useAsync(() => api.listRepositories().catch(() => null), []);
+  const client = useQueryClient();
+  // The route loader started these queries; cached values show at once.
+  const overview = useQuery(sandboxesQuery(api)).data;
+  const repoList = settled(useQuery(repositoriesQuery(api)));
   const repos = repoList?.repositories ?? null;
-  const harnesses = useAsync(() => api.listHarnesses(), []);
-  const computerList = useAsync(() => api.listComputers().catch(() => null), []);
+  const harnesses = useQuery(harnessesQuery(api)).data;
+  const computerList = settled(useQuery(computersQuery(api)));
   // An agent of another release cannot make a sandbox: Settings → Computers says "run sand update".
   const computers = (computerList?.computers ?? []).filter((c) => c.online && !c.outdated);
-  const account = useAsync(() => api.getAccount(), []);
+  const account = useQuery(accountQuery(api)).data;
+  const create = useMutation(createSessionMutation(api));
+  const restartBridge = useMutation(startBridgeMutation(api));
   const { sandbox: preset } = useSearch({ from: "/new" });
   const [where, setWhere] = useState<string | null>(preset ?? null);
   const [harness, setHarness] = useState("omp");
@@ -75,25 +87,23 @@ export function NewSessionPage() {
   const makes = isNew || computer !== null;
   const fixedAgent = sandbox !== null && sandbox.chatSessionId !== null;
   const activeChatId = sandbox?.chatSessionId ?? null;
-  const chatApproval = useAsync(async () => {
-    if (!activeChatId) return null;
-    try {
-      const current = await api.getSession(activeChatId);
-      return current
-        ? { sessionId: activeChatId, mode: current.session.config.approvalMode ?? "auto", error: undefined }
-        : { sessionId: activeChatId, mode: undefined, error: "The existing chat could not be loaded." };
-    } catch (failure) {
-      return { sessionId: activeChatId, mode: undefined, error: failure instanceof Error ? failure.message : String(failure) };
-    }
-  }, [activeChatId]);
-  const existingApproval = chatApproval?.sessionId === activeChatId ? chatApproval : undefined;
+  // The approval mode of the existing chat: the cached session, loaded again when it is older than 30 s.
+  const chatQuery = useQuery({ ...sessionQuery(api, activeChatId ?? ""), enabled: activeChatId !== null, staleTime: 30_000 });
+  const chatApproval = useMemo(() => {
+    if (!activeChatId || chatQuery.isPending) return undefined;
+    if (chatQuery.isError && !chatQuery.data) return { sessionId: activeChatId, mode: undefined, error: chatQuery.error.message };
+    return chatQuery.data
+      ? { sessionId: activeChatId, mode: chatQuery.data.snapshot.session.config.approvalMode ?? "auto", error: undefined }
+      : { sessionId: activeChatId, mode: undefined, error: "The existing chat could not be loaded." };
+  }, [activeChatId, chatQuery.isPending, chatQuery.isError, chatQuery.error, chatQuery.data]);
+  const existingApproval = chatApproval;
   useEffect(() => {
     if (!activeChatId) setApprovalMode("auto");
     else if (existingApproval?.mode) setApprovalMode(existingApproval.mode);
   }, [activeChatId, existingApproval]);
   const signedIn = account?.harnesses.find((h) => h.id === harness)?.signedIn ?? true;
   // The models of the account for this harness. `undefined`: not loaded yet.
-  const modelList = useAsync(() => api.listModels(harness).catch(() => null), [harness]);
+  const modelList = settled(useQuery(modelsQuery(api, harness)));
   const available = modelList?.models ?? [];
   const wanted = picked ?? savedModel(harness);
   // The choice of the person, else the saved one, else the default; only a model that the account can use.
@@ -109,12 +119,12 @@ export function NewSessionPage() {
     for (const key of selRepos) {
       if (!needsCheck(key, listed) || checks[key]) continue;
       setChecks((current) => ({ ...current, [key]: { state: "checking" } }));
-      api.checkRepository(key).then(
+      client.fetchQuery(repositoryCheckQuery(api, key)).then(
         (answer) => setChecks((current) => ({ ...current, [key]: checkState(answer) })),
         (failure) => setChecks((current) => ({ ...current, [key]: { state: "bad", message: failure instanceof Error ? failure.message : String(failure) } })),
       );
     }
-  }, [makes, repoList, selRepos, listed, checks]);
+  }, [client, makes, repoList, selRepos, listed, checks]);
 
   useEffect(() => ref.current?.focus(), []);
   useLayoutEffect(() => {
@@ -137,25 +147,25 @@ export function NewSessionPage() {
     setError(null);
     try {
       if (isNew) {
-        const { id } = await api.createSession({
+        const { id } = await create.mutateAsync({
           newSandbox: true, backendId: cloud!.backend, harness, repos: selRepos, repositoryBindings: repoBindings(selRepos, refs),
           environment: "", prompt: text, approvalMode, ...(model ? { model } : {}),
         });
         return open(id);
       }
       if (computer) {
-        const { id } = await api.createSession({
+        const { id } = await create.mutateAsync({
           newSandbox: true, computerId: computer.id, backendId: "docker", harness, repos: selRepos, repositoryBindings: repoBindings(selRepos, refs),
           environment: "", prompt: text, approvalMode, ...(model ? { model } : {}),
         });
         return open(id);
       }
       if (sandbox?.chatSessionId) {
-        if (approvalMode !== existingApproval?.mode) await api.setApprovalMode(sandbox.chatSessionId, approvalMode);
-        await api.sendPrompt(sandbox.chatSessionId, text, "queue");
+        if (approvalMode !== existingApproval?.mode) await chatApi.setApprovalMode(sandbox.chatSessionId, approvalMode);
+        await chatApi.sendPrompt(sandbox.chatSessionId, text, "queue");
         return open(sandbox.chatSessionId);
       }
-      const { id, bridge } = await api.createSession({ sandboxId: sandbox!.id, backendId: sandbox!.backend.id, harness, repos: [], environment: "", prompt: text, approvalMode, ...(model ? { model } : {}) });
+      const { id, bridge } = await create.mutateAsync({ sandboxId: sandbox!.id, backendId: sandbox!.backend.id, harness, repos: [], environment: "", prompt: text, approvalMode, ...(model ? { model } : {}) });
       settle(id, bridge);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -168,7 +178,7 @@ export function NewSessionPage() {
     if (!failed) return;
     setBusy(true);
     try {
-      settle(failed.id, await api.startBridge(failed.id));
+      settle(failed.id, await restartBridge.mutateAsync(failed.id));
     } catch (e) {
       setFailed({ id: failed.id, message: e instanceof Error ? e.message : String(e) });
     } finally {

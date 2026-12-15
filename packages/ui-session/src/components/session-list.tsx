@@ -2,7 +2,10 @@
 import { useMemo, useState } from "react";
 import { AlertCircle, Archive, ArchiveRestore, Check, ChevronRight, Circle, Eye, FileText, FolderX, Hand, Loader2, MessageSquare, MoreHorizontal, Plus, Search, Settings, SquareTerminal, Trash2, Wrench, X } from "lucide-react";
 import { Menu, MenuItem } from "./ui/menu.tsx";
-import { useAsync, useNow, useSearch, useSessions } from "../lib/hooks.ts";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { useNow, useSearch, useSessions } from "../lib/hooks.ts";
+import { backendsQuery, projectsQuery } from "../lib/queries.ts";
+import { archiveSessionMutation, deleteSandboxMutation } from "../lib/mutations.ts";
 import { useSandUi } from "../context.tsx";
 import type { SearchHit, SessionSummary } from "@sand/client-core/types.ts";
 import { cn, relTime } from "../lib/utils.ts";
@@ -11,6 +14,9 @@ import { groupOf, GROUPS, type Group } from "./status.tsx";
 import { Button } from "./ui/button.tsx";
 import { Select } from "./ui/input.tsx";
 import { Logo } from "./logo.tsx";
+
+/** The filters with no choices (`hideFilters`). */
+const NONE: never[] = [];
 
 export interface ListSearch { q?: string; backend?: string; project?: string }
 export interface SessionProjectGroup { id: string; name: string; canCreate?: boolean }
@@ -43,8 +49,10 @@ export function SessionListPane({ activeId, search, wide, onSearch, projectGroup
   // The archived sessions load only when the Archived section is open.
   const [showEnded, setShowEnded] = useState(false);
   const { list, error } = useSessions({ backend: search.backend, project: search.project, archived: showEnded });
-  const backends = useAsync(() => hideFilters ? Promise.resolve([]) : api.listBackends(), [hideFilters]);
-  const projects = useAsync(() => hideFilters ? Promise.resolve([]) : api.listProjects(), [hideFilters]);
+  const backendList = useQuery({ ...backendsQuery(api), enabled: !hideFilters }).data;
+  const projectList = useQuery({ ...projectsQuery(api), enabled: !hideFilters }).data;
+  const backends = hideFilters ? NONE : backendList;
+  const projects = hideFilters ? NONE : projectList;
   const [by, setBy] = useState<GroupBy>(() => defaultGroupBy ?? loadGroupBy());
   const manyProjects = (projects?.length ?? 0) > 1;
   // Sand falls back to repository mode for one project; an app-supplied grouping stays authoritative.
@@ -220,18 +228,17 @@ export function SessionRow(props: { s: SessionSummary; active: boolean; now: num
   const { api } = useSandUi();
   const { s } = props;
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const archiveMutation = useMutation(archiveSessionMutation(api));
+  const deleteMutation = useMutation(deleteSandboxMutation(api));
+  const busy = archiveMutation.isPending || deleteMutation.isPending;
   const ended = s.status === "archived";
-  const run = async (work: () => Promise<void>) => {
-    setOpen(false);
-    setBusy(true);
-    try { await work(); } catch (e) { window.alert(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
-  };
-  const archive = () => run(() => api.archiveSession(s.id, !ended));
+  const alertError = { onError: (e: Error) => window.alert(e.message) };
+  const archive = () => { setOpen(false); archiveMutation.mutate({ id: s.id, archived: !ended }, alertError); };
   const remove = () => {
     if (!s.sandboxId) return;
     if (!window.confirm(`Delete the sandbox "${s.title}"? This removes its compute and its workspace. Its sessions go to Archived. You cannot undo this.`)) return;
-    void run(() => api.deleteSandbox(s.sandboxId!));
+    setOpen(false);
+    deleteMutation.mutate(s.sandboxId, alertError);
   };
   return (
     <Menu open={open} onOpenChange={setOpen} align="end"

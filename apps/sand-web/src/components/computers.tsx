@@ -1,8 +1,11 @@
 // Settings, "Computers": the computers of the local agent (docs/host-agent.md), with the online state and a revoke.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Laptop } from "lucide-react";
 import { api } from "@/api.ts";
 import type { Computer } from "@sand/client-core/types.ts";
+import { computersQuery } from "@sand/ui-session/lib/queries.ts";
+import { revokeComputerMutation } from "@sand/ui-session/lib/mutations.ts";
 import { useNow } from "@sand/ui-session/lib/hooks.ts";
 import { relTime } from "@sand/ui-session/lib/utils.ts";
 import { Badge } from "@sand/ui-session/components/ui/badge.tsx";
@@ -68,40 +71,19 @@ export function ComputersContent({ list, error, now, busyId, onRevoke }: Compute
 }
 
 export function ComputersPanel() {
-  const [list, setList] = useState<{ available: boolean; computers: Computer[] }>();
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const live = useRef(false);
+  const query = useQuery(computersQuery(api));
+  // A revoked computer leaves the list at once (optimistic) and comes back on an error.
+  const revokeMutation = useMutation(revokeComputerMutation(api));
+  const [actionError, setActionError] = useState<string | null>(null);
   const now = useNow();
+  const error = actionError ?? (query.error ? message(query.error) : null);
+  const busyId = revokeMutation.isPending ? revokeMutation.variables ?? null : null;
 
-  const load = useCallback(async () => {
-    try {
-      const current = await api.listComputers();
-      if (live.current) { setList(current); setError(null); }
-    } catch (e) {
-      if (live.current) setError(message(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    live.current = true;
-    void load();
-    return () => { live.current = false; };
-  }, [load]);
-
-  const revoke = async (id: string, name: string) => {
+  const revoke = (id: string, name: string) => {
     if (!window.confirm(`Revoke ${name}? Its agent stops at once, and the web app can no longer make sandboxes there. The sandboxes on it stay.`)) return;
-    setBusyId(id);
-    setError(null);
-    try {
-      await api.revokeComputer(id);
-      await load();
-    } catch (e) {
-      if (live.current) setError(`Could not revoke the computer: ${message(e)}`);
-    } finally {
-      if (live.current) setBusyId(null);
-    }
+    setActionError(null);
+    revokeMutation.mutate(id, { onError: (e) => setActionError(`Could not revoke the computer: ${message(e)}`) });
   };
 
-  return <ComputersContent list={list} error={error} now={now} busyId={busyId} onRevoke={(id, name) => void revoke(id, name)} />;
+  return <ComputersContent list={query.data} error={error} now={now} busyId={busyId} onRevoke={revoke} />;
 }

@@ -1,26 +1,24 @@
 import { useEffect, useState } from "react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SessionFilter } from "@sand/client-core/api.ts";
 import { useSandApi } from "../context.tsx";
 import type { SearchHit, SessionSummary } from "@sand/client-core/types.ts";
+import { queryKeys, searchQuery, sessionsQuery } from "./queries.ts";
 
-/** The session list. It reloads when the list stream reports a change. `error`: the last load failed. */
+/**
+ * The session list (a query). A cached list shows at once; the list stream (`subscribeList`) marks the lists stale
+ * when a row changes, and the shown lists load again. `error`: the last load failed.
+ */
 export function useSessions(filter: SessionFilter): { list: SessionSummary[] | undefined; error: string | null } {
   const api = useSandApi();
-  const [list, setList] = useState<SessionSummary[]>();
-  const [error, setError] = useState<string | null>(null);
-  const key = `${filter.backend ?? ""}|${filter.project ?? ""}|${filter.archived ? 1 : 0}`;
-  useEffect(() => {
-    let live = true;
-    const load = () => void api.listSessions(filter).then(
-      (l) => { if (live) { setList(l.map((s) => ({ ...s }))); setError(null); } },
-      (e: unknown) => { if (live) setError(e instanceof Error ? e.message : String(e)); },
-    );
-    load();
-    const off = api.subscribeList(load);
-    return () => { live = false; off(); };
+  const client = useQueryClient();
+  // A change of the filter keeps the rows of the last filter until the new rows come.
+  const query = useQuery({ ...sessionsQuery(api, filter), placeholderData: keepPreviousData });
+  const labels = JSON.stringify(filter.labels ?? {});
+  useEffect(() => api.subscribeList(() => void client.invalidateQueries({ queryKey: queryKeys.sessionLists() }), filter.labels ? { labels: filter.labels } : {}),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return { list, error };
+    [api, client, labels]);
+  return { list: query.data, error: query.error ? query.error.message : null };
 }
 
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): T | undefined {
@@ -34,16 +32,25 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): T | undefine
   return v;
 }
 
+/** The value, 200 ms after its last change. */
+export function useDebounced<T>(value: T, ms = 200): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return settled;
+}
+
+/** The transcript search (a query), 200 ms after the last key. The hits of the last search stay until the next come. */
 export function useSearch(q: string): { hits: SearchHit[]; loading: boolean } {
   const api = useSandApi();
-  const [state, setState] = useState<{ q: string; hits: SearchHit[] }>({ q: "", hits: [] });
-  useEffect(() => {
-    if (q.trim().length < 2) return;
-    let live = true;
-    const t = setTimeout(() => void api.searchTranscripts(q).then((hits) => { if (live) setState({ q, hits }); }), 200);
-    return () => { live = false; clearTimeout(t); };
-  }, [q]);
-  return { hits: q.trim().length < 2 ? [] : state.hits, loading: q.trim().length >= 2 && state.q !== q };
+  const typed = q.trim();
+  const settled = useDebounced(typed);
+  const query = useQuery({ ...searchQuery(api, settled), placeholderData: keepPreviousData });
+  if (typed.length < 2) return { hits: [], loading: false };
+  const loading = settled !== typed || (query.isFetching && (query.isPlaceholderData || query.data === undefined));
+  return { hits: query.isError ? [] : query.data ?? [], loading };
 }
 
 /** A clock that ticks each 30 seconds, for relative times. */

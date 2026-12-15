@@ -4,14 +4,23 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Boxes, ChevronRight, Cloud, Container } from "lucide-react";
 import { api, apiMode } from "@/api.ts";
-import { useAsync } from "@sand/ui-session/lib/hooks.ts";
+import { useQuery } from "@tanstack/react-query";
+import { accountQuery, backendsQuery } from "@sand/ui-session/lib/queries.ts";
+import { queryClient } from "@/data/query-client.ts";
+import { clearPersistedCache } from "@/data/persist.ts";
 import { SettingsPageFrame, SettingsSection, SettingsSignOutButton } from "@sand/ui-session/components/settings-page.tsx";
 import { Badge } from "@sand/ui-session/components/ui/badge.tsx";
 import { ComputersPanel } from "@/components/computers.tsx";
 import { InstallCliPanel, InstallAppPanel, LoginsPanel, ServicesPanel, TeamsNotificationsPanel, UsersPanel } from "@/components/settings-panels.tsx";
+/** The sign-out: first the cache of the person goes (in memory and in IndexedDB), then the sign-in. */
+async function signOut(): Promise<void> {
+  await clearPersistedCache(queryClient);
+  await api.signOut();
+}
+
 export function SettingsPage() {
-  const account = useAsync(() => api.getAccount(), []);
-  const backends = useAsync(() => api.listBackends(), []);
+  const account = useQuery(accountQuery(api)).data;
+  const backends = useQuery(backendsQuery(api)).data;
   const [signedOut, setSignedOut] = useState(false);
 
   return (
@@ -31,7 +40,7 @@ export function SettingsPage() {
           </dl>}
           {signedOut
             ? <p className="text-[13px] text-muted-foreground">Signed out (mock). Reload the page to sign in again.</p>
-            : <SettingsSignOutButton onSignOut={() => void api.signOut().then(() => setSignedOut(true))} />}
+            : <SettingsSignOutButton onSignOut={() => void signOut().then(() => setSignedOut(true))} />}
         </div>
       )}
     >

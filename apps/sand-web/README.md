@@ -12,7 +12,7 @@ Do not use it as production code. A later phase replaces the mock API with the r
 The prototype is phone first. On a phone, the session list and the session are on different pages.
 On a screen that is 1024 px or wider, the list shows at the left of the session.
 
-The stack is React 19, Vite, TanStack Router, TanStack Virtual, and Tailwind 4.
+The stack is React 19, Vite, TanStack Router, TanStack Query (persisted in IndexedDB), TanStack Virtual, and Tailwind 4. The data layer is described in docs/web.md ("The data layer").
 The UI components are shadcn-style source files in `packages/ui-session/src/components/ui`. We own these files.
 The API client is `@sand/client-core` (`packages/client-core`); the session views are `@sand/ui-session` (`packages/ui-session`). This app keeps the router, the routes, the shell, the settings, and the mock API.
 Markdown uses remend, marked, and DOMPurify, with a cache for each block.

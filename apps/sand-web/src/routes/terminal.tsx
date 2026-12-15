@@ -7,7 +7,8 @@ import { Keyboard, RotateCcw, SendHorizontal } from "lucide-react";
 import type { Terminal } from "@xterm/xterm";
 import { api } from "@/api.ts";
 import type { TerminalCommand, TerminalConnection } from "@sand/client-core/types.ts";
-import { useAsync } from "@sand/ui-session/lib/hooks.ts";
+import { useQuery } from "@tanstack/react-query";
+import { sandboxesQuery, sessionQuery } from "@sand/ui-session/lib/queries.ts";
 import { usePageActive } from "@sand/ui-session/lib/page-activity.ts";
 import { useTheme } from "@sand/ui-session/lib/theme.ts";
 import { cn } from "@sand/ui-session/lib/utils.ts";
@@ -16,19 +17,16 @@ import { BackendLabel } from "@sand/ui-session/components/status.tsx";
 import { Button } from "@sand/ui-session/components/ui/button.tsx";
 import { EmptyState, LoadingState } from "@sand/ui-session/components/app-state.tsx";
 
-export interface TerminalSearch { command?: TerminalCommand }
-
-export const validateTerminalSearch = (s: Record<string, unknown>): TerminalSearch =>
-  s.command === "agent" || s.command === "shell" ? { command: s.command } : {};
-
 /** "/s/$id/terminal": a terminal on the sandbox of a session. Default: a shell. */
 export function SessionTerminalPage() {
   const { id } = useParams({ from: "/s/$id/terminal" });
   const { command = "shell" } = useSearch({ from: "/s/$id/terminal" });
-  const snap = useAsync(() => api.getSession(id), [id]);
-  if (snap === undefined) return <Wait />;
-  if (!snap) return <Note text={`No session with the ID ${id}.`} />;
-  const s = snap.session;
+  // The cached session (the route loader filled it): the title and the sandbox show at once.
+  const query = useQuery(sessionQuery(api, id));
+  if (query.isPending) return <Wait />;
+  if (query.isError) return <Note text={query.error.message} />;
+  if (!query.data) return <Note text={`No session with the ID ${id}.`} />;
+  const s = query.data.snapshot.session;
   if (!s.sandboxId) return <Note text="This session has no sandbox now. Start the session again, then open the terminal." />;
   return <TerminalView title={`${command === "agent" ? "Agent" : "Shell"} · ${s.title}`} sandboxId={s.sandboxId} command={command}
     sub={<BackendLabel backend={s.backend} />} />;
@@ -38,9 +36,10 @@ export function SessionTerminalPage() {
 export function SandboxTerminalPage() {
   const { id } = useParams({ from: "/sandboxes/$id/terminal" });
   const { command = "agent" } = useSearch({ from: "/sandboxes/$id/terminal" });
-  const overview = useAsync(() => api.getSandboxes(), [id]);
-  if (overview === undefined) return <Wait />;
-  const box = overview.sandboxes.find((s) => s.id === id);
+  const query = useQuery(sandboxesQuery(api));
+  if (query.isPending) return <Wait />;
+  if (query.isError) return <Note text={query.error.message} />;
+  const box = query.data.sandboxes.find((s) => s.id === id);
   if (!box) return <Note text={`No sandbox with the ID ${id}.`} />;
   return <TerminalView title={`${box.name} · ${command}`} sandboxId={id} command={command} sub={<BackendLabel backend={box.backend} />} />;
 }
