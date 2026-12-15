@@ -28,6 +28,11 @@ function recordOf(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function itemsOf(value: unknown): Record<string, unknown>[] {
+  const items = recordOf(value).items;
+  return Array.isArray(items) ? items.map((item: unknown) => recordOf(item)) : [];
+}
+
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const CLIENT = "22222222-2222-2222-2222-222222222222";
 const ALICE = "aaaaaaaa-0000-0000-0000-000000000001";
@@ -63,6 +68,7 @@ interface Rig {
   id: string;
   sandboxToken: string;
   folder: string;
+  adapterLog: string[];
   log: string;
   /** True: each request of the bridge fails, as with no network. */
   offline: { value: boolean };
@@ -103,6 +109,7 @@ async function rig(): Promise<Rig> {
   await store.putSandboxToken({ hash: await hashToken(sandboxToken), userId: ALICE, sandboxId: "sbx-bridge", parentHash: null, createdAt: new Date().toISOString(), revokedAt: null });
   const folder = mkdtempSync(join(tmpdir(), "sand-bridge-"));
   const log = join(folder, "omp.log");
+  const adapterLog: string[] = [];
   const offline = { value: false };
   const staleServerStream = { value: false };
   const retainedServerBodies: ReadableStream<Uint8Array>[] = [];
@@ -134,7 +141,7 @@ async function rig(): Promise<Rig> {
       ...(repos ? { repos } : {}),
     });
     const adapter = new OmpChatAdapter(bridge, {
-      command: FAKE_OMP, cwd: folder, env: { ...process.env, SAND_FAKE_OMP_LOG: log }, process: spool.process + 1, draftMs: 20, log: () => {},
+      command: FAKE_OMP, cwd: folder, env: { ...process.env, SAND_FAKE_OMP_LOG: log }, process: spool.process + 1, draftMs: 20, log: (line) => adapterLog.push(line),
       harnessSettings: () => bridge.getHarnessSettings(), stateDir: folder,
     });
     bridge.adapter = adapter;
@@ -150,7 +157,7 @@ async function rig(): Promise<Rig> {
     return { bridge, adapter, running, spool };
   };
   const events = async () => (await sessions.eventsAfter(id, 0, 100_000)).map((e) => ({ seq: e.seq, type: e.type, promptId: e.promptId, data: e.data }));
-  return { service, sessions, changes, id, sandboxToken, folder, log, offline, staleServerStream, call, start, events };
+  return { service, sessions, changes, id, sandboxToken, folder, log, adapterLog, offline, staleServerStream, call, start, events };
 }
 
 let requestNumber = 0;
@@ -434,6 +441,50 @@ describe("sand-bridge with the OMP adapter", () => {
     const items = (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.map((entry: any) => entry.item);
     const answers = items.filter((item: any) => item.kind === "assistant_message").map((item: any) => item.id as string);
     expect(new Set(answers.map((id: string) => id.split("/")[0])).size).toBe(2);
+  }, 20_000);
+
+  test("a SIGKILLed command child followed by OMP exit 0 gives a clear failed result", async () => {
+    const r = await rig();
+    await r.start();
+    const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "kill shell child" });
+    const promptId = sent.body.prompt.id as string;
+    await r.changes.when(async () => (await r.events()).some((event) => event.type === "turn.failed" && event.promptId === promptId));
+
+    const fakeLog: unknown[] = readFileSync(r.log, "utf8").split("\n").filter(Boolean).map((line): unknown => JSON.parse(line));
+    const killedChild = fakeLog.map(recordOf).find((line) => line.childSignal === "SIGKILL");
+    expect(killedChild).toMatchObject({ childExit: 137, childSignal: "SIGKILL" });
+    const failed = (await r.events()).find((event) => event.type === "turn.failed" && event.promptId === promptId)!;
+    expect(recordOf(failed.data)).toMatchObject({ code: "harness_exited", message: expect.stringContaining("cause is unknown") });
+    expect((await r.events()).find((event) => event.type === "runtime.exited")?.data).toMatchObject({ code: 0 });
+
+    const result = await r.call("GET", `/v1/sessions/${r.id}/prompts/${promptId}/wait?timeout=0`);
+    expect(result.body).toMatchObject({ status: "failed", result: { error: expect.stringContaining("command may have been aborted") } });
+    const items = itemsOf((await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body);
+    const notice = items.map((entry) => recordOf(entry.item)).find((item) => item.kind === "notice" && item.level === "error");
+    expect(notice?.text).toContain("select Retry");
+  }, 20_000);
+
+  test("a SIGKILLed OMP process reports sandbox_resources and its signal", async () => {
+    const r = await rig();
+    await r.start();
+    const sent = await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work" });
+    const promptId = sent.body.prompt.id as string;
+    await r.changes.when(async () => itemsOf((await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body).some((entry) => {
+      const item = recordOf(entry.item);
+      return item.kind === "tool_call" && item.status === "running";
+    }));
+    const pid = recordOf(JSON.parse(readFileSync(r.log, "utf8").split("\n")[0]!)).pid;
+    if (typeof pid !== "number") throw new Error("the fake OMP did not log its process ID");
+    process.kill(pid, "SIGKILL");
+    await r.changes.when(async () => (await r.events()).some((event) => event.type === "turn.failed" && event.promptId === promptId));
+
+    const events = await r.events();
+    const failed = events.find((event) => event.type === "turn.failed" && event.promptId === promptId)!;
+    expect(recordOf(failed.data)).toMatchObject({ code: "sandbox_resources", message: expect.stringContaining("SIGKILL") });
+    expect(events.find((event) => event.type === "runtime.exited")?.data).toMatchObject({ code: 137, message: expect.stringContaining("SIGKILL") });
+    const result = await r.call("GET", `/v1/sessions/${r.id}/prompts/${promptId}/wait?timeout=0`);
+    expect(result.body).toMatchObject({ status: "failed", result: { error: expect.stringContaining("SIGKILL") } });
+    expect(r.adapterLog).toContain("omp exited with SIGKILL (exit code 137)");
   }, 20_000);
 
   test("a bridge that starts again keeps its numbers and ignores a known prompt", async () => {

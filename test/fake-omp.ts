@@ -26,9 +26,14 @@ import { appendFileSync } from "node:fs";
 
 const log = process.env.SAND_FAKE_OMP_LOG;
 const note = (value: unknown) => log && appendFileSync(log, `${JSON.stringify(value)}\n`);
-note({ argv: process.argv.slice(2) });
+note({ pid: process.pid, argv: process.argv.slice(2) });
 
 const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const sendFlushed = (message: unknown) => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  process.stdout.write(`${JSON.stringify(message)}\n`, (error) => error ? reject(error) : resolve());
+  return promise;
+};
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let model = { provider: "fake", id: "model-1" };
@@ -118,6 +123,19 @@ async function prompt(id: string, text: string) {
   if (text.startsWith("[sand] This sandbox was suspended")) {
     await say(`continued: ${text.split("\n")[1]}`);
     return end(id, "completed");
+  }
+  if (text.includes("kill shell child")) {
+    const toolCallId = `call_${++calls}`;
+    await sendFlushed({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "bun test" } });
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    child.kill("SIGKILL");
+    const childExit = await child.exited;
+    note({ childExit, childSignal: child.signalCode });
+    await sendFlushed({
+      type: "tool_execution_end", toolCallId, toolName: "bash", isError: true,
+      result: { content: [{ type: "text", text: "Command aborted" }] },
+    });
+    process.exit(0);
   }
   if (text.includes("crash")) {
     await say("I start, then I stop.");

@@ -479,11 +479,11 @@ export class OmpRpcUiConverter {
    * The omp process stopped. Close the open turn with exactly one end event, fail the prompts that did not start,
    * and stop the subagents and background jobs of the process. Then send `runtime.exited`. After `park`: `turn.parked`.
    */
-  processExited(code: number | null, message?: string): AdapterEvent[] {
-    return this.processExitedTagged(code, message).map((t) => t.event);
+  processExited(code: number | null, message?: string, signal?: string | null, intentional = false): AdapterEvent[] {
+    return this.processExitedTagged(code, message, signal, intentional).map((t) => t.event);
   }
 
-  processExitedTagged(code: number | null, message?: string): TaggedEvent[] {
+  processExitedTagged(code: number | null, message?: string, signal?: string | null, intentional = false): TaggedEvent[] {
     const parking = this.parking;
     this.parking = null;
     if (parking && this.turn) {
@@ -498,14 +498,25 @@ export class OmpRpcUiConverter {
       this.pendingSteers = [];
       return this.flush();
     }
-    const reason = message ?? `omp stopped with the exit code ${code}`;
+    // SIGKILL may be an OOM kill, but the signal alone does not prove the cause.
+    const unfinishedPrompt = this.turn !== null || this.pendingPrompts.length > 0;
+    const killedBySigkill = !message && !intentional && signal === "SIGKILL";
+    const exitedDuringPrompt = !message && !intentional && code === 0 && unfinishedPrompt;
+    const failureCode = killedBySigkill ? "sandbox_resources" : exitedDuringPrompt ? "harness_exited" : "process_exited";
+    const reason = message ?? (killedBySigkill
+      ? `omp was killed by SIGKILL (exit code ${code}); the sandbox may have run out of resources. Check the sandbox logs and memory limit, then select Retry.`
+      : exitedDuringPrompt
+        ? "omp exited normally while the prompt was still running; a command may have been aborted. The cause is unknown. Check the sandbox logs and resources, then select Retry."
+        : signal
+          ? `omp stopped after ${signal} (exit code ${code})`
+          : `omp stopped with the exit code ${code}`);
     if (this.turn) {
       if (this.turn.interrupted) this.endTurn({ type: "turn.canceled", turnId: this.turn.turnId }, "canceled");
-      else this.endTurn({ type: "turn.failed", turnId: this.turn.turnId, message: reason, code: "process_exited" }, "failed");
+      else this.endTurn({ type: "turn.failed", turnId: this.turn.turnId, message: reason, code: failureCode }, "failed");
     }
     for (const p of this.pendingPrompts.splice(0)) {
       this.startTurn(p, "prompt");
-      this.endTurn({ type: "turn.failed", turnId: this.turn!.turnId, message: reason, code: "process_exited" }, "failed");
+      this.endTurn({ type: "turn.failed", turnId: this.turn!.turnId, message: reason, code: failureCode }, "failed");
     }
     this.pendingSteers = [];
     for (const sub of this.subagents.values()) {
@@ -514,7 +525,8 @@ export class OmpRpcUiConverter {
     for (const job of this.jobs.values()) {
       if (job.status === "running") this.upsert({ ...job, status: "canceled" });
     }
-    this.emit({ type: "runtime.exited", code, ...(message ? { message } : {}) });
+    const runtimeMessage = message ?? (signal || exitedDuringPrompt ? reason : undefined);
+    this.emit({ type: "runtime.exited", code, ...(runtimeMessage ? { message: runtimeMessage } : {}) });
     return this.flush();
   }
 
