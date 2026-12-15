@@ -125,9 +125,11 @@ import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBui
 
 // Read the profile before applying flags. Neither parsing nor validation changes Azure.
 const configPath = parseArgs({ options: { config: { type: "string" } }, strict: false, allowPositionals: true }).values.config;
-const { values, reuse, budget, notes, storeUrl } = parseDeploymentArgs(
+const { values, reuse, budget, notes, storeUrl, storeUrlFromEnv } = parseDeploymentArgs(
   process.argv.slice(2),
   typeof configPath === "string" ? await Bun.file(configPath).text() : undefined,
+  new Date(),
+  process.env,
 );
 for (const note of notes) console.warn(`note: ${note}`);
 const gitListWarning = gitRepositoriesWarning(values);
@@ -140,7 +142,8 @@ try {
   console.error((error as Error).message);
   process.exit(2);
 }
-if (storeUrl) console.log(`store: the sqliteless database ${storeUrl} (the token is a secret of the app)`);
+// A URL from SAND_STORE_URL (a secret) is not printed.
+if (storeUrl) console.log(`store: the sqliteless database ${storeUrlFromEnv ? "of SAND_STORE_URL" : storeUrl} (the token is a secret of the app)`);
 const subscription = required("subscription");
 const githubAppId = values["github-app-id"]!;
 let githubAppKey = values["github-app-key"]!;

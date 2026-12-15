@@ -5,6 +5,9 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+## 0.38.1
+- Add (deploy, docs/control-plane.md, "The two stores"): the deploy takes `store.url` also from the environment variable `SAND_STORE_URL` when the profile has no `store` (the profile field wins, the same checks apply, and a URL from it is not printed); the deploy workflow passes the secret `SAND_STORE_URL` to the Deploy step only.
+
 ## 0.38.0
 - Add (store, docs/control-plane.md, "The two stores"): a second store for the control plane, a sqliteless database over Hrana (`@libsql/client`), selected by `SAND_DB_URL` and `SAND_DB_TOKEN`. The control store (`DbStore`, `src/control/store-db.ts`) and the session store run on one `LibsqlDb` (`src/control/db-libsql.ts`) with one write mutex; no handoff or Litestream starts. Each multi-statement write is one batch (one request, one transaction); a transaction sends its writes with its next read or its commit. A refused or reset connection or a 502/503/504 gives `UnavailableError` (503 with `Retry-After`). The service does not start with `SAND_DB_URL` and a setting of the file store together. The file store stays the default and does not change. Deploy: the profile field `store: { "url": "https://<host>/<db>/" }`, the token from `SAND_DB_TOKEN` (the release workflow passes the secret to the Deploy step), the template parameters `storeUrl` and `storeToken`, the app secret `sand-db-token`; a profile without `store` deploys as before. CI: the job `test-sqliteless` runs the suite with a sqliteless image and Azurite (`SAND_TEST_SQLITELESS_URL`). Tests: `test/db-libsql.test.ts`, and the store, session store and egress ticket tests on each store.
 - Fix (sessions): the record of the end of a bridge stream (`bridge.disconnected`) is background work that `SessionApi.settled()` waits for.
