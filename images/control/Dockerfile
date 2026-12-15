@@ -26,7 +26,7 @@ RUN cargo build --release --locked && cp target/release/sand-link /usr/local/bin
 
 # The web app (apps/sand-web). The control plane serves it under /app/.
 # One lockfile for the repository: copy the root package.json, bun.lock and each workspace package.json first.
-FROM oven/bun:1.3-slim AS web
+FROM oven/bun:1.4-slim AS web
 WORKDIR /repo
 COPY package.json bun.lock ./
 COPY packages/contract/package.json ./packages/contract/package.json
@@ -48,7 +48,7 @@ COPY README.md ./README.md
 WORKDIR /repo/apps/sand-web
 RUN bun run build:control
 
-FROM oven/bun:1.3-slim
+FROM oven/bun:1.4-slim
 # Litestream needs the certificates of the public authorities for Blob Storage.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=litestream /opt/litestream /opt/litestream
