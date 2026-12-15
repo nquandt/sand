@@ -65,6 +65,7 @@ export class OmpChatAdapter implements ChatAdapter {
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
   /** Why the bridge stops omp (see ChatAdapter.stop): the message of a turn that the stop ends. */
   private stopReason: string | null = null;
+  private stopping = false;
   private ready: Promise<void> = Promise.resolve();
   private nativeHandle: NativeHandle | undefined;
   private ids = 0;
@@ -134,6 +135,7 @@ export class OmpChatAdapter implements ChatAdapter {
       "--approval-mode", "always-ask",
     ];
     const proc = Bun.spawn(argv, { cwd: this.options.cwd, env: this.options.env ?? process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    this.stopping = false;
     this.proc = proc;
     this.questionsOff = off;
     let markReady!: () => void;
@@ -144,13 +146,18 @@ export class OmpChatAdapter implements ChatAdapter {
       if (this.proc !== proc) return;
       this.proc = null;
       markReady();
+      const rawSignal = proc.signalCode;
+      const signal = typeof rawSignal === "number" ? (rawSignal === 9 ? "SIGKILL" : `signal ${rawSignal}`) : rawSignal;
+      const exit = signal ? `${signal} (exit code ${code})` : `exit code ${code}`;
+      (this.options.log ?? ((line) => process.stderr.write(`omp: ${line}\n`)))(`omp exited with ${exit}`);
       for (const [id, waiter] of this.waiting) {
         this.waiting.delete(id);
         waiter.reject(new Error(`omp stopped (exit code ${code}) before it answered`));
       }
       this.flushDrafts();
-      this.out(this.converter.processExitedTagged(code, this.stopReason ?? undefined));
+      this.out(this.converter.processExitedTagged(code, this.stopReason ?? undefined, signal, this.stopping));
       this.stopReason = null;
+      this.stopping = false;
     });
     // A process that never says `ready` must not stop the bridge for ever.
     await Promise.race([this.ready, Bun.sleep(60_000)]);
@@ -213,6 +220,7 @@ export class OmpChatAdapter implements ChatAdapter {
     const proc = this.proc;
     if (!proc) return;
     this.stopReason = reason ?? null;
+    this.stopping = true;
     proc.stdin.end();
     await this.reap(proc);
   }

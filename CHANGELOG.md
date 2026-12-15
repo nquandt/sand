@@ -7,6 +7,9 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 - Fix (bridge): stopping the bridge now ends in-flight fetches, repository discovery and event posts.
 - Image recipe 43 (the bridge stop fix).
 
+- Fix (bridge): a clean OMP exit before a prompt finishes reports `harness_exited`; an OMP process killed with SIGKILL reports `sandbox_resources` with its signal and exit code. The notice tells the person to check the sandbox logs and resources before retrying.
+- Image recipe 44 (the OMP exit diagnostics and signal handling).
+
 ## 0.38.1
 - Add (deploy, docs/control-plane.md, "The two stores"): the deploy takes `store.url` also from the environment variable `SAND_STORE_URL` when the profile has no `store` (the profile field wins, the same checks apply, and a URL from it is not printed); the deploy workflow passes the secret `SAND_STORE_URL` to the Deploy step only.
 

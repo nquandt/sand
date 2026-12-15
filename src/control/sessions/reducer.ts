@@ -160,6 +160,8 @@ export function recoveryOf(message: string, code?: string): string {
     return "The model login is not valid. Sign in to the provider again on the Settings page, then select Retry.";
   }
   if (/\b429\b|rate[_ ]?limit|quota/i.test(text)) return "The provider limits your requests now. Wait some minutes, then select Retry.";
+  if (code === "sandbox_resources") return "The sandbox may have run out of memory or another resource. Check its size and logs, then select Retry.";
+  if (code === "harness_exited") return "The agent exited before the prompt finished. Check the sandbox logs and resources, then select Retry.";
   if (code === "process_exited") return "The agent stopped. Select Retry to run the prompt again.";
   return "Select Retry to run the prompt again, or select a different model first.";
 }
