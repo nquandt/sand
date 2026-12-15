@@ -1,8 +1,8 @@
 ---
 version: unreleased
-from: 0.38.1
+from: 0.39.0
 deploy: same-flags
-image-recipe: 41
+image-recipe: 44
 database: none
 rollback: yes
 cli: any
@@ -28,4 +28,4 @@ Nothing.
 
 ## Rollback
 
-A deploy of 0.38.1 is possible.
+A deploy of 0.39.0 is possible.
