@@ -20,6 +20,44 @@ import { writeBody } from "./restore.ts";
 import type { Spool, SpoolEntry } from "./spool.ts";
 
 export type Fetch = (request: Request) => Promise<Response>;
+function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal, onLate?: (value: T) => void): Promise<T> {
+  const { promise: result, resolve, reject } = Promise.withResolvers<T>();
+  let settled = false;
+  const onAbort = () => {
+    if (settled) return;
+    settled = true;
+    signal.removeEventListener("abort", onAbort);
+    void promise.then((value) => {
+      if (onLate) onLate(value);
+    }, () => {});
+    reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+  };
+  if (signal.aborted) {
+    onAbort();
+    return result;
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  promise.then(
+    (value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    },
+    (error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      reject(error);
+    },
+  );
+  return result;
+}
+
+function cancelResponse(response: Response): void {
+  void response.body?.cancel().catch(() => {});
+}
+
 
 export interface BridgeOptions {
   /** The address of the control plane, or of the egress proxy that adds the token. */
@@ -181,17 +219,21 @@ export class Bridge implements AdapterSink {
   reportRepos(): Promise<void> {
     if (!this.reposAccepted || !this.options.repos) return Promise.resolve();
     if (this.reposRun) return this.reposRun;
+    const signal = this.abort?.signal;
+    if (!signal || signal.aborted) return Promise.resolve();
     const read = this.options.repos;
     this.reposRun = (async () => {
       try {
-        const repos = await read().catch(() => null);
+        const repos = await waitForAbort(read().catch(() => null), signal);
         if (!repos || !this.connected || !this.reposAccepted) return;
         const text = JSON.stringify(repos);
         if (text === this.reposSent) return;
         this.reposSent = text;
         this.outbox = this.outbox.filter((m) => m.type !== "repos");
         this.outbox.push({ type: "repos", repos });
-        void this.pump();
+        void this.pump(signal);
+      } catch (error) {
+        if (!signal.aborted) throw error;
       } finally {
         this.reposRun = null;
       }
@@ -411,24 +453,30 @@ export class Bridge implements AdapterSink {
     const timer = setTimeout(() => abort.abort(), this.options.staleMs ?? 90_000);
     let response: Response;
     try {
-      response = await this.fetch(new Request(this.url("commands"), { headers: this.headers({ accept: "text/event-stream" }), signal: abort.signal }));
+      response = await waitForAbort(
+        this.fetch(new Request(this.url("commands"), { headers: this.headers({ accept: "text/event-stream" }), signal: abort.signal })),
+        abort.signal,
+        cancelResponse,
+      );
     } finally {
       clearTimeout(timer);
     }
     if ([401, 403, 404, 410].includes(response.status)) {
-      const text = await response.text();
+      const text = await waitForAbort(response.text(), abort.signal);
       if (this.replacedRetry(response.status, text)) throw new Error(`the command stream gave 401, the egress rules of the sandbox changed: ${text}`);
       throw new BridgeRefused(response.status, `the control plane refused the bridge: ${response.status} ${text}`);
     }
     if (response.status !== 200 || !response.body) throw new Error(`the command stream gave ${response.status}`);
     this.lastFrame = Date.now();
     const reader = response.body.getReader();
-    abort.signal.addEventListener("abort", () => void reader.cancel().catch(() => {}));
+    const cancelReader = () => void reader.cancel().catch(() => {});
+    if (abort.signal.aborted) cancelReader();
+    else abort.signal.addEventListener("abort", cancelReader, { once: true });
     const decoder = new TextDecoder();
     let buffer = "";
     try {
       for (;;) {
-        const { value, done } = await reader.read();
+        const { value, done } = await waitForAbort(reader.read(), abort.signal);
         if (done) break;
         this.lastFrame = Date.now();
         buffer += decoder.decode(value, { stream: true });
@@ -452,7 +500,7 @@ export class Bridge implements AdapterSink {
           if (message.type === "welcome") {
             onWelcome();
             this.reposAccepted = message.repos === true;
-            await this.welcome(message.ackedBridgeSeq);
+            await this.welcome(message.ackedBridgeSeq, abort.signal);
           } else {
             this.command(message);
           }
@@ -461,11 +509,12 @@ export class Bridge implements AdapterSink {
     } catch (error) {
       if (!abort.signal.aborted) throw error;
     } finally {
+      abort.signal.removeEventListener("abort", cancelReader);
       this.connected = false;
     }
   }
 
-  private async welcome(acked: number): Promise<void> {
+  private async welcome(acked: number, signal: AbortSignal): Promise<void> {
     const spool = this.options.spool;
     // A new spool (a restore into a new sandbox) continues after the number that the control plane has.
     spool.adopt(acked);
@@ -474,7 +523,8 @@ export class Bridge implements AdapterSink {
     // The outbox of an old connection: drafts are old, heartbeats are of no use. Keep the command results.
     this.outbox = this.outbox.filter((m) => m.type === "command.result");
     const native: NativeHandle | undefined = this.adapter.native() ?? spool.native;
-    const repos = await this.options.repos?.().catch(() => [] as string[]) ?? [];
+    const reposPromise = this.options.repos?.().catch(() => [] as string[]);
+    const repos = reposPromise ? await waitForAbort(reposPromise, signal) : [];
     // The hello sends a list only when it has keys; with none, the control plane keeps what it has.
     this.reposSent = repos.length > 0 ? JSON.stringify(repos) : null;
     this.outbox.unshift({
@@ -493,15 +543,15 @@ export class Bridge implements AdapterSink {
     });
     this.connected = true;
     this.log(`connected; ${spool.entries.length} events in the spool`);
-    await this.pump();
+    await this.pump(signal);
   }
 
   /** Send the outbox and the events of the spool that did not go out, one POST at a time. */
-  private async pump(): Promise<void> {
-    if (this.posting || !this.connected) return;
+  private async pump(signal = this.abort?.signal): Promise<void> {
+    if (this.posting || !this.connected || !signal || signal.aborted) return;
     this.posting = true;
     try {
-      while (this.connected) {
+      while (this.connected && !signal.aborted) {
         const spool = this.options.spool;
         const control = this.outbox.splice(0, BATCH);
         const events = spool.entries.filter((entry) => entry.bridgeSeq > this.sentSeq).slice(0, BATCH - control.length);
@@ -512,28 +562,58 @@ export class Bridge implements AdapterSink {
         const messages: BridgeUp[] = [...hello, ...events.map((entry) => ({ type: "event" as const, ...entry })), ...rest];
         let response: Response;
         try {
-          response = await this.fetch(
-            new Request(this.url("events"), { method: "POST", headers: this.headers({ "content-type": "application/json" }), body: JSON.stringify({ messages }) }),
+          response = await waitForAbort(
+            this.fetch(
+              new Request(this.url("events"), {
+                method: "POST",
+                headers: this.headers({ "content-type": "application/json" }),
+                body: JSON.stringify({ messages }),
+                signal,
+              }),
+            ),
+            signal,
+            cancelResponse,
           );
         } catch (error) {
           this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
-          this.log(`a POST failed: ${error instanceof Error ? error.message : String(error)}`);
-          this.abort?.abort();
+          if (!signal.aborted) {
+            this.log(`a POST failed: ${error instanceof Error ? error.message : String(error)}`);
+            if (this.abort?.signal === signal) this.abort.abort();
+          }
+          break;
+        }
+        if (signal.aborted) {
+          this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
+          cancelResponse(response);
           break;
         }
         if (response.status !== 200) {
-          const text = await response.text();
+          let text: string;
+          try {
+            text = await waitForAbort(response.text(), signal);
+          } catch (error) {
+            this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
+            if (!signal.aborted) throw error;
+            break;
+          }
           this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
           this.log(`a POST gave ${response.status}: ${text}`);
           if ([401, 403, 404, 410].includes(response.status) && !this.replacedRetry(response.status, text)) {
             this.stopReason = `the bridge stopped: the control plane refused it (${response.status} ${text.slice(0, 300)})`;
             this.stop();
-          } else this.abort?.abort();
+          } else if (this.abort?.signal === signal) this.abort.abort();
           break;
         }
         this.replacedSince = null;
         if (events.length) this.sentSeq = Math.max(this.sentSeq, events.at(-1)!.bridgeSeq);
-        const answer = (await response.json()) as { ackedBridgeSeq?: number };
+        let answer: { ackedBridgeSeq?: number };
+        try {
+          answer = (await waitForAbort(response.json(), signal)) as { ackedBridgeSeq?: number };
+        } catch (error) {
+          if (!signal.aborted) throw error;
+          this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
+          break;
+        }
         if (typeof answer.ackedBridgeSeq === "number") spool.ack(answer.ackedBridgeSeq);
       }
     } finally {
@@ -541,7 +621,7 @@ export class Bridge implements AdapterSink {
       for (const resolve of this.posted.splice(0)) resolve();
     }
     // A message can come while the last POST runs.
-    if (this.connected && (this.outbox.length || this.options.spool.entries.some((e) => e.bridgeSeq > this.sentSeq))) void this.pump();
+    if (this.connected && (this.outbox.length || this.options.spool.entries.some((e) => e.bridgeSeq > this.sentSeq))) void this.pump(signal);
   }
 
   /**
