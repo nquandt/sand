@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
  * The container images of the control plane: `sand-control:<tag>` (images/control/Dockerfile) and, with the Docker relay,
- * `iroh-relay:<version>-<digest>` (images/relay). They are in GitHub Container Registry (`ghcr.io/<owner>`, the public
+ * `iroh-relay:<version>-<digest>` (images/relay). Also the base image of the sandboxes, `sand-base:recipe-<recipe>`
+ * (images/base/Dockerfile): the deploy makes the disk image of the sandbox group from it, by digest (--base-image-ref). They are in GitHub Container Registry (`ghcr.io/<owner>`, the public
  * packages: apps pull them with no credential). GitHub Actions builds and pushes them (.github/workflows/deploy-poc.yml,
  * job "image"), or `scripts/deploy-control.ts --build local` builds them with the local `docker buildx`.
  * No ACR Task builds an image (Task vCPU time is billed for each build).
@@ -9,14 +10,15 @@
  *   bun scripts/images.ts plan --config <profile>   the names and tags for the workflow, as key=value lines
  *   bun scripts/images.ts relay-context <folder>    the build context of the relay image (the Dockerfile, the
  *                                                   supervisor and the source of tools/sand-relay); prints the tag
+ *   bun scripts/images.ts base-context <folder>     the build context of the base image (writeBaseContext); prints the recipe
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { BUILDKIT_DIGEST, BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
-import { VERSION } from "../src/version.ts";
+import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { RELAY_VERSION } from "../tools/sand-iroh/fetch-relay.ts";
-import { parseDeploymentArgs, relayImageSource, relayImageTag, RELAY_IMAGE_FILES } from "./deployment-config.ts";
+import { BASE_REPOSITORY, baseImageTags, parseDeploymentArgs, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, tarExtractCall } from "./deployment-config.ts";
 
 const root = join(import.meta.dir, "..");
 
@@ -65,6 +67,39 @@ export async function writeRelayContext(context: string): Promise<string> {
     writeFileSync(join(context, file), data);
   }
   return relayImageTag(RELAY_VERSION, files);
+}
+
+/**
+ * The Dockerfile of the base image with the recipe in `SAND_IMAGE_VERSION` (the image writes it to /etc/sand-image and
+ * to its label sand.image.version). `aca sandboxgroup disk create --source` has no build arguments, so the recipe is
+ * the default of the ARG; the GitHub Actions build uses the same context, thus the same image.
+ */
+export function pinRecipe(dockerfile: string, recipe: number): string {
+  const line = /^ARG SAND_IMAGE_VERSION=\d+\r?$/m;
+  if (!line.test(dockerfile)) throw new Error('images/base/Dockerfile has no line "ARG SAND_IMAGE_VERSION=<n>"');
+  return dockerfile.replace(line, `ARG SAND_IMAGE_VERSION=${recipe}`);
+}
+
+/**
+ * Write the build context of the base image into `dir` (an empty folder): the committed files of this checkout
+ * (`git archive HEAD`, so uncommitted changes are not in the image) with images/base/Dockerfile at the root and the
+ * recipe in `SAND_IMAGE_VERSION` (pinRecipe). The deploy gives it to `aca sandboxgroup disk create --source` (no
+ * --base-image-ref); GitHub Actions builds it and pushes `sand-base` (deploy-poc.yml) or only builds it (ci.yml).
+ */
+export async function writeBaseContext(dir: string): Promise<void> {
+  if ((await Bun.$`git -C ${root} status --porcelain`.text()).trim()) {
+    console.warn("warning: the checkout has uncommitted changes; the base image has only the committed files (HEAD)");
+  }
+  const archive = `${resolve(dir)}.tar`;
+  try {
+    await Bun.$`git -C ${root} archive --format=tar -o ${archive} HEAD`;
+    // Relative names from the parent folder: GNU tar (Git for Windows) reads "C:..." as a remote host (tarExtractCall).
+    const extract = tarExtractCall(archive, resolve(dir));
+    await Bun.$`${extract.args}`.cwd(extract.cwd);
+  } finally {
+    rmSync(archive, { force: true });
+  }
+  writeFileSync(join(dir, "Dockerfile"), pinRecipe(readFileSync(join(dir, "images", "base", "Dockerfile"), "utf8"), IMAGE_VERSION));
 }
 
 /**
@@ -133,12 +168,21 @@ if (import.meta.main) {
       buildkit_repository: BUILDKIT_REPOSITORY,
       buildkit_tag: BUILDKIT_TAG,
       buildkit_digest: BUILDKIT_DIGEST,
+      // The base image: one image for each recipe (recipe-<recipe>), also tagged with the version.
+      base_repository: BASE_REPOSITORY,
+      base_recipe: String(IMAGE_VERSION),
+      base_tags: baseImageTags(IMAGE_VERSION, VERSION).map((tag) => `${values.registry}/${BASE_REPOSITORY}:${tag}`).join(","),
+      version: VERSION,
     };
     for (const [key, value] of Object.entries(lines)) console.log(`${key}=${value}`);
   } else if (command === "relay-context" && rest[0]) {
     console.log(await writeRelayContext(rest[0]));
+  } else if (command === "base-context" && rest[0]) {
+    mkdirSync(rest[0], { recursive: true });
+    await writeBaseContext(rest[0]);
+    console.log(IMAGE_VERSION);
   } else {
-    console.error("usage: bun scripts/images.ts plan --config <profile> | relay-context <empty folder>");
+    console.error("usage: bun scripts/images.ts plan --config <profile> | relay-context <empty folder> | base-context <empty folder>");
     process.exit(2);
   }
 }

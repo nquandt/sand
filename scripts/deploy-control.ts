@@ -27,17 +27,22 @@
  *    With `--github-app-key`, or "gitApps" in the identities file: the role "Key Vault Crypto User" of the
  *    service identity on each App key.
  * 6. With `--base-image` (or "baseImage": true in the profile) and `--sandbox-group`: a new disk image of
- *    `sand-base` in the sandbox group, built by the platform from the committed files of this checkout
- *    (`aca sandboxgroup disk create --source`), with the labels `sand.recipe` and `sand.version`. No registry
- *    and no pull, so the sandbox group needs no managed identity. The service uses the newest disk
- *    image of the name. With `--base-image-if-needed` (or "baseImageIfNeeded": true), the same, but only when the
- *    newest disk image is missing or has an older recipe ("not made again" otherwise); it stops if it cannot read
- *    the disk images. With either option the deployer gets the role "Container Apps SandboxGroup Data Owner" on the
- *    group (the disk images are data of the group). With neither, the script reads the recipe of the newest disk
- *    image and warns if it is older than the recipe of this checkout. In all cases the script warns if the sandbox
- *    group has a managed identity: each sandbox can get a token of that identity.
+ *    `sand-base` in the sandbox group, with the labels `sand.recipe` and `sand.version`. With `--base-image-ref
+ *    <image>@sha256:<digest>` (or "baseImageRef"), the platform makes it from that image (`aca sandboxgroup disk create
+ *    --image`): the base image that GitHub Actions built from this checkout with a layer cache and pushed to the public
+ *    package ghcr.io/<owner>/sand-base (.github/workflows/deploy-poc.yml, job "image"); a public image needs no
+ *    credential, so the sandbox group needs no managed identity. With no ref, the platform builds images/base/Dockerfile
+ *    from the committed files of this checkout (`--source`, writeBaseContext of scripts/images.ts), with no cache (about
+ *    25 minutes): no registry and no pull. The service uses the newest disk image of the name.
+ *    With `--base-image-if-needed` (or "baseImageIfNeeded": true), the same, but only when the newest disk image is
+ *    missing or has an older recipe ("not made again" otherwise); it stops if it cannot read the disk images.
+ *    With either option the deployer gets the role "Container Apps SandboxGroup Data Owner" on the group (the disk
+ *    images are data of the group). With neither, the script reads the recipe of the newest disk image and warns if it
+ *    is older than the recipe of this checkout. In all cases the script warns if the sandbox group has a managed
+ *    identity: each sandbox can get a token of that identity.
  *    With `--stage-image <name>` (or "stageImage" in the profile) and `--sandbox-group`: only a new disk image of this
- *    checkout under the test name, made as with `--base-image` (the same labels and data role), then the script stops.
+ *    checkout under the test name, made as with `--base-image` (the same labels and data role; from the image of
+ *    `--base-image-ref` when it is given), then the script stops. The script prints the minutes of the disk image.
  *    No other step runs: the service and its settings (SAND_AZURE_IMAGE) do not change, so only a sandbox made with
  *    `--image <name>` gets it, and its Docker host too (docs/deploy-new-tenant.md, "Test a new disk image before
  *    everyone gets it").
@@ -109,9 +114,9 @@
  */
 
 import { reusePatches } from "./registration-reuse.ts";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { MANIFEST_FILE, OMP_FILE, OMP_RELEASE, ompReleaseUrl, toolPath } from "../src/contract/release.ts";
 import { parseAgentSettings } from "../src/control/agents.ts";
@@ -119,9 +124,9 @@ import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
 import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
 import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, storeParameters, tarExtractCall, waitForRelayProvisioningState } from "./deployment-config.ts";
+import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, diskCreateArgs, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, storeParameters, waitForRelayProvisioningState } from "./deployment-config.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
-import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeRelayContext } from "./images.ts";
+import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeBaseContext, writeRelayContext } from "./images.ts";
 
 // Read the profile before applying flags. Neither parsing nor validation changes Azure.
 const configPath = parseArgs({ options: { config: { type: "string" } }, strict: false, allowPositionals: true }).values.config;
@@ -781,25 +786,32 @@ async function diskDataRole(objectId: string, type: string): Promise<void> {
   ]);
 }
 
+/** The base image by digest (`--base-image-ref`), or undefined: the platform builds the disk image from the source. */
+const baseImageRef = values["base-image-ref"];
+
 /**
- * A new disk image of this checkout under the name, built by the platform from the source (no registry, no pull, so the
- * sandbox group needs no identity), with the labels `sand.recipe` and `sand.version`. A fresh login first.
+ * A new disk image of this checkout under the name, with the labels `sand.recipe` and `sand.version` (diskCreateArgs).
+ * With `--base-image-ref`: made from that public image (a pull, no credential, no build). Else built by the platform
+ * from the source (no registry, no pull). Either way the sandbox group needs no identity. A fresh login first.
  */
 async function buildDisk(name: string): Promise<void> {
   await ensureFreshLogin();
-  const context = await baseImageContext();
-  try {
-    await aca(
-      [
-        "sandboxgroup", "disk", "create", "--group", sandboxGroup, "--name", name, "--source", ".",
-        "--label", `sand.recipe=${IMAGE_VERSION}`, "--label", `sand.version=${VERSION}-${tag}`, "-o", "json",
-      ],
-      context,
-    );
-  } finally {
-    rmSync(context, { recursive: true, force: true });
+  const args = diskCreateArgs({ group: sandboxGroup, name, recipe: IMAGE_VERSION, version: `${VERSION}-${tag}`, imageRef: baseImageRef });
+  const started = Date.now();
+  if (baseImageRef) {
+    console.log(`disk image "${name}": from the image ${baseImageRef}`);
+    await aca(args);
+  } else {
+    const context = mkdtempSync(join(tmpdir(), "sand-base-"));
+    try {
+      await writeBaseContext(context);
+      await aca(args, context);
+    } finally {
+      rmSync(context, { recursive: true, force: true });
+    }
   }
-  console.log(`disk image "${name}": built from ${tag} (recipe ${IMAGE_VERSION})`);
+  const minutes = ((Date.now() - started) / 60_000).toFixed(1);
+  console.log(`disk image "${name}": ${baseImageRef ? `made from ${baseImageRef}` : `built from ${tag}`} (recipe ${IMAGE_VERSION}) in ${minutes} minutes`);
 }
 
 // --stage-image: only a disk image under a test name (stageImagePlan). Before the first other step, so it changes
@@ -1019,33 +1031,6 @@ async function aca(args: string[], cwd?: string): Promise<string> {
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (code !== 0) throw new Error(`aca ${args.slice(0, 3).join(" ")} failed: ${err.trim() || out.trim()}`);
   return out.trim();
-}
-
-/**
- * The build context of the disk image: the committed files of this checkout (`git archive HEAD`, so uncommitted
- * changes are not in the image) with images/base/Dockerfile at the root and the recipe in `SAND_IMAGE_VERSION`.
- * `aca sandboxgroup disk create --source` takes the Dockerfile at the root and has no build arguments.
- */
-async function baseImageContext(): Promise<string> {
-  const root = resolve(import.meta.dir, "..");
-  if ((await Bun.$`git -C ${root} status --porcelain`.text()).trim()) {
-    console.warn("warning: the checkout has uncommitted changes; the disk image has only the committed files (HEAD)");
-  }
-  const dir = mkdtempSync(join(tmpdir(), "sand-base-"));
-  const archive = `${dir}.tar`;
-  try {
-    await Bun.$`git -C ${root} archive --format=tar -o ${archive} HEAD`;
-    // Relative names from the temp folder: GNU tar (Git for Windows) reads "C:..." as a remote host (tarExtractCall).
-    const extract = tarExtractCall(archive, dir);
-    await Bun.$`${extract.args}`.cwd(extract.cwd);
-  } finally {
-    rmSync(archive, { force: true });
-  }
-  const dockerfile = readFileSync(join(dir, "images", "base", "Dockerfile"), "utf8");
-  const pinned = dockerfile.replace(/^ARG SAND_IMAGE_VERSION=\d+\r?$/m, `ARG SAND_IMAGE_VERSION=${IMAGE_VERSION}`);
-  if (pinned === dockerfile) throw new Error("images/base/Dockerfile has no line \"ARG SAND_IMAGE_VERSION=<n>\"");
-  writeFileSync(join(dir, "Dockerfile"), pinned);
-  return dir;
 }
 
 /**

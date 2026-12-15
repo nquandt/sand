@@ -41,6 +41,17 @@ egress ticket and `Db` tests also run on the remote database (`test/test-db.ts`)
 same two containers (the compose file of sqliteless) and set the variable. The tests reset the database: use a database
 for the tests only.
 
+## The job `base-image`
+
+Builds the base image of the sandboxes (`images/base/Dockerfile`) and does not push it, so a broken Dockerfile fails CI
+and not the deploy. The build context is the one of the deploy (`bun scripts/images.ts base-context <folder>`: the
+committed files, the Dockerfile at the root, the recipe written in), and the layer cache is the one of deploy-poc.yml
+(`type=gha`, scope `sand-base`). A step "base image changes" builds only when an input changed (against `HEAD^1`, as
+"relay changes"): a file of the recipe digest (`bun scripts/base-recipe.ts inputs`, the list of
+`test/base-recipe.test.ts`), the dependency manifests that the Dockerfile copies, `.dockerignore`, the scripts that
+write the context, or `ci.yml`. A push to main builds too, so the cache of main (which pull requests and tag deploys can
+read) has the layers. A manual run always builds.
+
 ## The job `buildkit`
 
 BuildKit in a sandbox on a real engine (`docs/docker-design.md`, "Tested on a real engine (CI)"): the engine of the

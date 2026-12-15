@@ -88,7 +88,7 @@ The code and the documents do not list the roles in one place. This table comes 
 | 3 (deploy, sandbox group) | The script gives the identity of the service the role "Container Apps SandboxGroup Data Owner" on the sandbox group. | Azure: a role that can make role assignments on the sandbox group ("Owner" or "User Access Administrator"). |
 | 3 (deploy, image) | The image `sand-control:<tag>` must be in the registry (`ghcr.io/<owner>`). CI pushes it with the `GITHUB_TOKEN`, or `--build local` builds it with the local `docker buildx` and pushes it (`docker login ghcr.io`). The deploy reads the tags. | GitHub: a token that can write packages of the owner (`write:packages`) for `--build local`. CI needs none beyond its `GITHUB_TOKEN`. |
 | 3 (deploy, secrets and release) | The deployer writes the secrets in the Key Vault and the `sand` programs in Blob Storage. The Bicep file gives the deployer "Key Vault Secrets Officer" and "Storage Blob Data Contributor". | Nothing more. The role of a new vault or account can need some minutes: the script waits. |
-| 4 (disk image) | The platform builds the disk image from the source (`aca sandboxgroup disk create --source`). No registry and no identity of the sandbox group. | Azure: a role that can make disk images in the sandbox group (the deployer). |
+| 4 (disk image) | The platform builds the disk image from the source (`aca sandboxgroup disk create --source`), or makes it from a public base image by digest (`--base-image-ref`, `aca sandboxgroup disk create --image`). No identity of the sandbox group. | Azure: a role that can make disk images in the sandbox group (the deployer). |
 | 4 (sandbox group) | Make the group and the disk image. | Gap: the repository does not tell the role. |
 | 5 (`sand signin`) | An engineer signs in. | An account in the tenant. No Azure role (requirement ID-1). |
 | 6 (blueprints and agent identities) | `scripts/setup-identities.ts` makes the blueprints, their service principals and the agent identities. | Entra: "Agent ID Developer" or "Agent ID Administrator" (from the Microsoft documentation, not verified). The owner of a blueprint can make agent identities of it with no Agent ID role. The test tenant used "Global Administrator". |
@@ -275,7 +275,23 @@ The sandbox group must exist first. Then the deploy script can make the disk ima
 bun scripts/deploy-control.ts --config <profile> --base-image
 ```
 
-With `--base-image` (or `"baseImage": true` in the profile), the script makes a new disk image with the name of `--sandbox-image` (default `sand-base`) and the labels `sand.recipe` and `sand.version`. The platform builds it from the committed files of the checkout (`git archive HEAD`, with `images/base/Dockerfile` at the root of the build context and the recipe written in): `aca sandboxgroup disk create --source`. There is no registry and no pull, so the sandbox group needs no managed identity. The service uses the newest disk image of that name. The build compiles the connection program and takes about 15 minutes or more. Uncommitted changes are not in the image: the script gives a warning for them.
+With `--base-image` (or `"baseImage": true` in the profile), the script makes a new disk image with the name of `--sandbox-image` (default `sand-base`) and the labels `sand.recipe` and `sand.version`. The platform builds it from the committed files of the checkout (`git archive HEAD`, with `images/base/Dockerfile` at the root of the build context and the recipe written in): `aca sandboxgroup disk create --source`. There is no registry and no pull, so the sandbox group needs no managed identity. The service uses the newest disk image of that name. The build has no layer cache: it compiles the connection program and takes about 15 to 25 minutes. Uncommitted changes are not in the image: the script gives a warning for them.
+
+#### From a base image in a registry (`--base-image-ref`)
+
+With `--base-image-ref <registry>/<repository>@sha256:<digest>` (or `"baseImageRef"` in the profile), the script makes the disk image from that image instead: `aca sandboxgroup disk create --image <ref>`, with the same name, labels and "only when the recipe is newer" rule. The ref must name the image by digest (a tag is refused), and it must be the base image of the same recipe as the checkout: the script writes the recipe of the checkout in the label `sand.recipe`, it does not read it from the image. The image must be public: the script gives `aca` no `--username`, `--token` or `--identity`, so the sandbox group still needs no managed identity. With no ref, the script builds from the source as above.
+
+The deploy-poc workflow does this: its job "image" builds the base image from the same build context (`bun scripts/images.ts base-context <folder>` writes it) with the GitHub Actions layer cache, pushes it to `ghcr.io/<owner>/sand-base` with the tags `recipe-<recipe>` and `<version>`, and gives the digest to the deploy. A recipe is built once: a run that finds the tag `recipe-<recipe>` only adds the version tag. To build and push the image from a computer instead (Docker with buildx, signed in to the registry):
+
+```
+D=$(mktemp -d)/base
+bun scripts/images.ts base-context "$D"
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false --tag ghcr.io/<owner>/sand-base:recipe-<recipe> --push "$D"
+docker buildx imagetools inspect ghcr.io/<owner>/sand-base:recipe-<recipe>   # the digest
+bun scripts/deploy-control.ts --config <profile> --base-image --base-image-ref ghcr.io/<owner>/sand-base@sha256:<digest>
+```
+
+A new GitHub Container Registry package is private. Make it public one time after its first push (GitHub > Packages > `sand-base` > Package settings > Change visibility > Public); the image has only open-source content. Until then the workflow gives a warning and the deploy builds from the source.
 
 The sandbox group must have no managed identity. The platform gives each sandbox a token of an identity of the group (`IDENTITY_ENDPOINT`), and the code in the sandbox can read it. The deploy script gives a warning if the group has one. To remove it:
 
@@ -324,9 +340,10 @@ name reaches everyone. To try a new recipe first:
    ```
 
    With `--stage-image <name>` (or `"stageImage": "<name>"` in the profile), the deploy makes a new disk image of the
-   checkout under that name, as `--base-image` does (the platform builds it from the committed files, with the labels
-   `sand.recipe` and `sand.version`; the deployer gets the data role on the sandbox group; a fresh Azure login before
-   each step in GitHub Actions), and stops. It runs no other step: no registration, no base resources, no release
+   checkout under that name, as `--base-image` does (the platform builds it from the committed files, or makes it from
+   the image of `--base-image-ref` when it is given, with the labels `sand.recipe` and `sand.version`; the deployer
+   gets the data role on the sandbox group; a fresh Azure login before each step in GitHub Actions), and stops. The
+   script prints how many minutes the disk image took. It runs no other step: no registration, no base resources, no release
    upload, no service image and no service update, so the settings of the service (`SAND_AZURE_IMAGE`) do not change
    and no sandbox gets the image unless it asks for it. `--base-image` and `--base-image-if-needed` are left out (a
    note says so). The name must not be the default name (`--sandbox-image`): that is `--base-image`. It needs

@@ -161,6 +161,66 @@ jobs:
         env:
           SAND_TEST_DOCKER: "0"
 
+  # The base image of the sandboxes (images/base/Dockerfile), built and not pushed, so a broken Dockerfile fails here
+  # and not at the deploy. The same build context as the deploy (bun scripts/images.ts base-context) and the same layer
+  # cache as deploy-poc.yml (scope sand-base). It runs when an input of the image changes: the files of the recipe
+  # digest (bun scripts/base-recipe.ts inputs, the list of test/base-recipe.test.ts), the dependency manifests that the
+  # Dockerfile copies (package.json, bun.lock, the package.json of the workspaces), .dockerignore, the scripts that
+  # write the context, and this file. On a pull request the diff is against the base it merges into; on a push to main
+  # against the commit before (a squash merge), and that build fills the cache of main, which the pull requests and the
+  # tag deploys read (a cache of a pull request is only for that pull request). A manual run always builds.
+  base-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Depth 2: on a pull request HEAD is the merge commit, and HEAD^1 is the base it merges into.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: base image changes
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "build=true ($EVENT)"; echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          inputs=$(bun scripts/base-recipe.ts inputs)
+          extra='package\.json|bun\.lock|(packages|apps)/[^/]+/package\.json|\.dockerignore|scripts/(images|base-recipe|deployment-config)\.ts|\.github/workflows/ci\.yml'
+          hits=$( { echo "$changed" | grep -Fx -f <(echo "$inputs"); echo "$changed" | grep -Ex "$extra"; } | sort -u || true)
+          if [ -n "$hits" ]; then
+            echo "build=true; the inputs that changed:"; echo "$hits"; echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false: no input of the base image changed"; echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: base image build context
+        id: context
+        if: steps.changes.outputs.build == 'true'
+        run: |
+          dir="$RUNNER_TEMP/base-context"
+          recipe=$(bun scripts/images.ts base-context "$dir")
+          echo "recipe $recipe"
+          echo "context=$dir" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.changes.outputs.build == 'true'
+      - name: build sand-base (not pushed)
+        if: steps.changes.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.context.outputs.context }}
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=sand-base
+          cache-to: type=gha,mode=max,scope=sand-base
+
   # BuildKit in a sandbox with a real engine (test/buildkit-engine.test.ts; docs/ci.md): the Docker broker in front of
   # the engine of the runner, the docker CLI, Compose and buildx of the base image (the versions and checksums of
   # images/base/Dockerfile), the builder `sand` of /etc/sand-env, builds, Compose, the egress proxy of Sand on an

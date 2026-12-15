@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deploymentCallerEnvironment, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseDeploymentArgs, parseStoreUrl, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, storeParameters, tarExtractCall, waitForRelayProvisioningState } from "../scripts/deployment-config.ts";
+import { BASE_REPOSITORY, baseImageTags, deploymentCallerEnvironment, diskCreateArgs, diskImagePlan, freshLogin, gatewayKeySecrets, githubOidcLoginAvailable, LOGIN_MAX_AGE_MS, parseBaseImageRef, parseDeploymentArgs, parseStoreUrl, plannedGateways, platformStatusParameters, POSTGRES_REMOVED, relayAddressSpace, relayGroupPlan, relayImageSource, relayImageTag, RELAY_IMAGE_FILES, sandboxGroupIdentityKinds, stageImagePlan, storeParameters, tarExtractCall, waitForRelayProvisioningState } from "../scripts/deployment-config.ts";
 import { parseGateways } from "../src/contract/gateway.ts";
 
 const owner = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -95,6 +95,56 @@ test("the staged disk image plan: only a test name, with a sandbox group; the de
   // The options of the default disk image are left out, with a note (a profile of the workflow can have them).
   const left = stageImagePlan(values(["--stage-image", "sand-base-next", "--base-image"], { baseImageIfNeeded: true }))!;
   expect(left.notes[1]).toBe("--stage-image: --base-image and --base-image-if-needed are left out (a deploy with no --stage-image makes the default disk image)");
+});
+
+const digest = `sha256:${"0123456789abcdef".repeat(4)}`;
+const ref = `ghcr.io/nquandt/sand-base@${digest}`;
+
+test("--base-image-ref: off by default; the profile or the flag gives the image by digest, the flag wins", () => {
+  expect(parseDeploymentArgs([], profile()).values["base-image-ref"]).toBeUndefined();
+  expect(parseDeploymentArgs([], profile({ baseImageRef: ref })).values["base-image-ref"]).toBe(ref);
+  const other = `ghcr.io/contoso/sand-base@sha256:${"f".repeat(64)}`;
+  expect(parseDeploymentArgs(["--base-image-ref", other], profile({ baseImageRef: ref })).values["base-image-ref"]).toBe(other);
+  expect(parseDeploymentArgs([`--base-image-ref= ${ref} `], profile()).values["base-image-ref"]).toBe(ref);
+  // Empty (the workflow with no image) is not set: the disk image is built from the source.
+  expect(parseDeploymentArgs(["--base-image-ref", ""], profile()).values["base-image-ref"]).toBeUndefined();
+  expect(() => parseDeploymentArgs([], profile({ baseImageRef: 1 }))).toThrow("must be a string");
+  // A tag, no digest, a short digest, capitals: refused before any change in Azure.
+  for (const bad of ["ghcr.io/nquandt/sand-base:recipe-45", "ghcr.io/nquandt/sand-base", `ghcr.io/nquandt/sand-base@sha256:${"0".repeat(63)}`, `ghcr.io/Nquandt/sand-base@${digest}`, `sand-base@${digest}`, `ghcr.io/nquandt/sand-base:recipe-45@${digest} x`]) {
+    expect(() => parseDeploymentArgs(["--base-image-ref", bad], profile())).toThrow("not an image by digest");
+  }
+});
+
+test("parseBaseImageRef: a registry with a port and a nested repository are fine; a tag with the digest is not", () => {
+  expect(parseBaseImageRef(ref)).toBe(ref);
+  expect(parseBaseImageRef(`registry.example.com:5000/team/images/sand-base@${digest}`)).toBe(`registry.example.com:5000/team/images/sand-base@${digest}`);
+  expect(() => parseBaseImageRef(`ghcr.io/nquandt/sand-base:recipe-45@${digest}`)).toThrow("not an image by digest");
+});
+
+test("the base image: one tag for each recipe and one for the version, in the repository sand-base", () => {
+  expect(BASE_REPOSITORY).toBe("sand-base");
+  expect(baseImageTags(45, "0.40.0")).toEqual(["recipe-45", "0.40.0"]);
+});
+
+test("the disk create arguments: --image with a ref, else --source of the context; the same labels", () => {
+  const input = { group: "sandboxes", name: "sand-base", recipe: 45, version: "0.40.0-abc1234" };
+  const labels = ["--label", "sand.recipe=45", "--label", "sand.version=0.40.0-abc1234", "-o", "json"];
+  expect(diskCreateArgs({ ...input, imageRef: ref })).toEqual([
+    "sandboxgroup", "disk", "create", "--group", "sandboxes", "--name", "sand-base", "--image", ref, ...labels,
+  ]);
+  expect(diskCreateArgs(input)).toEqual([
+    "sandboxgroup", "disk", "create", "--group", "sandboxes", "--name", "sand-base", "--source", ".", ...labels,
+  ]);
+  // A public image: no registry credential.
+  for (const flag of ["--username", "--token", "--identity", "--source"]) expect(diskCreateArgs({ ...input, imageRef: ref })).not.toContain(flag);
+});
+
+test("--stage-image with --base-image-ref: the staged disk image is made from the image, with a note", () => {
+  const values = parseDeploymentArgs(["--stage-image", "sand-base-next", "--base-image-ref", ref], profile({ sandboxGroup: "sandboxes" })).values;
+  const plan = stageImagePlan(values)!;
+  expect(plan.name).toBe("sand-base-next");
+  expect(plan.notes).toContain(`--stage-image sand-base-next: made from the image ${ref} (--base-image-ref), not built from this checkout`);
+  expect(diskCreateArgs({ group: "sandboxes", name: plan.name, recipe: 45, version: "0.40.0-abc1234", imageRef: values["base-image-ref"] })).toContain(ref);
 });
 
 test("the disk image plan: build when asked, or when needed with --base-image-if-needed; else a warning", () => {
