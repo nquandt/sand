@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Image recipe 45: use Bun 1.4.5 for the bridge and Ubuntu 26.04 with libicu78.
+
 ## 0.39.0
 
 - Fix (bridge): stopping the bridge now ends in-flight fetches, repository discovery and event posts.
