@@ -62,7 +62,7 @@ On the computer of the platform engineer:
 
 | Tool | Version | Used for |
 |---|---|---|
-| Bun | 1.3.14 (the version of the CI and of the base image) | The deploy script and the `sand` CLI from source. |
+| Bun | 1.4.5 (the version of the CI and of the base image) | The deploy script and the `sand` CLI from source. |
 | Git | Any current version | The script reads the commit for the image tag, so the repository must be a Git checkout. |
 | Azure CLI (`az`) | Not confirmed: check before use which minimum version. | The deploy script runs `az`. It must be signed in. |
 | Docker with Linux containers (x86-64) and buildx | Any current version | `sand image build`, local sandboxes, the push of the base image, and `--build local` (the service image with no CI, step 3.6). |

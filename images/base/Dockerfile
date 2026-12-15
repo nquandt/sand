@@ -131,8 +131,8 @@ RUN curl --fail --location --retry 3 \
 
 # Bun, with a fixed version and checksum. The egress proxy of a Docker sandbox with the
 # credentials outside runs on it, in a separate container (see docs/agent-identity.md).
-ARG BUN_VERSION=1.3.14
-ARG BUN_SHA256=a063908ae08b7852ca10939bbdc6ceed3ddabce8fb9402dce83d65d73b36e6c7
+ARG BUN_VERSION=1.4.5
+ARG BUN_SHA256=dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463
 RUN curl --fail --location --retry 3 \
         "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64-baseline.zip" \
         --output /tmp/bun.zip \
