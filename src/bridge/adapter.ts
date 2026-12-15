@@ -44,8 +44,11 @@ export interface ChatAdapter {
   interrupt(commandId: string): Promise<void>;
   answer(requestId: string, decision: RequestDecision): Promise<void>;
   configure(change: { model?: string; mode?: string; thinking?: string; approvalMode?: ApprovalMode }): Promise<void>;
-  /** Stop the harness process. The native session stays. */
-  stop(): Promise<void>;
+  /**
+   * Stop the harness process. The native session stays. `reason`: why the bridge stops, when a turn can still run; a
+   * turn that the stop ends fails with this message in place of the exit code of the process.
+   */
+  stop(reason?: string): Promise<void>;
   /** The files and folders of the native session now, as absolute paths. The native mirror copies them. */
   nativeFiles?(): string[];
   /**

@@ -95,6 +95,8 @@ export class Bridge implements AdapterSink {
   private readonly posted: (() => void)[] = [];
   private abort: AbortController | null = null;
   private stopped = false;
+  /** Why the bridge stopped itself (a refusal of the control plane), for the turn that the stop ends. */
+  stopReason: string | null = null;
   private work: Promise<unknown> = Promise.resolve();
   private lastFrame = 0;
   private wakeRun: (() => void) | null = null;
@@ -523,8 +525,10 @@ export class Bridge implements AdapterSink {
           const text = await response.text();
           this.outbox.unshift(...rest.filter((m) => m.type === "command.result"));
           this.log(`a POST gave ${response.status}: ${text}`);
-          if ([401, 403, 404, 410].includes(response.status) && !this.replacedRetry(response.status, text)) this.stop();
-          else this.abort?.abort();
+          if ([401, 403, 404, 410].includes(response.status) && !this.replacedRetry(response.status, text)) {
+            this.stopReason = `the bridge stopped: the control plane refused it (${response.status} ${text.slice(0, 300)})`;
+            this.stop();
+          } else this.abort?.abort();
           break;
         }
         this.replacedSince = null;

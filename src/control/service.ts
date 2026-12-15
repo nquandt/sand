@@ -54,7 +54,7 @@ import {
 import { LoginExpired, type LoginResult, type ProviderAdapter } from "./provider.ts";
 import type { Sealer } from "./seal.ts";
 import { NotifyConfigurationError, NotifyDeliveryError, TeamsNotifications, type NotifyFetch } from "./notify.ts";
-import { EGRESS_GRACE_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
+import { EGRESS_GRACE_MS, EGRESS_PENDING_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
 import { relayGrantToken } from "./relay-token.ts";
 import type { ComputerRecord, KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
 import { COMPUTER_PLATFORMS, ComputerStatus, CREATE_MS, newComputerId, newComputerToken, OPERATION_MS, PING_MS, type HostDialer } from "./computers.ts";
@@ -3478,9 +3478,11 @@ export class ControlPlane {
     if (entry.cloud.ref !== facts.r || entry.cloud.generation !== facts.g) throw refused();
     if (rules.ref !== facts.r || rules.generation !== facts.g) throw refused();
     const current = rules.shape === facts.h && rules.hash === facts.t;
-    const replaced = current ? undefined : rules.replaced?.find((item) => item.hash === facts.t && item.shape === facts.h);
-    if (!current && !replaced) throw refused();
-    const record = await this.store.getSandboxToken(rules.hash);
+    // The ticket of a change that runs now: the egress can send it before the change writes the record.
+    const pending = !current && rules.pending?.hash === facts.t && rules.pending.shape === facts.h && Date.parse(rules.pending.until) > now;
+    const replaced = current || pending ? undefined : rules.replaced?.find((item) => item.hash === facts.t && item.shape === facts.h);
+    if (!current && !pending && !replaced) throw refused();
+    const record = await this.store.getSandboxToken(pending ? facts.t : rules.hash);
     const fits = record && !record.revokedAt && record.userId === facts.u && record.sandboxId === facts.s;
     const user = fits ? await this.store.getUser(record.userId) : null;
     if (!record || !user) throw refused();
@@ -5642,12 +5644,21 @@ export class ControlPlane {
     await this.store.putSandboxToken({ hash, userId: caller.user.id, sandboxId, parentHash: null, createdAt: this.now().toISOString(), revokedAt: null });
     const end = now + EGRESS_TICKET_MS;
     const ticket = await sealEgressTicket(this.sealer, { u: caller.user.id, s: sandboxId, r: placement.ref, g: placement.generation, h: shape, t: hash, x: end });
+    // The backend puts the rules into effect before setRules returns: from then the egress sends the new ticket, also
+    // in the middle of a turn. Record it as pending first, else the control plane refuses it until the record below.
+    // The pending ticket holds for the wait of setRules at most; the old rules (and their ticket) stay as they are.
+    if (old && old.ref === placement.ref && old.generation === placement.generation) {
+      await this.store.setSandboxRules(caller.user.id, sandboxId, {
+        ...old, pending: { hash, shape, until: new Date(now + EGRESS_PENDING_MS).toISOString() },
+      });
+    }
     try {
       // The call returns after the backend waited for the rules to take effect.
       await this.cloud!.requestRules!.setRules(placement, this.requestRules(origin, ticket, identity, await this.relayRulesFor(grant, end), feeds), allowHosts);
     } catch (error) {
-      // The ticket is in no rules: its record must not stay valid.
+      // The ticket is in no rules for sure: its record must not stay valid, and the record of the rules goes back.
       await this.store.replaceSandboxToken(hash, null, this.now().toISOString()).catch(() => 0);
+      if (old) await this.store.setSandboxRules(caller.user.id, sandboxId, old).catch(() => undefined);
       throw error;
     }
     // The policy can still send the ticket of the rules before for a while ("The swap", src/control/egress-ticket.ts):

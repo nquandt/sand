@@ -132,12 +132,12 @@ async function main(argv: string[]): Promise<number> {
   } catch (error) {
     if (error instanceof BridgeRefused) {
       console.error(`sand-bridge: ${error.message}`);
-      await adapter.stop();
+      await adapter.stop(`the bridge stopped: ${error.message}`);
       return 2;
     }
     throw error;
   }
-  await adapter.stop();
+  await adapter.stop(bridge.stopReason ?? undefined);
   // The last checkpoint (it copies the native files first), at most 60 seconds.
   await Promise.race([bridge.checkpoint("stop").catch(() => null), Bun.sleep(60_000)]);
   return 0;

@@ -404,6 +404,17 @@ describe("sand-bridge with the OMP adapter", () => {
     expect(items.filter(({ item }) => item.kind === "assistant_message" && item.text === "The command ended.")).toHaveLength(1);
   }, 20_000);
 
+  test("a stop of the bridge in a turn fails the turn with the reason of the stop, not with the exit code", async () => {
+    const r = await rig();
+    const { adapter } = await r.start();
+    await r.call("POST", `/v1/sessions/${r.id}/prompts`, { clientRequestId: rid(), content: "slow work in the dark" });
+    await r.changes.when(async () => (await r.call("GET", `/v1/sessions/${r.id}/items?limit=100`)).body.items.some((entry: any) => entry.item.kind === "tool_call"));
+    await adapter.stop("the bridge stopped: the control plane refused it (401 the egress ticket is not valid)");
+    await r.changes.when(async () => (await r.sessions.processingPrompt(r.id)) === null);
+    const failed = (await r.events()).find((e) => e.type === "turn.failed")!;
+    expect(recordOf(failed.data)).toMatchObject({ code: "process_exited", message: "the bridge stopped: the control plane refused it (401 the egress ticket is not valid)" });
+  }, 20_000);
+
   test("a harness that stops fails the turn; the next prompt resumes the native session", async () => {
     const r = await rig();
     await r.start();

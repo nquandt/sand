@@ -63,6 +63,8 @@ export class OmpChatAdapter implements ChatAdapter {
   harnessVersion: string | undefined;
   private readonly converter: OmpRpcUiConverter;
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
+  /** Why the bridge stops omp (see ChatAdapter.stop): the message of a turn that the stop ends. */
+  private stopReason: string | null = null;
   private ready: Promise<void> = Promise.resolve();
   private nativeHandle: NativeHandle | undefined;
   private ids = 0;
@@ -147,7 +149,8 @@ export class OmpChatAdapter implements ChatAdapter {
         waiter.reject(new Error(`omp stopped (exit code ${code}) before it answered`));
       }
       this.flushDrafts();
-      this.out(this.converter.processExitedTagged(code));
+      this.out(this.converter.processExitedTagged(code, this.stopReason ?? undefined));
+      this.stopReason = null;
     });
     // A process that never says `ready` must not stop the bridge for ever.
     await Promise.race([this.ready, Bun.sleep(60_000)]);
@@ -206,9 +209,10 @@ export class OmpChatAdapter implements ChatAdapter {
     if (change.thinking) await this.ask({ type: "set_thinking_level", level: change.thinking });
   }
 
-  async stop(): Promise<void> {
+  async stop(reason?: string): Promise<void> {
     const proc = this.proc;
     if (!proc) return;
+    this.stopReason = reason ?? null;
     proc.stdin.end();
     await this.reap(proc);
   }
