@@ -1,5 +1,6 @@
 import type { RequestRule } from "../contract/backend.ts";
 import { DEFAULT_MAX_CONTEXT_WINDOW } from "../contract/models.ts";
+import { VERSION } from "../version.ts";
 import type { McpEntry } from "./mcp-servers.ts";
 import { type ExecRequest, type ExecResult, SandError } from "../contract/types.ts";
 import type { LoginStatus } from "./control.ts";
@@ -146,6 +147,11 @@ export interface GatewayLink {
   mcp?: McpLink;
   /** Why the Git identity (name and e-mail for commits) is missing although there is a GitHub login; null or not there if none. */
   gitUserError?: string | null;
+  /**
+   * For each provider with no context window overrides because the model catalog did not load: why (see
+   * catalogOverrides). A provider that the catalog does not know gets the reason only in models.yml.
+   */
+  contextProblems?: Record<string, string>;
 }
 
 const encoder = new TextEncoder();
@@ -197,17 +203,37 @@ export interface ContextOverride {
 
 /** The catalog loads only here (a dynamic import): it adds about 200 ms to the start of each CLI command. */
 export async function contextOverrides(provider: string, max: number | null): Promise<ContextOverride[]> {
-  if (max === null) return [];
-  let models: { id: string; contextWindow?: number | null; maxContextWindow?: number }[];
+  return (await catalogOverrides(provider, max)).models;
+}
+
+/**
+ * The overrides of a provider, and why there are none when a limit applies (`problem`, else null). With no entry,
+ * OMP uses the window of its own catalog (1,050,000 for github-copilot/gpt-6-luna in OMP 18.22.2), so the caller
+ * must tell it: models.yml gets the reason, and the person or the activity log gets a warning.
+ */
+export async function catalogOverrides(
+  provider: string,
+  max: number | null,
+): Promise<{ models: ContextOverride[]; problem: string | null; loadFailed?: true }> {
+  if (max === null) return { models: [], problem: null };
+  let models: unknown;
   try {
     const { getBundledModels } = await import("@oh-my-pi/pi-catalog");
     models = getBundledModels(provider as never);
-  } catch {
-    return [];
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { models: [], problem: `the model catalog did not load (${reason.split("\n")[0]!.slice(0, 200)})`, loadFailed: true };
   }
-  return models
-    .map((model) => ({ id: model.id, contextWindow: Math.min(model.contextWindow ?? max, max), maxContextWindow: max }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+  const list = Array.isArray(models)
+    ? models.filter((model): model is { id: string; contextWindow?: number | null } => typeof model?.id === "string")
+    : [];
+  if (list.length === 0) return { models: [], problem: `the model catalog of sand ${VERSION} has no models for ${provider}` };
+  return {
+    models: list
+      .map((model) => ({ id: model.id, contextWindow: Math.min(model.contextWindow ?? max, max), maxContextWindow: max }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    problem: null,
+  };
 }
 
 /**
@@ -220,8 +246,14 @@ export function ompModels(
   token: string,
   providers: string[],
   overrides: Record<string, ContextOverride[]> = {},
+  writer?: { by: string; problems?: Record<string, string> },
 ): string {
-  const lines = ["# Written by sand. Do not edit: sand writes this file again.", "providers:"];
+  // The writer and its version: the CLI and the control plane both write this file, and an old CLI writes old rules.
+  const header = writer
+    ? `# Written by sand ${VERSION} (${writer.by}). Do not edit: sand writes this file again.`
+    : "# Written by sand. Do not edit: sand writes this file again.";
+  const lines = [header, "providers:"];
+  const fixed = lines.length;
   for (const provider of [...providers].sort()) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(provider)) continue;
     lines.push(
@@ -231,6 +263,8 @@ export function ompModels(
       "    transport: pi-native",
     );
     const models = overrides[provider] ?? [];
+    const problem = writer?.problems?.[provider];
+    if (problem) lines.push(`    # No modelOverrides: ${problem.replace(/[\r\n]+/g, " ")}. OMP uses the context windows of its own catalog.`);
     if (models.length > 0) {
       lines.push(`    # The context window of these models is ${models[0]!.maxContextWindow} tokens or less (SAND_MAX_CONTEXT_WINDOW).`, "    modelOverrides:");
       for (const model of models) {
@@ -242,7 +276,7 @@ export function ompModels(
       }
     }
   }
-  if (lines.length === 2) lines[1] = "providers: {}";
+  if (lines.length === fixed) lines[1] = "providers: {}";
   return `${lines.join("\n")}\n`;
 }
 
@@ -408,7 +442,7 @@ export async function connectSandbox(
   files: SandboxFiles,
   control: ControlApi,
   sandbox: { id: string; name: string },
-  options: { fresh?: boolean; proxy?: LocalProxy; outside?: boolean } = {},
+  options: { fresh?: boolean; proxy?: LocalProxy; outside?: boolean; writer?: string } = {},
 ): Promise<GatewayLink> {
   const logins = (await control.logins()).filter((login) => login.status === "ok");
   const providers = logins.filter((login) => login.kind !== "git").map((login) => login.provider);
@@ -466,8 +500,16 @@ export async function connectSandbox(
   }
   const maxContextWindow = access.maxContextWindow === undefined ? DEFAULT_MAX_CONTEXT_WINDOW : access.maxContextWindow;
   const overrides: Record<string, ContextOverride[]> = {};
-  for (const provider of providers) overrides[provider] = await contextOverrides(provider, maxContextWindow);
-  await files.putFile(sandbox.name, OMP_MODELS_PATH, encoder.encode(ompModels(base, token, providers, overrides)), 0o600);
+  const problems: Record<string, string> = {};
+  const contextProblems: Record<string, string> = {};
+  for (const provider of providers) {
+    const found = await catalogOverrides(provider, maxContextWindow);
+    overrides[provider] = found.models;
+    if (found.problem) problems[provider] = found.problem;
+    if (found.problem && found.loadFailed) contextProblems[provider] = found.problem;
+  }
+  const writer = { by: options.writer ?? "cli", problems };
+  await files.putFile(sandbox.name, OMP_MODELS_PATH, encoder.encode(ompModels(base, token, providers, overrides, writer)), 0o600);
   await files.putFile(sandbox.name, CLAUDE_ENV_PATH, encoder.encode(claudeEnv(base, token)), 0o600);
   const { identity, credentialsOutside } = access;
   await files.putFile(sandbox.name, AZURE_ENV_PATH, encoder.encode(azureEnv(base, token, identity)), 0o600);
@@ -526,7 +568,11 @@ export async function connectSandbox(
       if (next !== null && next !== current) await files.putFile(sandbox.name, path, encoder.encode(next), 0o600);
     }
   }
-  return { providers, gitHosts, identity, credentialsOutside, newToken, mcp, ...(gitUserError ? { gitUserError } : {}) };
+  return {
+    providers, gitHosts, identity, credentialsOutside, newToken, mcp,
+    ...(gitUserError ? { gitUserError } : {}),
+    ...(Object.keys(contextProblems).length > 0 ? { contextProblems } : {}),
+  };
 }
 
 /**

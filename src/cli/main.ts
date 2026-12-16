@@ -993,6 +993,9 @@ export async function main(argv: string[]): Promise<number> {
     try {
       const link = await connectSandbox(engine, control, record, proxyOptions(record));
       if (link.gitUserError) console.error(`sand: warning: ${link.gitUserError}`);
+      for (const [provider, problem] of Object.entries(link.contextProblems ?? {})) {
+        console.error(`sand: warning: no context window limit for ${provider}: ${problem}`);
+      }
       const providers = link.providers;
       engine.setGateway(record.id, control.url);
       if (link.identity) await azureLogin(record);
