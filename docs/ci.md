@@ -66,20 +66,24 @@ runner (`ubuntu-24.04`), the broker as a process in front of it, and `test/build
 - "preloaded builder image": builds the stage `buildkit-image` of `images/base/Dockerfile` (skopeo copies the pinned
   `moby/buildkit` by digest into a `docker load` archive) and gives its path to the test
   (`SAND_TEST_BUILDKIT_ARCHIVE`), which loads it as the base image of an Azure Docker host does. The step takes
-  `moby/buildkit` from `mirror.gcr.io` by the digest of the Dockerfile (`--build-arg BUILDKIT_IMAGE=...`) and
-  `ubuntu:24.04` of the stage from `mirror.gcr.io` (`--build-context`).
+  `moby/buildkit` from the GHCR package `sand-test-images` by the digest of the Dockerfile (`--build-arg
+  BUILDKIT_IMAGE=...`) and the `ubuntu:26.04` of the stage from the same package by its pin (`--build-context`). If
+  the stage changes its Ubuntu, the step fails: change the pin here and in `.github/workflows/test-images.yml`.
 
 The test waits on signals (the log lines of the proxy and the brokers, the exit of each command), with no sleep and no
 retry. The delays are in fakes ("A slow start of the builder" in docs/docker-design.md): the slow engine of sandbox E
 holds the start of its builder container for 45 s (a slow builder on a Docker host that runs), and the fake Docker host
 of sandbox F answers 50 s after the first connection of its tunnel (`src/docker-host/tunnel.ts` with the held dial, in
 the test process: a new Azure Docker host). The first build of each must work. It pulls pinned images (alpine, oven/bun,
-moby/buildkit, docker/dockerfile, all by digest) from `mirror.gcr.io`, the Docker Hub mirror of Google, with the same
-digests as Docker Hub, and the Alpine packages. No image comes from Docker Hub: a slow Docker Hub timed out a pull of
-the engine and failed the job. The brokers get the builder image as the mirror of a deployment
-(`SAND_BROKER_BUILDKIT_IMAGE`), the egress allow list of sandbox A is the mirror and the Alpine packages, and the proxy
-of sandbox A reads the HTTPS of the mirror (the pulls of buildkitd trust the authority of the sandbox). The mirror has
-its tokens, manifests and blobs on one host, so the manifest HEADs of buildkitd go through the proxy too: they need the
+moby/buildkit, docker/dockerfile, all by digest) from one public GHCR package, `ghcr.io/<owner>/sand-test-images`,
+with the same digests as Docker Hub, and the Alpine packages. `.github/workflows/test-images.yml` copies the pinned
+images into the package (one tag for each image) and checks each digest; run it when a pin changes. No image comes
+from Docker Hub or a Docker Hub mirror: a slow Docker Hub timed out a pull of the engine, and `mirror.gcr.io` answered
+"429 Too Many Requests"; both failed the job. The brokers get the builder image as the mirror of a deployment
+(`SAND_BROKER_BUILDKIT_IMAGE`), the egress allow list of sandbox A is `ghcr.io`, the blob host of GHCR
+(`pkg-containers.githubusercontent.com`) and the Alpine packages, and the proxy of sandbox A reads the HTTPS of
+`ghcr.io` (the pulls of buildkitd trust the authority of the sandbox). The tokens and manifests are on `ghcr.io`, so
+the manifest HEADs of buildkitd go through the proxy too: they need the
 upstream `Content-Length` on a HEAD answer (`answerHeaders` in `src/proxy/proxy.ts`). The one request
 to Docker Hub left is in sandbox B: `FROM` a tag of sandbox A falls through the local registry to Docker Hub, which
 answers "pull access denied" (no image is pulled). It runs in about 4 minutes.
