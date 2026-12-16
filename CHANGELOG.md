@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Web: on a phone, a message with a long link or inline code in a list made the transcript wider than the screen (a side scroll, the left edge cut off). Long words now wrap in all Markdown text; code blocks and tables still scroll in their own box.
+
 ## 0.43.0
 
 - Upgrade: [docs/upgrades/0.43.0.md](docs/upgrades/0.43.0.md).
