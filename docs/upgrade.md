@@ -69,6 +69,11 @@ CAUTION: Do not change the prefix in the profile. A prefix change makes a new Ke
    - Change the deployment profile (`--config`) for each note with `deploy: new-flags`. The profile is outside the repository. It holds the values of the tenant.
    - Make sure that the profile has all the flags of the last deploy. A deploy replaces the settings of the service. A flag that is absent removes its setting (see section 3 of `docs/deploy-new-tenant.md`).
    - Run the type check and the tests on the checkout: `bun install --frozen-lockfile`, `bun run typecheck`, `bun test`.
+   - See what the deploy would change on the service app: `bun scripts/deploy-control.ts --config <profile> --plan`
+     (with the flags of the deploy, for example `--skip-entra`). It changes nothing and prints each setting of the app as
+     same, changed, added or removed, with no secret value, and ends with `plan: N changes`. A setting that you did not
+     expect to change or to go away is a flag that the profile is missing (section "See what a deploy would change" of
+     `docs/deploy-new-tenant.md`).
    - Make a backup of the store ([Backup and restore of the store](#backup-and-restore-of-the-store)). Keep it until
      the target version has run without a problem.
 
@@ -76,6 +81,7 @@ CAUTION: Do not change the prefix in the profile. A prefix change makes a new Ke
    - the version that runs and the target version;
    - the list of the notes, and each item of step 4;
    - the profile changes, with no secret values;
+   - the output of `--plan` (it has no secret values);
    - the rollback plan.
 
 7. Deploy the control plane from the checkout of the target tag. For the POC, the push of the tag deploys it

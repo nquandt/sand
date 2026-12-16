@@ -74,6 +74,9 @@ const options = {
   "buildkit-mirror": { type: "boolean", default: false },
   // "local": build a missing image with the local docker buildx and push it (no CI). Not set: the image must be there.
   build: { type: "string" },
+  // Show what the deploy would change on the service app, compared with the live app, and change nothing
+  // (scripts/deploy-plan.ts). A flag only: a profile cannot set it.
+  plan: { type: "boolean", default: false },
   // Obsolete since 0.12.3: the platform builds the disk image from the source, with no pull. Accepted and ignored.
   "disk-identity": { type: "string" },
 } as const;

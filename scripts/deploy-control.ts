@@ -14,6 +14,11 @@
  * can change the resource group and can make an app registration.
  * The sign-in can be a person or a service principal (for example the OIDC sign-in of a GitHub Actions workflow).
  *
+ * With `--plan`, the script changes nothing: it reads and checks the inputs as a deploy does, computes the settings of the
+ * service app (the variables, secrets, image, scale, ingress and identities), reads the live app with
+ * `az containerapp show`, prints each setting as same, changed, added or removed (never a secret value), and ends with
+ * `plan: N changes` (scripts/deploy-plan.ts; docs/deploy-new-tenant.md, "See what a deploy would change").
+ *
  * With `--skip-entra` (reuse mode only), the script makes no Microsoft Graph call: it does not check or change
  * the registrations, and it does not add the SPA redirect addresses. Use it where the sign-in has no Graph
  * permission, after one deploy without it has set the registrations up (see docs/deploy-github-actions.md).
@@ -120,82 +125,44 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { MANIFEST_FILE, OMP_FILE, OMP_RELEASE, ompReleaseUrl, toolPath } from "../src/contract/release.ts";
 import { parseAgentSettings } from "../src/control/agents.ts";
-import { parseKeyVaultKeyId } from "../src/control/github-app.ts";
-import { AZURE_DEVOPS_RESOURCE, parseOrganizations } from "../src/control/azure-devops.ts";
+import { AZURE_DEVOPS_RESOURCE } from "../src/control/azure-devops.ts";
 import { IMAGE_VERSION, VERSION } from "../src/version.ts";
-import { feedCredentialSources, parseFeedCatalog, unknownIdentityFeeds } from "../src/control/feeds.ts";
-import { addFeedIdPaths, type AzureFeedIds, deploymentCallerEnvironment, diskCreateArgs, feedIdGapMessages, diskImagePlan, freshLogin, stageImagePlan, gatewayKeySecrets, githubOidcLoginAvailable, gitRepositoriesWarning, parseDeploymentArgs, plannedGateways, platformStatusParameters, relayAddressSpace, relayGroupPlan, sandboxGroupIdentityKinds, storeParameters, waitForRelayProvisioningState } from "./deployment-config.ts";
+import { diskCreateArgs, diskImagePlan, freshLogin, stageImagePlan, githubOidcLoginAvailable, platformStatusParameters, relayGroupPlan, sandboxGroupIdentityKinds, waitForRelayProvisioningState } from "./deployment-config.ts";
+import { baseParameters, controlParameters, DeployInputError, deployInputs, type DeployInputs } from "./deploy-inputs.ts";
+import { feedsWithIds, identityResourceIds, readOnlyAz, runPlan } from "./deploy-plan.ts";
 import { BUILDKIT_REPOSITORY, BUILDKIT_TAG } from "../src/docker-broker/builder.ts";
 import { buildkitMirror, checkoutRelayImageTag, checkoutServiceImageTag, copyBuildkitImage, CONTROL_DOCKERFILE, CONTROL_REPOSITORY, localBuildPush, missingImageMessage, RELAY_REPOSITORY, writeBaseContext, writeRelayContext } from "./images.ts";
 
-// Read the profile before applying flags. Neither parsing nor validation changes Azure.
+// Read the profile before applying flags. Neither parsing nor validation changes Azure. `--plan` reads the same inputs.
 const configPath = parseArgs({ options: { config: { type: "string" } }, strict: false, allowPositionals: true }).values.config;
-const { values, reuse, budget, notes, storeUrl, storeUrlFromEnv } = parseDeploymentArgs(
-  process.argv.slice(2),
-  typeof configPath === "string" ? await Bun.file(configPath).text() : undefined,
-  new Date(),
-  process.env,
-);
-for (const note of notes) console.warn(`note: ${note}`);
-const gitListWarning = gitRepositoriesWarning(values);
-if (gitListWarning) console.warn(`warning: ${gitListWarning}`);
-// The store (profile field store.url): read the token before a change in Azure. None for the file store.
-let store: ReturnType<typeof storeParameters>;
+let inputs: DeployInputs;
 try {
-  store = storeParameters(storeUrl, process.env);
+  inputs = await deployInputs(process.argv.slice(2), typeof configPath === "string" ? await Bun.file(configPath).text() : undefined, {
+    env: process.env,
+    readText: (path) => Bun.file(path).text(),
+  });
 } catch (error) {
-  console.error((error as Error).message);
+  if (!(error instanceof DeployInputError)) throw error;
+  console.error(error.message);
   process.exit(2);
 }
-// A URL from SAND_STORE_URL (a secret) is not printed.
-if (storeUrl) console.log(`store: the sqliteless database ${storeUrlFromEnv ? "of SAND_STORE_URL" : storeUrl} (the token is a secret of the app)`);
-const subscription = required("subscription");
-const githubAppId = values["github-app-id"]!;
-let githubAppKey = values["github-app-key"]!;
-if (Boolean(githubAppId) !== Boolean(githubAppKey) || (githubAppId && !values["github-client-id"])) {
-  console.error("give --github-app-id and --github-app-key together, with --github-client-id of the same App");
-  process.exit(2);
+const {
+  values, reuse, subscription, githubAppKey, azureDevOpsOrgs, identitySettings, feedCatalog, githubAppKeys,
+  gitIdentityClientIds, azureDevOpsGitIdentity, feedsIdentity, feedSources, group, registry, prefix, dockerRelay, buildkitMirrorOn,
+} = inputs;
+
+// --plan: what the deploy would set on the service app, compared with the live app (scripts/deploy-plan.ts). It runs
+// before every step of the deploy and exits: the plan gets only a runner that refuses a command that is not a read.
+if (values.plan) {
+  process.exit(await runPlan(inputs, {
+    az: readOnlyAz((args, options) => az(args, options)),
+    fetch: (url, init) => fetch(url, init),
+    env: process.env,
+    image: `${registry}/${CONTROL_REPOSITORY}:${await checkoutServiceImageTag()}`,
+    buildkitImage: buildkitMirrorOn ? buildkitMirror(registry).pinned : "",
+    out: console,
+  }));
 }
-if (githubAppKey) githubAppKey = parseKeyVaultKeyId(githubAppKey);
-// Checked before a change in Azure. The service reads the same list (SAND_AZURE_DEVOPS_ORGS).
-const azureDevOpsOrgs = values["azure-devops-orgs"] ? parseOrganizations(values["azure-devops-orgs"]).join(",") : "";
-// Read the identities before a change in Azure: a file that is not valid stops the script here.
-const identitySettings = values.identities ? parseAgentSettings(await Bun.file(values.identities).text()) : undefined;
-// The feed catalog (docs/package-feeds.md): not valid, or a name in identities[].feeds that it does not have, stops the
-// script here, as it would stop the service.
-const feedCatalog = parseFeedCatalog(values.feeds);
-const unknownFeedNames = unknownIdentityFeeds(feedCatalog, identitySettings?.identities ?? []);
-if (unknownFeedNames.length > 0) {
-  console.error(`the identities file names feeds that "feeds" does not have: ${unknownFeedNames.join(", ")}`);
-  process.exit(2);
-}
-/** The keys of the GitHub Apps: the default App and each named App of the identities file. */
-const githubAppKeys: { app: string; keyId: string }[] = [
-  ...(githubAppKey ? [{ app: "the default App", keyId: githubAppKey }] : []),
-  ...Object.entries(identitySettings?.gitApps ?? {}).flatMap(([name, item]) => ("key" in item ? [{ app: `the App "${name}"`, keyId: item.key }] : [])),
-];
-/** The named Azure DevOps credentials of the identities file: managed identities, by client ID. */
-const gitIdentityClientIds = Object.values(identitySettings?.gitApps ?? {}).flatMap((item) => ("managedIdentity" in item ? [item.managedIdentity] : []));
-if (Object.values(identitySettings?.gitApps ?? {}).some((item) => "key" in item) && !values["github-client-id"]) {
-  console.warn('the identities file has GitHub Apps in "gitApps", but there is no --github-client-id: the service then has no Git proxy for GitHub');
-}
-const azureDevOpsGitIdentity = Boolean(values["azure-devops-git-identity"]);
-const feedsIdentity = Boolean(values["feeds-identity"]);
-const feedSources = feedCredentialSources(feedCatalog);
-if ((azureDevOpsGitIdentity || gitIdentityClientIds.length) && !azureDevOpsOrgs) {
-  console.error("--azure-devops-git-identity and managed identities in \"gitApps\" need --azure-devops-orgs");
-  process.exit(2);
-}
-const group = required("resource-group");
-const registry = required("registry");
-const prefix = values.prefix!;
-const dockerRelay = Boolean(values["docker-relay"]);
-const buildkitMirrorOn = Boolean(values["buildkit-mirror"]);
-if (dockerRelay && !values["sandbox-group"]) {
-  console.error("--docker-relay needs --sandbox-group: the relay is for the sandboxes of the group");
-  process.exit(2);
-}
-const relaySpace = relayAddressSpace(values["relay-address-space"]!);
 
 /** The Azure CLI. Its client ID is the same in each tenant. It is a second token source for the `sand` CLI. */
 const AZURE_CLI_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
@@ -207,15 +174,6 @@ const SCOPE = "sand.use";
 const SANDBOX_DATA_ROLE = "c24cf47c-5077-412d-a19c-45202126392c";
 /** The built-in role "Key Vault Crypto User": sign with a key. It cannot read the private part of a key that cannot be exported. */
 const KEY_VAULT_CRYPTO_USER_ROLE = "12338af0-0e69-4776-bea7-57ae8d297424";
-
-function required(name: "subscription" | "resource-group" | "registry"): string {
-  const value = values[name];
-  if (!value) {
-    console.error(`give --${name}`);
-    process.exit(2);
-  }
-  return value;
-}
 
 /** Run the Azure CLI. The output does not go to the screen, because it can contain secrets. */
 async function az(args: string[], options: { allowFailure?: boolean; input?: string } = {}): Promise<string> {
@@ -637,38 +595,6 @@ async function azureDevOpsAccess(tenant: string, principalId: string): Promise<v
 }
 
 /**
- * The feed catalog with the ID form of each Azure Artifacts feed in `paths` (docs/package-feeds.md, section 5.1). The
- * script reads the IDs with the Azure DevOps token of the person who deploys; it changes nothing in Azure DevOps. A
- * read that fails (in GitHub Actions it fails by design: the workflow identity is not in Azure DevOps) leaves the feed
- * as it is: a feed with an ID path in the profile is fine; a feed with none gets a warning with the path to add (a NuGet
- * restore fails on the ID paths without it). No token is printed.
- */
-async function feedsWithIds(text: string): Promise<string> {
-  if (![...parseFeedCatalog(text).values()].some((entry) => !entry.public && entry.host === "pkgs.dev.azure.com")) return text;
-  step("Package feeds: the IDs of the Azure Artifacts feeds");
-  let token: string | null = null;
-  let tokenError = "";
-  try {
-    token = await az(["account", "get-access-token", "--resource", AZURE_DEVOPS_RESOURCE, "--query", "accessToken", "-o", "tsv"]);
-  } catch (error) {
-    // The error of az is its stderr (no token): one line.
-    tokenError = `no Azure DevOps token: ${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim()}`;
-  }
-  const { text: out, added, unread } = await addFeedIdPaths(text, async (url) => {
-    if (token === null) throw new Error(tokenError);
-    const answer = await fetch(url, { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, redirect: "manual" });
-    if (!answer.ok) throw new Error(`${new URL(url).pathname} gave HTTP ${answer.status}`);
-    return (await answer.json()) as AzureFeedIds;
-  });
-  for (const line of added) console.log(`  ${line}`);
-  for (const message of feedIdGapMessages(unread)) {
-    if (message.level === "warn") console.warn(message.text);
-    else console.log(`  ${message.text}`);
-  }
-  return out;
-}
-
-/**
  * The Key Vault secrets of the feed catalog must be in the Key Vault of the deployment. The service reads them with its
  * identity, which has "Key Vault Secrets User" on the vault; no other role is needed. The script reads no value.
  */
@@ -695,22 +621,6 @@ The managed identity ${prefix}-feeds-id (client ID ${clientId}, object ID ${prin
 for agent work. Name it in the catalog: "credential": { "agent": { "managedIdentity": "${clientId}" } }. An administrator
 of the Azure DevOps organization adds it as a user with the access level Stakeholder, then, for each feed, gives it
 the feed role Reader (Feed settings > Permissions), and for a feed in a project also the project group Readers.`);
-}
-
-/** The resource IDs of the named Azure DevOps credentials (managed identities) in the subscription, by client ID. */
-async function gitIdentityResourceIds(): Promise<string[]> {
-  return identityResourceIds(gitIdentityClientIds, '"gitApps"');
-}
-
-/** The resource IDs of user-assigned managed identities in the subscription, by client ID. */
-async function identityResourceIds(clientIds: string[], source: string): Promise<string[]> {
-  const ids: string[] = [];
-  for (const clientId of clientIds) {
-    const id = await az(["identity", "list", "--subscription", subscription, "--query", `[?clientId=='${clientId}'].id | [0]`, "-o", "tsv"]);
-    if (!id) throw new Error(`${source} names the managed identity ${clientId}, but the subscription has no user-assigned managed identity with that client ID`);
-    ids.push(id);
-  }
-  return ids;
 }
 
 /** The steps in Azure DevOps for the Git credential of the agent identities. The script makes no change in Azure DevOps. */
@@ -849,7 +759,6 @@ if (skipEntra) console.log("--skip-entra: no check or change of the registration
 const { clientId, cliClientId, cliObjectId } = skipEntra
   ? { clientId: values["entra-api-client-id"]!, cliClientId: values["entra-cli-client-id"]!, cliObjectId: "" }
   : await (reuse ? existingRegistration() : appRegistration());
-const callerSettings = deploymentCallerEnvironment(values, cliClientId, cliClientId);
 console.log(`client ID: ${clientId}`);
 console.log(`client ID of the CLI: ${cliClientId}`);
 if (values["apps-only"]) {
@@ -916,12 +825,7 @@ const relayImage = dockerRelay
 
 step("Base resources");
 const { id: deployerObjectId, type: deployerType } = await deployer();
-const base: Record<string, string | boolean | number> = {
-  prefix, deployerObjectId, deployerType, syncInterval: values["sync-interval"]!,
-  allowedUsers: values["allowed-users"]!, ...budget,
-  adminUsers: values["admin-users"]!,
-};
-if (values.location) base.location = values.location;
+const base = baseParameters(inputs, { id: deployerObjectId, type: deployerType });
 const baseOutputs = await deployment(base);
 const vault = baseOutputs.vaultName!.value;
 console.log(`Key Vault: ${vault}`);
@@ -1086,15 +990,11 @@ async function newestDisk(name: string, waitForRole = false): Promise<DiskImage 
 // GitHub Actions the federated assertion of the login lives about 5 minutes (AADSTS700024), so a first token for a new
 // resource (Azure DevOps) after the disk image fails. The login is made fresh first (the release upload before it can be long).
 if (feedCatalog.size > 0) await ensureFreshLogin();
-const feedsText = feedCatalog.size > 0 ? await feedsWithIds(values.feeds!) : "";
+const feedsText = feedCatalog.size > 0 ? await feedsWithIds(values.feeds!, { az, fetch: (url, init) => fetch(url, init), out: console }) : "";
 
 const diskName = values["sandbox-image"]!;
 const baseImage = Boolean(values["base-image"]);
 const baseImageIfNeeded = Boolean(values["base-image-if-needed"]);
-if ((baseImage || baseImageIfNeeded) && !sandboxGroup) {
-  console.error("--base-image and --base-image-if-needed need --sandbox-group");
-  process.exit(2);
-}
 if (sandboxGroup) {
   step("Disk image");
   await ensureFreshLogin();
@@ -1164,9 +1064,6 @@ if (dockerRelay) {
 
 console.log(`image: ${image}`);
 
-// The MCP gateways: existing gateways only (docs/mcp.md). Sand deploys no gateway (0.19.0).
-const gateways = plannedGateways(values.gateway);
-
 step("Service");
 await ensureFreshLogin();
 // Only the relay container gets the token from the template (a secure parameter); the service reads Key Vault.
@@ -1176,52 +1073,19 @@ const relayToken = dockerRelay
 const platformStatus = platformStatusParameters(process.env);
 if (platformStatus.warning) console.warn(`warning: ${platformStatus.warning}`);
 else if (platformStatus.platformStatusKey) console.log("platform status: the service gets a status endpoint for the dashboard");
-const outputs = await deployment({
-  ...base,
-  deployApp: true,
+const outputs = await deployment(controlParameters(inputs, base, {
   image,
-  entraTenantId: tenantId,
-  entraClientId: clientId,
-  entraScope: values["entra-scope"]!,
-  allowedUsers: values["allowed-users"]!,
-  minReplicas: Number(values["min-replicas"]),
-  githubClientId: values["github-client-id"]!,
-  githubAppId,
-  githubAppKey,
-  azureDevOpsOrgs,
-  azureDevOpsGitIdentity,
-  gitRepositories: values["git-repositories"] ?? "",
-  feeds: feedsText,
-  gitIdentityIds: await gitIdentityResourceIds(),
-  feedsIdentity,
-  feedIdentityIds: await identityResourceIds(feedSources.identities, '"feeds" (credential.agent.managedIdentity)'),
-  webClientId: web ? cliClientId : "",
+  tenantId,
+  clientId,
   cliClientId,
-  terminals: web,
-  sandboxGroupName: sandboxGroup,
-  sandboxResourceGroup,
-  sandboxImage: values["sandbox-image"]!,
+  feedsText,
+  gitIdentityIds: await identityResourceIds(az, subscription, gitIdentityClientIds, '"gitApps"'),
+  feedIdentityIds: await identityResourceIds(az, subscription, feedSources.identities, '"feeds" (credential.agent.managedIdentity)'),
   identities,
-  ...(values["sandbox-region"] ? { sandboxRegion: values["sandbox-region"] } : {}),
-  serviceCallers: callerSettings.serviceCallers,
-  personClients: callerSettings.personClients,
-  webOrigins: callerSettings.webOrigins,
-  tokenAudienceDeny: values["token-audience-deny"] ?? "",
-  // The MCP gateways and the admin catalog (docs/mcp.md). The key of a sharedKey gateway is the Key Vault secret
-  // gateway-key-<name>; put it in the vault before the deploy.
-  gateways: gateways.length ? JSON.stringify(gateways) : "",
-  gatewayKeys: gatewayKeySecrets(gateways),
-  mcpServers: values["mcp-servers"] ?? "",
-  notifyTeams: values["notify-teams"]!,
-  platformStatusKey: platformStatus.platformStatusKey,
-  platformDashboardIds: platformStatus.platformDashboardIds,
-  dockerRelay,
-  relayAddressSpace: relaySpace,
+  platformStatus,
   buildkitImage,
-  ...(relay ? { ...relay, relayToken } : {}),
-  // Only with store.url: a profile without it gives the parameters as before.
-  ...store,
-});
+  ...(relay ? { relay, relayToken } : {}),
+}));
 
 const url = outputs.url!.value;
 if (azureDevOpsGitIdentity) azureDevOpsGitSteps(outputs.azureDevOpsGitPrincipalId!.value);

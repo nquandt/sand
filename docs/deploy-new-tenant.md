@@ -192,6 +192,7 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
    | `--no-web` | No web app and no terminals. |
    | `--build local` | Build a missing image (`sand-control`, and `iroh-relay` with `--docker-relay`) with the local `docker buildx` and push it. Without it, a missing image stops the deploy. |
    | `--apps-only` | Make only the Entra app registrations, print the `control` and `entra` values, and stop. |
+   | `--plan` | Change nothing: show what the deploy would set on the service app, compared with the live app (the section "See what a deploy would change" after step 8). |
 
    The script is safe to run again.
 
@@ -205,6 +206,50 @@ Thus each deploy must repeat all flags that you want to keep. A deploy takes app
    ```
 
    Expected result after the store opens: `{"ok":true,"sessionStoreReady":true}` (`GET /healthz` needs no sign-in). During startup it may report `sessionStoreReady:false`; the first request after a sleep can take 30 seconds.
+
+### See what a deploy would change (`--plan`)
+
+Run the deploy with the same profile and flags, and add `--plan`:
+
+```
+bun scripts/deploy-control.ts --config <profile> --plan
+```
+
+The plan makes no change: no Azure or Microsoft Graph write, no image build or push, no upload, no role assignment,
+no Entra change. It reads and checks the profile with the same code as the deploy (a profile that the deploy refuses,
+the plan refuses too), and builds the same template parameters. Then it computes the service app as
+`infra/control.bicep` makes it: the environment variables (values and secret references), the secrets, the image tag
+of the checkout, the CPU and memory, the scale (minimum and maximum replicas), the ingress, the identities, the disk
+and the probes. It reads the live app with `az containerapp show` and prints one line for each setting:
+
+```
+  same            image: ghcr.io/<owner>/sand-control:0.41.0
+  changed         scale.minReplicas: 0 -> 1
+  added           env SAND_PERSON_CLIENTS: ["<client ID>"]
+  removed         env SAND_OLD_SETTING: <old value>
+  same            env SAND_DB_URL: <secret, same>
+  not comparable  secret sand-db-token: <secret, not comparable>
+```
+
+The full JSON of `SAND_SERVICES`, live and planned, follows (it has URLs and audiences, no secret). The last line is
+`plan: N changes`, where N is the number of changed, added and removed settings; the exit code is 0.
+
+- A secret value is never printed. A variable whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or
+  `CONNECTION_STRING`, or whose value looks like a credential, is compared by its SHA-256 on this computer and shown as
+  `<secret, same>` or `<secret, changed>`. `SAND_DB_URL` from the secret `SAND_STORE_URL` is shown the same way. A
+  secret of the app with a value (`sand-db-token`, `platform-status-key`) cannot be read with `az containerapp show`:
+  it is `<secret, not comparable>` and does not count as a change. A Key Vault reference is compared by its address.
+- The values that come from the base resources (the vault, the storage account, the identity, the environment) are
+  read with `show` and `list` commands. On a first deploy they are not there: the plan shows `(made by the deploy)`.
+- Without `--entra-api-client-id`, the plan finds the registrations by name with a Graph read (`az ad app list`); with
+  `--skip-entra` it makes no Graph call. The plan does not show changes of the registrations, the Key Vault secrets,
+  the disk image, the release files or the relay container group: only the service app.
+- The plan does not go with `--stage-image` or `--apps-only`. `--build local` and `--base-image` have no effect on it.
+
+The plan is read only by construction: `scripts/deploy-plan.ts` imports no step of the deploy that writes, and each
+Azure CLI call goes through a runner that refuses a command that is not a read (`show`, `list`, `exists`,
+`get-access-token`, or `az rest --method GET`). `test/deploy-plan.test.ts` runs the script with `--plan` and a fake Azure
+CLI and checks each command.
 
 ### Optional: connect a service to Sand
 
