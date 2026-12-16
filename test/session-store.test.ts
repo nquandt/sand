@@ -194,6 +194,19 @@ for (const [name, open] of stores) {
       expect(results.filter(Boolean).length).toBe(1);
     });
 
+    test("checkpoints in the same millisecond: the last one saved is the latest, and the prune keeps the newest", async () => {
+      const own = await open();
+      own.now = () => "2026-12-16T10:00:00.000Z";
+      const s = await own.createSession({ ownerUserId: A, tenantId: T, title: "ckp", harness: "omp", backend: "docker", mode: "chat", source: "bridge", status: "idle" });
+      const manifest = (bridgeSeq: number) => ({ version: 1 as const, at: "2026-12-16T10:00:00.000Z", bridgeSeq, native: [], repos: [], files: [], excluded: [], excludedMore: 0, rebuildable: [], harnessVersion: null, image: null });
+      const ids: string[] = [];
+      for (let i = 1; i <= 12; i++) {
+        ids.push((await own.saveCheckpoint(s.id, { manifest: manifest(i), sandboxId: null, keep: 5 })).id);
+        expect((await own.latestCheckpoint(s.id))!.id).toBe(ids.at(-1)!);
+      }
+      expect((await own.latestCheckpoint(s.id))!.manifest.bridgeSeq).toBe(12);
+    });
+
     test("prompts in the same millisecond keep their arrival order: the queue, the start and the last prompt", async () => {
       const own = await open();
       own.now = () => "2026-12-11T10:00:00.000Z";

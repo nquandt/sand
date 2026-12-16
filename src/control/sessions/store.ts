@@ -1371,7 +1371,7 @@ export class SessionStore {
     const prompt = await tx.get<{ id: string }>("SELECT id FROM prompts WHERE session_id = ? AND status = 'processing'", sessionId);
     if (!prompt) return [];
     const requestIds = Array.isArray(data.requestIds) ? data.requestIds.map(String) : [];
-    const checkpoint = await tx.get<{ id: string }>("SELECT id FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, id DESC LIMIT 1", sessionId);
+    const checkpoint = await tx.get<{ id: string }>("SELECT id FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, rowid DESC LIMIT 1", sessionId);
     const hello = await tx.get<{ data: string }>("SELECT data FROM events WHERE session_id = ? AND type = 'bridge.connected' ORDER BY seq DESC LIMIT 1", sessionId);
     const process = hello ? (JSON.parse(hello.data) as { process?: unknown }).process : undefined;
     const parked = {
@@ -2124,7 +2124,7 @@ export class SessionStore {
       );
       await tx.run("UPDATE sessions SET last_checkpoint_at = ? WHERE id = ?", at, sessionId);
       const keep = input.keep ?? 20;
-      const all = await tx.all<{ id: string }>("SELECT id FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, id DESC", sessionId);
+      const all = await tx.all<{ id: string }>("SELECT id FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, rowid DESC", sessionId);
       for (const row of all.slice(keep)) await tx.run("DELETE FROM session_checkpoints WHERE session_id = ? AND id = ?", sessionId, row.id);
       const events = await this.appendIn(tx, sessionId, [{ type: "session.saved", actor: "control", data: { checkpointId: id, at, bridgeSeq: input.manifest.bridgeSeq } }]);
       return { id, at, events };
@@ -2134,7 +2134,7 @@ export class SessionStore {
   /** The last checkpoint of a session, or null. */
   async latestCheckpoint(sessionId: string): Promise<{ id: string; at: string; sandboxId: string | null; manifest: CheckpointManifest } | null> {
     const row = await this.db.get<{ id: string; at: string; sandbox_id: string | null; manifest: string }>(
-      "SELECT id, at, sandbox_id, manifest FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, id DESC LIMIT 1", sessionId,
+      "SELECT id, at, sandbox_id, manifest FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, rowid DESC LIMIT 1", sessionId,
     );
     return row ? { id: row.id, at: row.at, sandboxId: row.sandbox_id, manifest: JSON.parse(row.manifest) as CheckpointManifest } : null;
   }
@@ -2162,7 +2162,7 @@ export class SessionStore {
   /** The checkpoints of a session, the newest first. */
   async checkpoints(sessionId: string): Promise<CheckpointSummary[]> {
     const rows = await this.db.all<{ id: string; at: string; bridge_seq: number; sandbox_id: string | null; manifest: string }>(
-      "SELECT id, at, bridge_seq, sandbox_id, manifest FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, id DESC", sessionId,
+      "SELECT id, at, bridge_seq, sandbox_id, manifest FROM session_checkpoints WHERE session_id = ? ORDER BY at DESC, rowid DESC", sessionId,
     );
     return rows.map((row) => {
       const manifest = JSON.parse(row.manifest) as CheckpointManifest;

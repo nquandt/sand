@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Two checkpoints of a session in the same millisecond: the last one saved is now the latest (the sort used the random checkpoint ID as the tie break, so a restore could take the older one, and the prune could remove the newest). The tie break is the insert order. This also fixes a flaky checkpoint test.
+
 ## 0.43.0
 
 - Upgrade: [docs/upgrades/0.43.0.md](docs/upgrades/0.43.0.md).
