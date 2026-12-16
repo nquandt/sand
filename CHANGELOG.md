@@ -5,6 +5,9 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+## 0.44.0
+
+- Upgrade: [docs/upgrades/0.44.0.md](docs/upgrades/0.44.0.md).
 - Web: on a phone, a message with a long link or inline code in a list made the transcript wider than the screen (a side scroll, the left edge cut off). Long words now wrap in all Markdown text; code blocks and tables still scroll in their own box.
 - Two checkpoints of a session in the same millisecond: the last one saved is now the latest (the sort used the random checkpoint ID as the tie break, so a restore could take the older one, and the prune could remove the newest). The tie break is the insert order. This also fixes a flaky checkpoint test.
 - Fix (release programs): the `sand` programs of 0.43.0 for macOS and Linux wrote `~/.omp/agent/models.yml` with no `modelOverrides`, so OMP used the context windows of its own catalog (for example 400000 in place of 272000 for `github-copilot/gpt-6-luna`). The model catalog of the program did not load: `pi-natives` 19.x reads the embedded native addon as one `file` with a hash, and the release build (`scripts/embed-native.ts`) still wrote the 18.x form `files: [...]`. The loader then extracted nothing and failed with `Failed to load pi_natives native addon`. The build now writes the 19.x form and takes the `pi-natives` version that `pi-ai` pins. A source checkout (`bun src/cli/main.ts`) and the control plane were not affected. The new test `test/embed-native.test.ts` gives the embedded value to the loader of the installed `pi-natives`, and the workflow `cli models gate` runs each program on its own platform and checks `models.yml`.
