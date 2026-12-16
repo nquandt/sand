@@ -101,6 +101,10 @@ Slices 1 and 2:
   (`process.env.SAND_BRIDGE_VERSION`), and writes `bridge` (file, SHA-256, size, `minImage`) in `manifest.json`.
   `BRIDGE_MIN_IMAGE` (`src/contract/release.ts`) is 17: the first recipe with the new start script.
 - `GET /bridge/v1/program` and `GET /bridge/v1/program/file` (sandbox token only).
+- 0.43.0: the bridge is also a JavaScript bundle, `sand-bridge.js` (about 0.1 MB, `bridge.bundle` in `manifest.json`,
+  `GET /bridge/v1/program/bundle`). `sand-bridge-start` of recipe 47 prefers it and runs it on the Bun of the image
+  (`BRIDGE_BUNDLE_MIN_IMAGE` 45: the first recipe with Bun 1.4.5). The compiled bridge (about 100 MB) stays for older
+  images and as the fallback. `SAND_BRIDGE_COMPILED=1` always uses the compiled bridge.
 - `sand-bridge-start` (recipe 17): download, SHA-256 check, cache in `/state/sand/programs/<version>` (else
   `~/.sand/programs`), the three newest versions stay. Each failure starts the bridge of the image.
   `SAND_BRIDGE_FROM_IMAGE=1` always uses the bridge of the image.

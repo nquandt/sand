@@ -11,10 +11,20 @@
  * (its models.yml points to the gateway of a control plane with a login). The test then keeps that models.yml,
  * changes only the token file of the bridge to the local control plane, does not remove the container, and expects
  * turn.completed. SAND_BRIDGE_DOCKER_MODEL gives the --model of omp, and SAND_BRIDGE_DOCKER_PROMPT the prompt (both optional).
+ *
+ * SAND_BRIDGE_DOCKER_BUNDLE=1 (an image of recipe 46 or later): the control plane has a release with the real bridge
+ * bundle (as scripts/build-release.ts makes it). The test expects that sand-bridge-start downloads it and runs it on
+ * the Bun of the image, and that a second call finds that bridge ("running").
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ompModels } from "../src/client/gateway.ts";
+import { BRIDGE_BUNDLE_FILE, BRIDGE_BUNDLE_MIN_IMAGE, BRIDGE_FILE, BRIDGE_MIN_IMAGE, type ReleaseManifest } from "../src/contract/release.ts";
+import { DirReleases } from "../src/control/release.ts";
+import { VERSION } from "../src/version.ts";
 import { EntraVerifier } from "../src/control/identity.ts";
 import { AesSealer } from "../src/control/seal.ts";
 import { ControlPlane, hashToken } from "../src/control/service.ts";
@@ -29,6 +39,33 @@ const TENANT = "11111111-1111-1111-1111-111111111111";
 const CLIENT = "22222222-2222-2222-2222-222222222222";
 const ALICE = "aaaaaaaa-0000-0000-0000-000000000001";
 const SANDBOX = "sbx-bridge-docker";
+const BUNDLE = process.env.SAND_BRIDGE_DOCKER_BUNDLE === "1";
+
+/** A release folder with the real bridge bundle of this version. The compiled bridge is a stub: it is not used. */
+async function bundleRelease(root: string): Promise<DirReleases> {
+  const built = await Bun.build({
+    entrypoints: [join(import.meta.dir, "..", "src", "bridge", "main.ts")],
+    target: "bun",
+    minify: true,
+    define: { "process.env.SAND_BRIDGE_VERSION": JSON.stringify(VERSION) },
+  });
+  expect(built.success).toBe(true);
+  const bundle = new Uint8Array(await built.outputs[0]!.arrayBuffer());
+  const sha = (data: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  const folder = join(root, VERSION);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, BRIDGE_BUNDLE_FILE), bundle);
+  writeFileSync(join(folder, BRIDGE_FILE), "stub");
+  const manifest: ReleaseManifest = {
+    schema: 1, version: VERSION, commit: null, builtAt: new Date().toISOString(), targets: {},
+    bridge: {
+      file: BRIDGE_FILE, sha256: sha("stub"), size: 4, minImage: BRIDGE_MIN_IMAGE,
+      bundle: { file: BRIDGE_BUNDLE_FILE, sha256: sha(bundle), size: bundle.length, minImage: BRIDGE_BUNDLE_MIN_IMAGE },
+    },
+  };
+  writeFileSync(join(folder, "manifest.json"), JSON.stringify(manifest));
+  return new DirReleases(root);
+}
 
 async function run(...argv: string[]): Promise<{ code: number; out: string; err: string }> {
   const child = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
@@ -49,6 +86,7 @@ describe.skipIf(!IMAGE && !REUSE)("sand-bridge in a docker sandbox", () => {
   let sessions: SessionStore;
   let user: string;
   let container = "";
+  let releaseRoot = "";
 
   const call = async (method: string, path: string, body?: unknown) => {
     const response = await fetch(`http://127.0.0.1:${server.port}${path}`, {
@@ -73,7 +111,11 @@ describe.skipIf(!IMAGE && !REUSE)("sand-bridge in a docker sandbox", () => {
       .sign(privateKey);
     const store = new SqliteStore();
     sessions = await sqliteSessionStore();
-    const service = new ControlPlane({ store, sessions, allowedUsers: new Set([ALICE]), verifier, sealer: await AesSealer.fromBase64(AesSealer.newKey()), providers: [] });
+    if (BUNDLE) releaseRoot = mkdtempSync(join(tmpdir(), "sand-bridge-bundle-"));
+    const service = new ControlPlane({
+      store, sessions, allowedUsers: new Set([ALICE]), verifier, sealer: await AesSealer.fromBase64(AesSealer.newKey()), providers: [],
+      ...(BUNDLE ? { releases: await bundleRelease(releaseRoot) } : {}),
+    });
     server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: (request) => service.fetch(request) });
     await store.upsertUser({ id: ALICE, tenant: TENANT, login: "alice@test" });
     await store.putSandbox({
@@ -107,6 +149,7 @@ describe.skipIf(!IMAGE && !REUSE)("sand-bridge in a docker sandbox", () => {
     }
     if (container && !REUSE) await run("docker", "rm", "-f", container);
     server?.stop(true);
+    if (releaseRoot) rmSync(releaseRoot, { recursive: true, force: true });
   });
 
   test("the bridge connects from the container, runs the real omp, and a turn ends", async () => {
@@ -120,6 +163,13 @@ describe.skipIf(!IMAGE && !REUSE)("sand-bridge in a docker sandbox", () => {
     expect((await run("docker", "exec", container, "sand-bridge-start", id, "omp", "-")).out).toMatch(/^(running|starting)$/);
 
     await until(async () => (await call("GET", `/v1/sessions/${id}`)).body.bridge === true, "the bridge connects", 60_000);
+    if (BUNDLE) {
+      // The bundle of the release runs on the Bun of the image, and a second call finds it.
+      const processes = await run("docker", "exec", container, "pgrep", "-af", `sand-bridge.js --session ${id}`);
+      expect(processes.out.split("\n")).toHaveLength(1);
+      expect(processes.out).toMatch(new RegExp(`^\\d+ bun \\S+/bridgejs-${VERSION.replaceAll(".", "\\.")}/sand-bridge\\.js --session ${id} `));
+      expect((await run("docker", "exec", container, "sand-bridge-start", id, "omp", "-")).out).toBe("running");
+    }
     // The real omp gives its native session after `ready`.
     await until(async () => (await call("GET", `/v1/sessions/${id}`)).body.session.native !== null, "the native session", 60_000);
     const snapshot = (await call("GET", `/v1/sessions/${id}`)).body;

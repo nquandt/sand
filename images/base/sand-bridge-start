@@ -19,7 +19,8 @@ if [[ ! "$session" =~ ^[A-Za-z0-9_-]{1,100}$ ]]; then
 fi
 state="/state/sand/bridge/$session"
 mkdir -p "$state"
-bridge_runs() { pgrep -u "$(id -u)" -f -- "sand-bridge --session $session( |\$)" >/dev/null; }
+# The compiled bridge ("sand-bridge --session") or the bundle ("bun .../sand-bridge.js --session").
+bridge_runs() { pgrep -u "$(id -u)" -f -- "sand-bridge(\.js)? --session $session( |\$)" >/dev/null; }
 background="${SAND_BRIDGE_START_BACKGROUND:-}"
 if [ "$background" != "1" ]; then
   if bridge_runs; then
@@ -107,11 +108,26 @@ bridge_usable() {
   [[ "$image" =~ ^[0-9]+$ ]] && [ "$image" -ge "$min" ]
 }
 bridge_args() { jq -r '.version // empty' <<<"$release_info"; jq -r '.sha256 // empty' <<<"$release_info"; }
+# bundle_usable: the release has the bridge as a JavaScript bundle (0.43.0), the image is new enough for it, and the
+# image has Bun. The bundle is about 0.1 MB; the compiled bridge has its own Bun (about 100 MB).
+bundle_usable() {
+  local min image
+  [ "${SAND_BRIDGE_COMPILED:-}" = "1" ] && return 1
+  command -v bun >/dev/null 2>&1 || return 1
+  min="$(jq -r '.bundle.minImage // empty' <<<"$release_info")"
+  [[ "$min" =~ ^[0-9]{1,6}$ ]] || return 1
+  image="$(cat /etc/sand-image 2>/dev/null || echo 0)"
+  [[ "$image" =~ ^[0-9]+$ ]] && [ "$image" -ge "$min" ]
+}
+bundle_args() { jq -r '.version // empty' <<<"$release_info"; jq -r '.bundle.sha256 // empty' <<<"$release_info"; }
 omp_args() { jq -r '.omp.version // empty' <<<"$release_info"; jq -r '.omp.sha256 // empty' <<<"$release_info"; }
 # need_download: 0 when a program of the release is not here yet (a usable bridge, or an OMP of the release).
 need_download() {
   local v
-  if bridge_usable; then
+  if bundle_usable; then
+    mapfile -t v < <(bundle_args)
+    have_program bridgejs "${v[0]:-}" "${v[1]:-}" sand-bridge.js no-image-program >/dev/null || return 0
+  elif bridge_usable; then
     mapfile -t v < <(bridge_args)
     have_program bridge "${v[0]:-}" "${v[1]:-}" sand-bridge sand-bridge >/dev/null || return 0
   fi
@@ -121,6 +137,11 @@ need_download() {
 }
 release_bridge() {
   local v
+  if bundle_usable; then
+    mapfile -t v < <(bundle_args)
+    have_program bridgejs "${v[0]:-}" "${v[1]:-}" sand-bridge.js no-image-program && return 0
+    fetch_program bridgejs "${v[0]:-}" "${v[1]:-}" /bridge/v1/program/bundle sand-bridge.js && return 0
+  fi
   bridge_usable || return 1
   mapfile -t v < <(bridge_args)
   have_program bridge "${v[0]:-}" "${v[1]:-}" sand-bridge sand-bridge && return 0
@@ -160,7 +181,10 @@ if [ "$folder" != "-" ]; then cd "$folder"; fi
 # process group, and the bridge can get it before setsid and nohup take effect. Thus ignore SIGHUP first.
 trap '' HUP
 # 9>&-: the bridge and its harness must not keep the start lock.
-setsid nohup "$bridge_program" --session "$session" --harness "$harness" --cwd "$PWD" -- "$@" >>"$state/bridge.log" 2>&1 </dev/null 9>&- &
+bridge_command=("$bridge_program")
+# The bundle runs on the Bun of the image.
+case "$bridge_program" in *.js) bridge_command=(bun "$bridge_program") ;; esac
+setsid nohup "${bridge_command[@]}" --session "$session" --harness "$harness" --cwd "$PWD" -- "$@" >>"$state/bridge.log" 2>&1 </dev/null 9>&- &
 bridge=$!
 # A bridge that stops at once (for example no token) must not give "started".
 sleep 1

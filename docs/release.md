@@ -32,6 +32,7 @@ An engineer makes no token and selects no version.
 | `sand-darwin-x64`, `sand-darwin-arm64` | macOS |
 | `sand-windows-x64.exe` | Windows |
 | `sand-bridge-linux-x64` | The chat bridge for sandboxes (in `manifest.json` as `bridge`, with `minImage`). `--no-bridge` skips it. |
+| `sand-bridge.js` | The same bridge as a JavaScript bundle for the Bun of the image (in `manifest.json` as `bridge.bundle`, with `minImage`). `--no-bridge` skips it. |
 | `manifest.json` | The version, the commit, and the SHA-256 and the size of each program |
 
 The build is a cross build: one computer makes all five programs. It does not need Docker. If target-native packages are missing, the script installs the lockfile's optional platform packages with `bun install --frozen-lockfile --os '*' --cpu '*'`.
@@ -59,8 +60,9 @@ The storage account is the one of the store (SQLite with Litestream).
 | `GET /v1/version` | No | The version of the service, its API version, and what it needs from the other products (`requires`, README "Compatibility"). |
 | `GET /v1/release` | Entra | The manifest of the version of the service. |
 | `GET /v1/release/<target>` | Entra, or a ticket | The program for one target. The header `x-sand-sha256` has its SHA-256. |
-| `GET /bridge/v1/program` | Sandbox token | The chat bridge of the release: `version`, `sha256`, `size`, `minImage`, and `omp` (`version`, `sha256`, `size`) when the tool store has the pinned OMP. 404: the release has neither. |
+| `GET /bridge/v1/program` | Sandbox token | The chat bridge of the release: `version`, `sha256`, `size`, `minImage`, `bundle` (`sha256`, `size`, `minImage`) when the release has it, and `omp` (`version`, `sha256`, `size`) when the tool store has the pinned OMP. 404: the release has neither. |
 | `GET /bridge/v1/program/file` | Sandbox token | The bytes of the bridge. `sand-bridge-start` downloads it (docs/sandbox-updates-and-names.md, part 1). |
+| `GET /bridge/v1/program/bundle` | Sandbox token | The bytes of the bridge bundle (`sand-bridge.js`). `sand-bridge-start` of recipe 47 downloads it in place of the compiled bridge. |
 | `GET /bridge/v1/omp/file` | Sandbox token | The bytes of the pinned OMP from the tool store. `sand-bridge-start` downloads it through `/bridge/*`, which the egress proxy always passes. |
 | `POST /v1/release/<target>/ticket` | Entra | A download ticket for that program. It is good for 10 minutes. |
 | `GET /v1/setup` | No | The `control` and `entra` values for the `config.json` of a new CLI. They are public IDs. |
