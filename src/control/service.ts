@@ -1064,9 +1064,10 @@ export class ControlPlane {
    * "GET /bridge/v1/program/file": its bytes. Only a sandbox token: `sand-bridge-start` downloads the bridge at each
    * start and falls back to the bridge of its image (docs/sandbox-updates-and-names.md, part 1).
    * The answer also has `omp` (version, SHA-256, size) when the tool store has the pinned OMP (`OMP_RELEASE`);
-   * "GET /bridge/v1/omp/file" gives it.
+   * "GET /bridge/v1/omp/file" gives it. `bundle` (sha256, size, minImage): the same bridge as a JavaScript bundle for
+   * the Bun of the image; "GET /bridge/v1/program/bundle" gives it (0.43.0, additive).
    */
-  private async bridgeProgram(request: Request, what: "info" | "bridge" | "omp" | null): Promise<Response> {
+  private async bridgeProgram(request: Request, what: "info" | "bridge" | "bundle" | "omp" | null): Promise<Response> {
     if (!what) throw new HttpError(404, "not_found", "no such path");
     const caller = await this.authenticate(request);
     if (caller.kind !== "sandbox") throw new HttpError(403, "forbidden", "only a sandbox can use this path");
@@ -1076,12 +1077,13 @@ export class ControlPlane {
       if (!bridge && !omp) throw new HttpError(404, "not_found", `this control plane has no bridge of sand ${VERSION}`);
       return json({
         ...(bridge ? { version: VERSION, sha256: bridge.sha256, size: bridge.size, minImage: bridge.minImage } : {}),
+        ...(bridge?.bundle ? { bundle: { sha256: bridge.bundle.sha256, size: bridge.bundle.size, minImage: bridge.bundle.minImage } } : {}),
         ...(omp ? { omp: { version: omp.version, sha256: omp.sha256, size: omp.size } } : {}),
       });
     }
-    const program = what === "bridge" ? bridge : omp;
-    if (!program) throw new HttpError(404, "not_found", `this control plane has no ${what === "bridge" ? "bridge" : "OMP"} of sand ${VERSION}`);
-    const body = what === "bridge" ? await this.releases!.open(VERSION, program.file) : await this.releases!.open(toolPath("omp", OMP_RELEASE.version), OMP_FILE);
+    const program = what === "bridge" ? bridge : what === "bundle" ? bridge?.bundle : omp;
+    if (!program) throw new HttpError(404, "not_found", `this control plane has no ${what === "omp" ? "OMP" : `bridge ${what === "bundle" ? "bundle " : ""}`}of sand ${VERSION}`);
+    const body = what === "omp" ? await this.releases!.open(toolPath("omp", OMP_RELEASE.version), OMP_FILE) : await this.releases!.open(VERSION, program.file);
     if (!body) throw new HttpError(404, "not_found", `the release store has no ${program.file}`);
     return new Response(body.body, {
       headers: { "content-type": "application/octet-stream", "content-length": String(program.size), "x-sand-sha256": program.sha256 },
@@ -1169,7 +1171,7 @@ export class ControlPlane {
     if (parts[0] === "azure") return this.forwardRequest(request, url);
     if (parts[0] === "feeds") return this.feedForward(request, url);
     if (parts[0] === "bridge" && parts[1] === "v1" && parts[2] === "program" && method === "GET") {
-      const what = parts.length === 3 ? "info" : parts.length === 4 && parts[3] === "file" ? "bridge" : null;
+      const what = parts.length === 3 ? "info" : parts.length === 4 && parts[3] === "file" ? "bridge" : parts.length === 4 && parts[3] === "bundle" ? "bundle" : null;
       return this.bridgeProgram(request, what);
     }
     if (parts[0] === "bridge" && parts[1] === "v1" && parts[2] === "omp" && method === "GET") {

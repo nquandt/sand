@@ -66,6 +66,12 @@ export function ompReleaseUrl(version: string): string {
 /** The bridge of a release. It works on each image recipe from `minImage`. */
 export interface BridgeProgram extends ReleaseProgram {
   minImage: number;
+  /**
+   * The same bridge as a JavaScript bundle (`sand-bridge.js`, about 0.1 MB) for the Bun of the image, from recipe
+   * `minImage` (BRIDGE_BUNDLE_MIN_IMAGE). The compiled program has its own Bun (about 100 MB): a sandbox downloads
+   * the bundle when its image can run it. Not there: an older release.
+   */
+  bundle?: ReleaseProgram & { minImage: number };
 }
 
 /** The file name of the bridge in a release folder. */
@@ -76,6 +82,12 @@ export const BRIDGE_FILE = "sand-bridge-linux-x64";
  * (sand-workdir, /etc/sand-image, /state/sand). Increase it when the bridge needs a newer image.
  */
 export const BRIDGE_MIN_IMAGE = 17;
+
+/** The file name of the bridge bundle in a release folder. */
+export const BRIDGE_BUNDLE_FILE = "sand-bridge.js";
+
+/** The oldest image recipe whose Bun (/usr/local/bin/bun) is 1.4.5, the Bun of the release build. */
+export const BRIDGE_BUNDLE_MIN_IMAGE = 45;
 
 export function isReleaseTarget(text: string): text is ReleaseTarget {
   return (RELEASE_TARGETS as readonly string[]).includes(text);

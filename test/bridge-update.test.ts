@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { Item } from "../src/contract/session.ts";
-import { BRIDGE_FILE, OMP_FILE, OMP_RELEASE, toolPath, type ReleaseManifest } from "../src/contract/release.ts";
+import { BRIDGE_BUNDLE_FILE, BRIDGE_FILE, OMP_FILE, OMP_RELEASE, toolPath, type ReleaseManifest } from "../src/contract/release.ts";
 import { EntraVerifier } from "../src/control/identity.ts";
 import { DirReleases } from "../src/control/release.ts";
 import { AesSealer } from "../src/control/seal.ts";
@@ -53,11 +53,15 @@ function writeBridgeRelease(): void {
   const releases = join(root, "releases");
   const manifest: ReleaseManifest = {
     schema: 1, version: VERSION, commit: null, builtAt: "2026-12-07T00:00:00Z", targets: {},
-    bridge: { file: BRIDGE_FILE, sha256: new Bun.CryptoHasher("sha256").update("bridge").digest("hex"), size: 6, minImage: 17 },
+    bridge: {
+      file: BRIDGE_FILE, sha256: new Bun.CryptoHasher("sha256").update("bridge").digest("hex"), size: 6, minImage: 17,
+      bundle: { file: BRIDGE_BUNDLE_FILE, sha256: new Bun.CryptoHasher("sha256").update("bundle!").digest("hex"), size: 7, minImage: 46 },
+    },
   };
   mkdirSync(join(releases, VERSION), { recursive: true });
   writeFileSync(join(releases, VERSION, "manifest.json"), JSON.stringify(manifest));
   writeFileSync(join(releases, VERSION, BRIDGE_FILE), "bridge");
+  writeFileSync(join(releases, VERSION, BRIDGE_BUNDLE_FILE), "bundle!");
 }
 
 /** The pinned OMP in the tool store (the deploy uploads it one time). */
@@ -131,6 +135,12 @@ test("the program route gives the bridge of the release only to a sandbox", asyn
   const file = await service.fetch(new Request("http://control.test/bridge/v1/program/file", { headers: { authorization: `Bearer ${token}` } }));
   expect(await file.text()).toBe("bridge");
   expect(file.headers.get("x-sand-sha256")).toBe(info.body.sha256);
+  // The bundle for the Bun of the image (0.43.0).
+  expect(info.body.bundle).toEqual({ sha256: new Bun.CryptoHasher("sha256").update("bundle!").digest("hex"), size: 7, minImage: 46 });
+  const bundle = await service.fetch(new Request("http://control.test/bridge/v1/program/bundle", { headers: { authorization: `Bearer ${token}` } }));
+  expect(await bundle.text()).toBe("bundle!");
+  expect(bundle.headers.get("x-sand-sha256")).toBe(info.body.bundle.sha256);
+  expect((await call("GET", "/bridge/v1/program/bundle", alice)).status).toBe(403);
   expect((await call("GET", "/bridge/v1/program", alice)).status).toBe(403);
   expect((await call("GET", "/bridge/v1/program/other", token)).status).toBe(404);
   // OMP from the tool store (slice 6): not there, no `omp`.

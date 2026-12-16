@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  BRIDGE_BUNDLE_FILE,
+  BRIDGE_BUNDLE_MIN_IMAGE,
   BRIDGE_FILE,
   BRIDGE_MIN_IMAGE,
   MANIFEST_FILE,
@@ -89,6 +91,19 @@ if (!values["no-bridge"]) {
   const size = statSync(path).size;
   manifest.bridge = { file: BRIDGE_FILE, sha256: await sha256(path), size, minImage: BRIDGE_MIN_IMAGE };
   console.log(`${BRIDGE_FILE}  ${(size / 1_000_000).toFixed(0)} MB  ${manifest.bridge.sha256}  (image ${BRIDGE_MIN_IMAGE} or newer)`);
+  // The same bridge for the Bun of the image: a download of about 0.1 MB in place of about 100 MB.
+  const bundle = await Bun.build({
+    entrypoints: [join(root, "src", "bridge", "main.ts")],
+    target: "bun",
+    minify: true,
+    define: { "process.env.SAND_BRIDGE_VERSION": JSON.stringify(VERSION) },
+  });
+  if (!bundle.success || bundle.outputs.length !== 1) throw new AggregateError(bundle.logs, "release build failed for the bridge bundle");
+  const bundlePath = join(out, BRIDGE_BUNDLE_FILE);
+  await Bun.write(bundlePath, bundle.outputs[0]!);
+  const bundleSize = statSync(bundlePath).size;
+  manifest.bridge.bundle = { file: BRIDGE_BUNDLE_FILE, sha256: await sha256(bundlePath), size: bundleSize, minImage: BRIDGE_BUNDLE_MIN_IMAGE };
+  console.log(`${BRIDGE_BUNDLE_FILE}  ${(bundleSize / 1000).toFixed(0)} kB  ${manifest.bridge.bundle.sha256}  (image ${BRIDGE_BUNDLE_MIN_IMAGE} or newer)`);
 }
 
 await Bun.write(join(out, MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
