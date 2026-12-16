@@ -1,6 +1,6 @@
 ---
 version: unreleased
-from: 0.43.0
+from: 0.44.0
 deploy: same-flags
 image-recipe: 47
 database: none
@@ -28,4 +28,4 @@ Nothing.
 
 ## Rollback
 
-A deploy of 0.43.0 is possible.
+A deploy of 0.44.0 is possible.
