@@ -30,8 +30,11 @@ jobs:
           skopeo --version
           repo="ghcr.io/${OWNER,,}/sand-test-images"
           # copy <source by digest> <tag>: copy, then compare the digest of the copy with the pin.
+          # skopeo takes no reference with both a tag and a digest: the tag is only for people, the digest is the pin.
           copy() {
-            skopeo copy --all --preserve-digests --retry-times 0 --dest-creds "${ACTOR}:${TOKEN}" "docker://$1" "docker://$repo:$2"
+            src="${1%@*}"
+            case "${src##*/}" in *:*) src="${src%:*}" ;; esac
+            skopeo copy --all --preserve-digests --retry-times 0 --dest-creds "${ACTOR}:${TOKEN}" "docker://$src@${1##*@}" "docker://$repo:$2"
             got="sha256:$(skopeo inspect --raw --creds "${ACTOR}:${TOKEN}" "docker://$repo:$2" | sha256sum | cut -d' ' -f1)"
             [ "$got" = "${1##*@}" ] || { echo "::error::$2 has the digest $got, not ${1##*@}"; exit 1; }
             echo "$repo:$2@$got"
