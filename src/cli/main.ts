@@ -2574,7 +2574,9 @@ function printRows(rows: string[][]): void {
   }
 }
 
-if (import.meta.main) {
+// In a built program this file is always the entry. Bun 1.4.5 gives import.meta.main = false in a Windows program
+// that Bun.build({ compile }) makes (scripts/build-release.ts), and the program then did nothing and ended with 0.
+if (import.meta.main || isBuilt()) {
   process.exit(await runCli(process.argv.slice(2)));
 }
 
