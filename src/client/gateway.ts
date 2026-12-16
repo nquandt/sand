@@ -181,9 +181,13 @@ export function gatewayUrl(controlUrl: string): string {
 }
 
 /**
- * The catalog models of a provider whose context window is larger than `max`, with the new values. omp uses a
- * `modelOverrides` entry (key: the model id without the provider) in place of the catalog value. Then its
- * compaction and the context usage that it reports (the meter of the web app) use the smaller window.
+ * Each catalog model of a provider, with a context window of `max` or less. omp uses a `modelOverrides` entry (key:
+ * the model id without the provider) in place of its own catalog value. Then its compaction and the context usage that
+ * it reports (the meter of the web app) use the smaller window.
+ *
+ * Each model gets an entry, also when the catalog of Sand gives a window below `max`: the OMP of the sandbox has its
+ * own catalog, of another version, and it can give a larger window for the same model (github-copilot/gpt-6-luna:
+ * 272,000 here, 1,050,000 in OMP 18.22.2). The entry makes the window of the sandbox the smaller of the two values.
  */
 export interface ContextOverride {
   id: string;
@@ -202,7 +206,6 @@ export async function contextOverrides(provider: string, max: number | null): Pr
     return [];
   }
   return models
-    .filter((model) => (model.contextWindow ?? 0) > max || (model.maxContextWindow ?? 0) > max)
     .map((model) => ({ id: model.id, contextWindow: Math.min(model.contextWindow ?? max, max), maxContextWindow: max }))
     .sort((a, b) => a.id.localeCompare(b.id));
 }
