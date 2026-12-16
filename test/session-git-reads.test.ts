@@ -371,12 +371,12 @@ describe("the web list", () => {
       statusVersion: 1, attention: "none", currentSandboxId: "sbx", backend: "docker", capabilities: [], lastSeq: 0, lastReadSeq: 0,
       createdAt: "2026-12-08T10:00:00Z", updatedAt: "2026-12-08T10:00:00Z", archivedAt: null, ...over,
     } as WireSession);
-    // A used key groups the session; the owner's key comes first.
+    // A used key groups the session; the owner's key comes first. The same time: the groups sort by the repository name.
     const { groups } = groupSessions([
       toSummary(wire({ id: "used", usedRepos: ["acme/b"], reportedRepos: ["agent/c"] })),
       toSummary(wire({ id: "owned", repos: ["mine/a"], usedRepos: ["acme/b"] })),
       toSummary(wire({ id: "none" })),
     ], "repo");
-    expect(groups.map((g) => [g.key, g.sessions.map((s) => s.id)])).toEqual([["acme/b", ["used"]], ["mine/a", ["owned"]], [NO_REPO, ["none"]]]);
+    expect(groups.map((g) => [g.key, g.sessions.map((s) => s.id)])).toEqual([["mine/a", ["owned"]], ["acme/b", ["used"]], [NO_REPO, ["none"]]]);
   });
 });
