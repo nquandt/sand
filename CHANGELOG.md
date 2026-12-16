@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Docker backend: a command that passes its time limit names its container and program in the error (for example `docker exec <proxy> cat`), so that a slow exec under load can be traced.
+
 ## 0.41.1
 
 - Upgrade: [docs/upgrades/0.41.1.md](docs/upgrades/0.41.1.md).

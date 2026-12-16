@@ -1187,7 +1187,7 @@ export class DockerBackend implements Backend {
     if (signal?.aborted) {
       throw new SandError(
         "backend",
-        `docker ${args[0]} did not complete in ${timeoutMs} ms; check that the Docker engine runs and answers ("docker info")`,
+        `${dockerCommandLabel(args)} did not complete in ${timeoutMs} ms; check that the Docker engine runs and answers ("docker info")`,
       );
     }
     return { exitCode, stdout: new Uint8Array(stdout), stderr: new Uint8Array(stderr) };
@@ -1239,4 +1239,22 @@ export function brokerOf(labels: Record<string, string>): BrokerSettings | null 
   } catch {
     return null;
   }
+}
+
+/**
+ * The name of a Docker command in an error: the subcommand, and for an exec also its container and the program that
+ * it runs (no further arguments, and never the standard input, which can hold a token).
+ */
+export function dockerCommandLabel(args: readonly string[]): string {
+  if (args[0] !== "exec") return `docker ${args[0] ?? ""}`.trimEnd();
+  const rest = args.slice(1);
+  let index = 0;
+  while (index < rest.length && rest[index]!.startsWith("-")) {
+    // The exec options that take a value (docker exec --help): skip the value too.
+    if (/^(--env|-e|--user|-u|--workdir|-w|--env-file|--detach-keys)$/.test(rest[index]!)) index += 1;
+    index += 1;
+  }
+  const container = rest[index];
+  const program = rest[index + 1];
+  return ["docker exec", container, program].filter(Boolean).join(" ");
 }
