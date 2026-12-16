@@ -151,6 +151,39 @@ export function receivePackCommands(body: Uint8Array): { updates: RefUpdate[]; c
   return updates.length > 0 ? { updates, capabilities } : null;
 }
 
+/**
+ * The probe of Git before a large push: a POST to git-receive-pack with only a flush packet. Git sends it before a
+ * request body larger than http.postBuffer (1 MiB), which goes in chunks. The probe changes no ref.
+ */
+export function isPushProbe(body: Uint8Array): boolean {
+  return body.length === 4 && PKT_TEXT.decode(body) === "0000";
+}
+
+/** The headers of a Git host answer that identify the request at the Git host (Azure DevOps, GitHub, Azure Front Door). */
+const UPSTREAM_ID_HEADERS = ["activityid", "x-vss-e2eid", "x-tfs-session", "x-github-request-id", "x-ms-request-id", "x-msedge-ref"];
+
+/**
+ * The facts of a refusal of the Git host that can go into an audit record: the status, the request IDs of the host, and
+ * the error code of Azure DevOps (TF... or VS..., from x-tfs-serviceerror). Never the body, never the text of the error.
+ */
+export function upstreamFacts(status: number, headers: Headers): { status: number; code?: string; ids: Record<string, string> } {
+  const ids: Record<string, string> = {};
+  for (const name of UPSTREAM_ID_HEADERS) {
+    const value = headers.get(name);
+    if (value && /^[\w.:\-=/ +]{1,200}$/.test(value)) ids[name] = value;
+  }
+  const code = /\b(TF\d{5,6}|VS\d{5,6})\b/.exec(decodeURIComponentSafe(headers.get("x-tfs-serviceerror") ?? ""))?.[1];
+  return { status, ...(code ? { code } : {}), ids };
+}
+
+function decodeURIComponentSafe(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
 /** The branch of HEAD, and whether the repository has no refs, from an upload-pack advertisement (protocol version 0). */
 export function advertisedHead(advertisement: Uint8Array): { head: string | null; empty: boolean } {
   const text = PKT_TEXT.decode(advertisement);

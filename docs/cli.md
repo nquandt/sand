@@ -115,6 +115,11 @@ Usage:
   sand deny <request ID>                   Refuse it (the sandbox cannot ask again for 24 h).
   sand grants [<sandbox>] [--json]         Show the live Git grants of your sandboxes.
   sand revoke <grant ID>                   End a Git grant at the next Git request.
+  sand git-failures [<request ID> | <sandbox ID>] [--all] [--json]
+                                           Show the failed Git requests of your sandboxes: the
+                                           stage, the reason, the refresh of the login and the
+                                           answer of the Git host. The request ID (git_...) is in
+                                           the message to Git. --all: of all users (an admin).
   sand services [list] [--json]            List configured service grants.
   sand services grant <name|appId>         Let an app-only service act for you.
   sand services revoke <name|appId>        Stop a service acting for you at once.

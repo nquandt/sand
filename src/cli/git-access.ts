@@ -1,4 +1,4 @@
-import type { GitAccessRequestView, GitGrantView } from "../contract/repo-spec.ts";
+import type { GitAccessRequestView, GitFailureView, GitGrantView } from "../contract/repo-spec.ts";
 import { SandError } from "../contract/types.ts";
 
 /**
@@ -6,7 +6,7 @@ import { SandError } from "../contract/types.ts";
  * `sand approve <id>`, `sand deny <id>`, `sand grants [<sandbox>]`, `sand revoke <grant id>`.
  */
 
-export const GIT_ACCESS_COMMANDS = ["approvals", "approve", "deny", "grants", "revoke"] as const;
+export const GIT_ACCESS_COMMANDS = ["approvals", "approve", "deny", "grants", "revoke", "git-failures"] as const;
 export type GitAccessCommand = (typeof GIT_ACCESS_COMMANDS)[number];
 
 export function isGitAccessCommand(command: string | undefined): command is GitAccessCommand {
@@ -19,6 +19,7 @@ export interface GitAccessClient {
   decideGitAccess(id: string, decision: "approve" | "deny"): Promise<{ request: GitAccessRequestView; grant: GitGrantView | null }>;
   gitGrants(sandbox?: string): Promise<GitGrantView[]>;
   revokeGitGrant(id: string): Promise<GitGrantView>;
+  gitFailures(filter: { request?: string; sandbox?: string; all?: boolean }): Promise<GitFailureView[]>;
 }
 
 /** A parsed command line. */
@@ -27,7 +28,8 @@ export type GitAccessAction =
   | { action: "approve"; id: string }
   | { action: "deny"; id: string }
   | { action: "grants"; sandbox?: string }
-  | { action: "revoke"; id: string };
+  | { action: "revoke"; id: string }
+  | { action: "failures"; request?: string; sandbox?: string; all: boolean };
 
 const REQUEST_ID = /^acc_[0-9a-f]{24}$/;
 const GRANT_ID = /^grt_[0-9a-f]{24}$/;
@@ -54,6 +56,13 @@ export function parseGitAccess(command: GitAccessCommand, args: string[], option
         throw new SandError("invalid", 'use "sand revoke <grant ID>"; the ID is grt_ and 24 hexadecimal characters (see "sand grants")');
       }
       return { action: "revoke", id: args[0]! };
+    case "git-failures": {
+      if (args.length > 1) throw new SandError("invalid", 'use "sand git-failures [<request ID> | <sandbox ID>] [--all]"');
+      const arg = args[0];
+      const all = options.all === true;
+      if (!arg) return { action: "failures", all };
+      return /^git_[0-9a-f]{32}$/.test(arg) ? { action: "failures", request: arg, all } : { action: "failures", sandbox: arg, all };
+    }
   }
 }
 
@@ -68,6 +77,14 @@ export async function gitAccessCommand(
   const parsed = parseGitAccess(command, args, options);
   const now = options.now ?? Date.now();
   switch (parsed.action) {
+    case "failures": {
+      const failures = await client.gitFailures({
+        ...(parsed.request ? { request: parsed.request } : {}), ...(parsed.sandbox ? { sandbox: parsed.sandbox } : {}), all: parsed.all,
+      });
+      if (options.json) out(JSON.stringify({ failures }, null, 2));
+      else out(failureTable(failures));
+      return 0;
+    }
     case "list": {
       const requests = await client.gitAccessRequests(parsed.all ? "all" : "open");
       if (options.json) out(JSON.stringify({ requests }, null, 2));
@@ -108,6 +125,19 @@ export function requestTable(requests: GitAccessRequestView[], now: number): str
     ["ID", "SANDBOX", "REPOSITORY", "ACCESS", "STATUS", "AGE"],
     requests.map((request) => [request.id, request.sandboxId, request.repo, request.access, request.status, age(now - Date.parse(request.createdAt))]),
     "(no open requests)",
+  );
+}
+
+export function failureTable(failures: GitFailureView[]): string {
+  const upstream = (failure: GitFailureView) =>
+    failure.upstream ? [String(failure.upstream.status), failure.upstream.code, ...Object.entries(failure.upstream.ids).map(([name, value]) => `${name}=${value}`)].filter(Boolean).join(" ") : "-";
+  return table(
+    ["TIME (UTC)", "REQUEST", "SANDBOX", "REPOSITORY", "STAGE", "REASON", "REFRESH", "GIT HOST"],
+    failures.map((failure) => [
+      failure.at.slice(0, 19).replace("T", " "), failure.requestId, failure.sandboxId ?? "-", failure.repository ?? "-",
+      failure.stage, failure.reason, failure.refresh ?? "-", upstream(failure),
+    ]),
+    "(no failed Git requests)",
   );
 }
 

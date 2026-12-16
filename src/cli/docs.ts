@@ -100,7 +100,7 @@ const COMMAND_TOPIC: Record<string, string> = {
   new: "agents", agent: "agents", detach: "agents", chat: "agents", sessions: "agents", session: "agents",
   send: "turns", wait: "turns", result: "turns",
   attach: "web", exec: "web", code: "web", cp: "web",
-  pull: "git",
+  pull: "git", "git-failures": "git",
   signin: "guide", signout: "guide", login: "guide", logout: "guide", install: "guide", update: "guide",
   version: "guide", list: "guide", show: "guide", stop: "guide", start: "guide", suspend: "guide", retire: "guide", keep: "guide", roll: "guide", delete: "guide",
   move: "guide", usage: "guide",

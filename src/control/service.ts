@@ -18,11 +18,14 @@ import {
   type GitHost,
   type GitRequest,
   gitReadKey,
+  isPushProbe,
   parseGitPath,
   protectedUpdates,
   receivePackCommands,
+  type RefUpdate,
   refusedPush,
   type RepositoryInfo,
+  upstreamFacts,
 } from "./git.ts";
 import { gunzipSync } from "node:zlib";
 import {
@@ -57,7 +60,7 @@ import type { Sealer } from "./seal.ts";
 import { NotifyConfigurationError, NotifyDeliveryError, TeamsNotifications, type NotifyFetch } from "./notify.ts";
 import { EGRESS_GRACE_MS, EGRESS_PENDING_MS, EGRESS_RENEW_MS, EGRESS_REPLACED_MAX, EGRESS_TICKET_MS, EGRESS_TICKET_PREFIX, egressPath, openEgressTicket, sealEgressTicket } from "./egress-ticket.ts";
 import { relayGrantToken } from "./relay-token.ts";
-import type { ComputerRecord, KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
+import type { AuditEntry, ComputerRecord, KeptMcp, KeptSpec, SandboxEntry, SandboxToken, Store, User, UserAdmission, UsageSum } from "./store.ts";
 import { COMPUTER_PLATFORMS, ComputerStatus, CREATE_MS, newComputerId, newComputerToken, OPERATION_MS, PING_MS, type HostDialer } from "./computers.ts";
 import { CHALLENGE_MS, COMPUTER_REVOKED, COMPUTER_TOKEN_PREFIX, COMPUTER_UNKNOWN, HostError, verifyRegistration, type HostArgs, type HostOp, type HostResult } from "../host/protocol.ts";
 import { randomBytes } from "node:crypto";
@@ -1264,6 +1267,10 @@ export class ControlPlane {
       if (id === "users" && !action && parts.length === 3 && method === "GET") {
         return json({ users: await this.adminUserList() });
       }
+      // The failed Git requests of all users (docs/git.md, "Failed Git requests").
+      if (id === "git-failures" && !action && parts.length === 3 && method === "GET") {
+        return json({ failures: await this.gitFailures(url, null) });
+      }
       if (id === "users" && action && parts.length === 4 && method === "PUT") {
         return json({ user: await this.putAdminUser(caller, action, await body(request)) });
       }
@@ -1285,6 +1292,11 @@ export class ControlPlane {
       const list = await this.modelList(user.id, harness);
       // A harness with no list of the control plane: an empty list with no error. The harness keeps its own models.
       return json(list ?? { harness, models: [], providers: [], default: null });
+    }
+
+    // The failed Git requests of the caller (docs/git.md, "Failed Git requests").
+    if (area === "git-failures" && !id && method === "GET") {
+      return json({ failures: await this.gitFailures(url, this.userOnly(caller).id) });
     }
 
     if (area === "git-access" || area === "git-grants") return this.gitAccessRequest(request, url, caller, area, id, parts.length);
@@ -2405,13 +2417,82 @@ export class ControlPlane {
    * A Git request of a sandbox (clone, fetch or push). The sandbox token stops
    * here: the request goes to the Git host with the login of the engineer.
    */
+  /**
+   * A request of the Git proxy. Each request gets an ID (header x-sand-request-id). A request that fails after the
+   * caller is known writes one audit record `git.failed` with the ID, the stage and the reason (docs/git.md, "Failed
+   * Git requests"), and the message to Git names the ID.
+   */
   private async gitRequest(request: Request, url: URL): Promise<Response> {
+    const trace: GitTrace = { requestId: `git_${crypto.randomUUID().replaceAll("-", "")}`, stage: "route" };
+    let answer: Response;
+    try {
+      answer = await this.gitProxy(request, url, trace);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      answer = await this.gitFailure(request, trace, error);
+    }
+    answer.headers.set(GIT_REQUEST_ID_HEADER, trace.requestId);
+    return answer;
+  }
+
+  /**
+   * The records `git.failed`, the newest first. Filters: request (the request ID), sandbox (the sandbox ID), since (an
+   * ISO time), limit (1 to 500, default 50). userId null: the records of all users (admin).
+   */
+  private async gitFailures(url: URL, userId: string | null): Promise<Record<string, unknown>[]> {
+    const detail: Record<string, string> = {};
+    const requestId = url.searchParams.get("request");
+    if (requestId) detail.requestId = requestId;
+    const sandboxId = url.searchParams.get("sandbox");
+    if (sandboxId) detail.sandboxId = sandboxId;
+    if (userId) detail.userId = userId;
+    const since = url.searchParams.get("since");
+    if (since !== null && Number.isNaN(Date.parse(since))) throw new HttpError(400, "invalid", "since must be an ISO time");
+    const limit = Number(url.searchParams.get("limit") ?? 50);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new HttpError(400, "invalid", "limit must be an integer from 1 to 500");
+    const rows: AuditEntry[] = await this.store.findAudit({
+      action: "git.failed", detail, ...(since !== null ? { since: new Date(since).toISOString() } : {}), limit,
+    });
+    return rows.map((row) => ({ at: row.at, actor: row.actor, ...row.detail, ...(row.via ? { via: row.via } : {}) }));
+  }
+
+  /** Record a failed Git request (`git.failed`) and make the answer for Git. A 401 (no or bad sandbox token) has no record. */
+  private async gitFailure(request: Request, trace: GitTrace, error: HttpError): Promise<Response> {
+    const caller = trace.caller;
+    const recorded = caller !== undefined && error.status !== 401;
+    if (recorded) {
+      try {
+        await this.audit(caller, "git.failed", gitFailureDetail(caller, trace, error));
+      } catch (failure) {
+        console.error(`control plane: no audit record for the failed Git request ${trace.requestId}: ${failure instanceof Error ? failure.message : failure}`);
+      }
+    }
+    const message = recorded ? `${error.message} (sand request ${trace.requestId})` : error.message;
+    // A push that Git can read gets the report of receive-pack: Git then shows the message ("remote: sand: ...") and
+    // "[remote rejected]". To other errors of a POST Git shows only "RPC failed; HTTP <status>".
+    if (trace.operation === "git-receive-pack" && trace.commands) {
+      const { updates, capabilities } = trace.commands;
+      const report = refusedPush(updates, updates, capabilities, message, `sand request ${trace.requestId}`, `sand request ${trace.requestId}`);
+      if (report) return new Response(report, { status: 200, headers: { "content-type": "application/x-git-receive-pack-result", "cache-control": "no-cache" } });
+    }
+    // Git shows a text answer of info/refs ("remote: ..."); other clients get the JSON error.
+    if ((request.headers.get("user-agent") ?? "").startsWith("git/")) {
+      return new Response(`${message}\n`, {
+        status: error.status,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-sand-code": error.code },
+      });
+    }
+    return json({ error: { code: error.code, message, ...(recorded ? { requestId: trace.requestId } : {}) } }, error.status);
+  }
+
+  private async gitProxy(request: Request, url: URL, trace: GitTrace): Promise<Response> {
     const parsed = parseGitPath(url.pathname, url.searchParams);
     const host = parsed && this.gitHosts.get(parsed.host);
     // The repository path at the Git host (Azure DevOps: the forms of the URL, and the list of organizations).
     const upstreamPath = parsed && host && (host.upstreamPath ? host.upstreamPath(parsed.repository) : parsed.repository);
     if (!parsed || !host || !upstreamPath) throw new HttpError(404, "not_found", "no such Git host, repository or Git operation");
     const git: GitRequest = { ...parsed, repository: upstreamPath };
+    Object.assign(trace, { host: host.host, repository: git.repository, operation: git.operation, write: git.write, stage: "auth" });
     if (request.method !== (git.operation === "info/refs" ? "GET" : "POST")) {
       throw new HttpError(405, "invalid", "the method is not correct for this Git operation");
     }
@@ -2423,6 +2504,8 @@ export class ControlPlane {
       // Git asks its credential helper only after this answer.
       return new Response(`${error.message}\n`, { status: 401, headers: { "www-authenticate": 'Basic realm="sand"' } });
     }
+    trace.caller = caller;
+    trace.stage = "policy";
     // R-15: the policy of the session of the sandbox (docs/git.md, "The policy of a session"), before any other check:
     // it only narrows, and a refusal never reaches the Git host.
     const sessionPolicy = caller.kind === "sandbox" && this.sessionStore ? await this.sessionStore.sandboxPolicy(caller.user.id, caller.token.sandboxId) : null;
@@ -2432,7 +2515,7 @@ export class ControlPlane {
       const key = gitReadKey(host.host, git.repository) ?? `${host.host}/?`;
       if (this.gitRefusals.shouldRecord(`${caller.user.id}/${caller.token.sandboxId}`, key, access)) {
         await this.audit(caller, "git.refused", {
-          host: host.host, repository: key, access, reason: "session_policy", policy: sessionPolicy!.git, sandboxId: caller.token.sandboxId,
+          host: host.host, repository: key, access, reason: "session_policy", policy: sessionPolicy!.git, sandboxId: caller.token.sandboxId, requestId: trace.requestId,
         });
       }
       return new Response(`${policyRefusal.lines.join("\n")}\n`, {
@@ -2474,12 +2557,15 @@ export class ControlPlane {
           ...(caller.kind === "sandbox" ? { sandboxId: caller.token.sandboxId } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(outcome.request ? { request: outcome.request } : {}),
+          requestId: trace.requestId,
         });
       }
       return outcomeResponse(outcome);
     }
     const viaGrant = outcome.grant ? { grant: outcome.grant } : {};
     let authorization: string;
+    trace.stage = "credential";
+    trace.credential = policy ? policy.app.kind ?? "installation" : "login";
     if (policy) {
       try {
         authorization = await policy.app.authorization(policy.identity.name, policy.repository, policy.policy);
@@ -2493,14 +2579,18 @@ export class ControlPlane {
         throw new HttpError(403, "forbidden", `the identity of this sandbox has no Git policy for ${host.host}`);
       }
       let credential = await this.store.getCredential(caller.user.id, host.name);
+      trace.refresh = credential ? "not_due" : "no_login";
       if (credential && this.isDue(credential)) {
-        await this.refreshOne(caller.user.id, host.name);
+        trace.refresh = await this.refreshOne(caller.user.id, host.name);
         credential = await this.store.getCredential(caller.user.id, host.name);
       }
       if (!credential || credential.status !== "ok") {
         throw new HttpError(403, "needs_login", `no login for ${host.host}; run "sand login ${host.name}" on your computer`);
       }
       const login = JSON.parse(await this.sealer.open(credential.sealed, `${caller.user.id}/${host.name}`)) as unknown;
+      // When the access token of the login ends (seconds from now; below 0: it ended). Only the time, never the token.
+      const expires = (login as { expires?: unknown } | null)?.expires;
+      if (typeof expires === "number") trace.loginExpiresIn = Math.round((expires - this.now().getTime()) / 1000);
       authorization = host.authorization(login);
     }
 
@@ -2511,24 +2601,30 @@ export class ControlPlane {
     }
     let data: ArrayBuffer | undefined;
     if (request.method === "POST") {
+      trace.stage = "body";
       if (Number(request.headers.get("content-length") ?? 0) > MAX_GIT_BODY) throw tooLarge();
       // Read the body before the hand-over (see gatewayRequest).
       data = await request.arrayBuffer();
       if (data.byteLength > MAX_GIT_BODY) throw tooLarge();
     }
-    if (git.write && git.operation !== "info/refs" && data) {
+    // The probe of Git before a large push (a flush packet only) changes no ref: it goes to the Git host as it is.
+    const probe = git.operation === "git-receive-pack" && data !== undefined && isPushProbe(new Uint8Array(data));
+    if (git.write && git.operation !== "info/refs" && data && !probe) {
+      trace.stage = "guard";
       const prefix = sessionPolicy?.git === "push-branch" ? sessionPolicy.branchPrefix ?? null : null;
-      const refusal = await this.guardPush(caller, host, git, authorization, request.headers.get("content-encoding"), data, prefix);
+      const refusal = await this.guardPush(caller, host, git, authorization, request.headers.get("content-encoding"), data, prefix, trace);
       if (refusal) return refusal;
     }
-    if (git.write && git.operation !== "info/refs") {
+    if (git.write && git.operation !== "info/refs" && !probe) {
       await this.audit(caller, "git.push", {
         host: host.host,
         repository: git.repository,
         ...(policy ? { credential: policy.app.kind ?? "installation", identity: policy.identity.name, app: policy.appName } : {}),
         ...viaGrant,
+        requestId: trace.requestId,
       });
     }
+    trace.stage = "upstream";
     let answer: Response;
     try {
       answer = await fetch(`${host.upstream}/${git.repository}/${git.operation}${url.search}`, {
@@ -2543,13 +2639,24 @@ export class ControlPlane {
     }
     // A challenge of the Git host must not go to the sandbox: Git would then send the sandbox token again and again.
     if (answer.status === 401 || answer.status === 403) {
+      trace.upstream = upstreamFacts(answer.status, answer.headers);
       await answer.body?.cancel();
       // A refused installation token goes out of the memory. The next request gets a new token; this request does not try again.
       if (policy && answer.status === 401) await policy.app.refused(authorization);
       const login = policy
         ? `the ${policy.app.kind === "managed-identity" ? "managed identity token" : "installation token"} of the identity "${policy.identity.name}"`
         : "the login of the engineer";
-      throw new HttpError(403, "refused", `${host.host} refused ${login} for ${git.repository}`);
+      const code = trace.upstream.code ? `, ${trace.upstream.code}` : "";
+      throw new HttpError(403, "refused", `${host.host} refused ${login} for ${git.repository} (HTTP ${answer.status}${code})`);
+    }
+    // Another error of the Git host goes to Git as it is, with a record.
+    if (answer.status >= 400) {
+      trace.upstream = upstreamFacts(answer.status, answer.headers);
+      try {
+        await this.audit(caller, "git.failed", gitFailureDetail(caller, trace, new HttpError(answer.status, "upstream", "")));
+      } catch (failure) {
+        console.error(`control plane: no audit record for the failed Git request ${trace.requestId}: ${failure instanceof Error ? failure.message : failure}`);
+      }
     }
     // A fetch of objects that worked (R13): the sandbox used the repository. Not `info/refs` alone (ls-remote), and
     // not an error: only `git-upload-pack` with 200.
@@ -2643,10 +2750,10 @@ export class ControlPlane {
   }
 
   /** The refresh operations that are in progress, thus one login never has two refresh calls at the same time. */
-  private readonly refreshes = new Map<string, Promise<void>>();
+  private readonly refreshes = new Map<string, Promise<RefreshOutcome>>();
 
   /** Refresh one login if it is due. This is safe to call from the timer and from a request at the same time. */
-  private refreshOne(userId: string, providerName: string): Promise<void> {
+  private refreshOne(userId: string, providerName: string): Promise<RefreshOutcome> {
     const context = `${userId}/${providerName}`;
     let running = this.refreshes.get(context);
     if (!running) {
@@ -2656,12 +2763,12 @@ export class ControlPlane {
     return running;
   }
 
-  private async refreshNow(userId: string, providerName: string): Promise<void> {
-    if (!(await this.isAllowedUser(userId))) return;
+  private async refreshNow(userId: string, providerName: string): Promise<RefreshOutcome> {
+    if (!(await this.isAllowedUser(userId))) return "skipped";
     const provider = this.adapters.get(providerName);
     // Read the row again: a different caller can have done the refresh a moment ago.
     const credential = await this.store.getCredential(userId, providerName);
-    if (!provider || !credential || !this.isDue(credential)) return;
+    if (!provider || !credential || !this.isDue(credential)) return "skipped";
     const context = `${userId}/${providerName}`;
     const updatedAt = this.now().toISOString();
     try {
@@ -2674,6 +2781,7 @@ export class ControlPlane {
         lastError: null,
         updatedAt,
       });
+      return "refreshed";
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const expired = error instanceof LoginExpired;
@@ -2692,6 +2800,7 @@ export class ControlPlane {
           detail: { userId, provider: providerName },
         });
       }
+      return expired ? "expired" : "failed";
     }
   }
 
@@ -4416,21 +4525,24 @@ export class ControlPlane {
    * Refuse a push that changes main, master, or the default branch of the repository (docs/git.md, "Protected
    * branches"). The sandbox has no other way to GitHub, thus this rule holds for each agent. Null: the push can go.
    */
-  private async guardPush(caller: Caller, host: GitHost, git: GitRequest, authorization: string, encoding: string | null, data: ArrayBuffer, prefix: string | null = null): Promise<Response | null> {
+  private async guardPush(caller: Caller, host: GitHost, git: GitRequest, authorization: string, encoding: string | null, data: ArrayBuffer, prefix: string | null, trace: GitTrace): Promise<Response | null> {
     let body = new Uint8Array(data);
+    trace.stage = "parse";
     try {
       if (encoding === "gzip") body = new Uint8Array(gunzipSync(body));
     } catch {
       throw new HttpError(400, "invalid", "the push request is not valid gzip");
     }
     const commands = receivePackCommands(body);
-    if (!commands) throw new HttpError(403, "refused", "sand cannot read the branches of this push (for example a signed push), thus it refuses the push");
+    if (!commands) throw new HttpError(403, "unreadable_push", "sand cannot read the branches of this push (for example a signed push), thus it refuses the push");
+    trace.commands = commands;
+    trace.stage = "guard";
     // R-15: a session with git "push-branch" pushes only branches under its prefix. Before the Git host is asked.
     if (prefix !== null) {
       const outside = outsidePrefix(commands.updates, prefix);
       if (outside.length > 0) {
         const refs = outside.map((update) => update.ref);
-        await this.audit(caller, "git.push.refused", { host: host.host, repository: git.repository, refs, reason: "branch_prefix", prefix });
+        await this.audit(caller, "git.push.refused", { host: host.host, repository: git.repository, refs, reason: "branch_prefix", prefix, requestId: trace.requestId });
         const message = prefixMessage(outside, prefix);
         const answer = refusedPush(commands.updates, outside, commands.capabilities, message, `outside the branch prefix ${prefix} of this session`, "another branch of this push is refused");
         if (!answer) throw new HttpError(403, "refused", message);
@@ -4452,7 +4564,7 @@ export class ControlPlane {
     const refused = protectedUpdates(commands.updates, repository);
     if (refused.length === 0) return null;
     const branches = refused.map((update) => update.ref.slice(11));
-    await this.audit(caller, "git.push.refused", { host: host.host, repository: git.repository, branches });
+    await this.audit(caller, "git.push.refused", { host: host.host, repository: git.repository, branches, requestId: trace.requestId });
     const message = `${branches.join(", ")} of ${git.repository} is protected. Sand does not push to main, master, or the default branch. Push another branch and open a pull request.`;
     const answer = refusedPush(commands.updates, refused, commands.capabilities, message);
     if (!answer) throw new HttpError(403, "refused", message);
@@ -6183,6 +6295,56 @@ function canUse(identity: AgentIdentity, user: User): boolean {
 }
 
 const tooLarge = () => new HttpError(413, "too_large", "the Git request is larger than 64 MB; push fewer commits at one time");
+
+/** The header of each answer of the Git proxy: the ID of the request, as in the audit record `git.failed`. */
+const GIT_REQUEST_ID_HEADER = "x-sand-request-id";
+
+/**
+ * The outcome of a refresh of a login. refreshed: a new token. failed: the provider did not answer; the old token
+ * stays, and the next try is later. expired: the login must be done again. skipped: no refresh was due any more.
+ */
+type RefreshOutcome = "refreshed" | "failed" | "expired" | "skipped";
+
+/** What a Git request did up to now: the facts of the record `git.failed`. */
+interface GitTrace {
+  requestId: string;
+  /** route, auth, policy, credential, body, parse, guard, upstream. */
+  stage: string;
+  caller?: Caller;
+  host?: string;
+  repository?: string;
+  operation?: string;
+  write?: boolean;
+  /** login, installation or managed-identity. */
+  credential?: string;
+  /** The refresh of the login in this request: not_due, no_login, or a RefreshOutcome. */
+  refresh?: string;
+  /** Seconds until the access token of the login ends, when the request used it (below 0: it ended). */
+  loginExpiresIn?: number;
+  upstream?: { status: number; code?: string; ids: Record<string, string> };
+  commands?: { updates: RefUpdate[]; capabilities: string[] };
+}
+
+/** The detail of `git.failed`. No token, no header and no body: only facts (docs/git.md, "Failed Git requests"). */
+function gitFailureDetail(caller: Caller, trace: GitTrace, error: HttpError): Record<string, unknown> {
+  return {
+    requestId: trace.requestId,
+    stage: trace.stage,
+    reason: error.code,
+    status: error.status,
+    userId: caller.user.id,
+    ...(caller.kind === "sandbox" ? { sandboxId: caller.token.sandboxId } : {}),
+    ...(trace.host ? { host: trace.host } : {}),
+    ...(trace.repository ? { repository: trace.repository } : {}),
+    ...(trace.operation ? { operation: trace.operation } : {}),
+    ...(trace.write !== undefined ? { access: trace.write ? "write" : "read" } : {}),
+    ...(trace.commands ? { refs: trace.commands.updates.map((update) => update.ref) } : {}),
+    ...(trace.credential ? { credential: trace.credential } : {}),
+    ...(trace.refresh ? { refresh: trace.refresh } : {}),
+    ...(trace.loginExpiresIn !== undefined ? { loginExpiresIn: trace.loginExpiresIn } : {}),
+    ...(trace.upstream ? { upstream: trace.upstream } : {}),
+  };
+}
 
 function isTextMap(value: unknown): value is Record<string, string> {
   return typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((v) => typeof v === "string");

@@ -213,6 +213,26 @@ for (const [name, open] of stores) {
       expect(older?.action).toBe("first");
     });
 
+    test("findAudit: one action, filters on fields of the detail and the time, the newest first", async () => {
+      const store = await open();
+      const action = `git.failed.${run}`;
+      const add = (at: string, detail: Record<string, unknown>) => store.audit({ at, actor: `user:${alice}`, action, detail });
+      await add("2026-02-01T00:00:00.000Z", { requestId: "git_a", sandboxId: "sbx-1", userId: alice, upstream: { status: 403 } });
+      await add("2026-02-01T00:00:01.000Z", { requestId: "git_b", sandboxId: "sbx-2", userId: alice });
+      await add("2026-02-01T00:00:02.000Z", { requestId: "git_c", sandboxId: "sbx-1", userId: "bob" });
+      await store.audit({ at: "2026-02-01T00:00:03.000Z", actor: `user:${alice}`, action: "other", detail: { requestId: "git_a" } });
+      const ids = async (filter: Partial<Parameters<typeof store.findAudit>[0]>) =>
+        (await store.findAudit({ action, limit: 10, ...filter })).map((entry) => entry.detail.requestId);
+      expect(await ids({})).toEqual(["git_c", "git_b", "git_a"]);
+      expect(await ids({ detail: { requestId: "git_a" } })).toEqual(["git_a"]);
+      expect(await ids({ detail: { sandboxId: "sbx-1", userId: alice } })).toEqual(["git_a"]);
+      expect(await ids({ since: "2026-02-01T00:00:01.000Z" })).toEqual(["git_c", "git_b"]);
+      expect(await ids({ limit: 1 })).toEqual(["git_c"]);
+      expect((await store.findAudit({ action, limit: 10, detail: { requestId: "git_a" } }))[0]!.detail.upstream).toEqual({ status: 403 });
+      // A field name goes into the JSON path, thus only plain names are permitted.
+      await expect(store.findAudit({ action, limit: 1, detail: { "a') OR ('1": "x" } })).rejects.toThrow("not a detail field");
+    });
+
     test("connection grants: put, get, the open ones of a sandbox, and the revoke", async () => {
       const store = await open();
       const id = `grt_${run.replaceAll("-", "").slice(0, 24)}`;
