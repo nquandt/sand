@@ -323,7 +323,15 @@ describe("the Git proxy with the list", () => {
   beforeEach(() => setup("deny"));
 
   const remote = (path: string) => `http://sand:${token}@localhost:${control.port}/git/${path}`;
-  const refusals = async () => (await store.listAudit(100)).filter((entry) => entry.action === "git.refused");
+  // Each refusal names the ID of its Git request; the checks below compare the other fields.
+  const refusals = async () =>
+    (await store.listAudit(100))
+      .filter((entry) => entry.action === "git.refused")
+      .map((entry) => {
+        const { requestId, ...detail } = entry.detail as Record<string, unknown>;
+        expect(requestId).toMatch(/^git_[0-9a-f]{32}$/);
+        return { ...entry, detail };
+      });
 
   test("a real git: a listed clone works; a clone outside the list prints the remote: lines and never reaches the Git host", async () => {
     const ok = await git(["clone", "--quiet", remote("github.com/nquandt/sand.git"), "ok"]);

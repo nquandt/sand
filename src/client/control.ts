@@ -3,7 +3,7 @@ import type { GatewayInfo } from "../contract/gateway.ts";
 import { CLIENT_HEADER, SERVICE_HEADER, VERSION, compareVersions, sameRelease } from "../version.ts";
 import { type ExecRequest, type ExecResult, SandError } from "../contract/types.ts";
 import type { ReleaseManifest, ReleaseTarget } from "../contract/release.ts";
-import type { GitAccessRequestView, GitGrantView, RepositoryCheck } from "../contract/repo-spec.ts";
+import type { GitAccessRequestView, GitFailureView, GitGrantView, RepositoryCheck } from "../contract/repo-spec.ts";
 import type { ApprovalMode, Item, Prompt, QuestionsInput, Session } from "../contract/session.ts";
 import { accessToken, jwtExpiry } from "./entra.ts";
 import { HttpApi } from "@sand/client-core/http.ts";
@@ -371,6 +371,15 @@ export class ControlClient {
 
   async removeLogin(provider: string, agent?: string): Promise<void> {
     await this.call("DELETE", `${this.loginBase(agent)}/${provider}`);
+  }
+
+  /** The failed Git requests (docs/git.md, "Failed Git requests"). all: of all users (admin). */
+  async gitFailures(filter: { request?: string; sandbox?: string; all?: boolean }): Promise<GitFailureView[]> {
+    const query = new URLSearchParams();
+    if (filter.request) query.set("request", filter.request);
+    if (filter.sandbox) query.set("sandbox", filter.sandbox);
+    const path = `${filter.all ? "/v1/admin/git-failures" : "/v1/git-failures"}${query.size > 0 ? `?${query}` : ""}`;
+    return (await this.call<{ failures: GitFailureView[] }>("GET", path)).failures;
   }
 
   usage(days: number) {

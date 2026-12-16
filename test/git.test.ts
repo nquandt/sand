@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { gitConfig } from "../src/client/gateway.ts";
 import { decodeJwt, importJWK, jwtVerify } from "jose";
@@ -29,6 +30,12 @@ let approved = false;
 /** The number of the access token that the copy of GitHub accepts now. */
 let generation = 0;
 const seenAuthorization = new Set<string>();
+/** Set: the fake Git host refuses the POST of git-receive-pack with this answer (the advertisement still works). */
+/** True: the token endpoint of the fake Git host answers 503 (a refresh fails). */
+let tokenEndpointDown = false;
+/** False: the fake Git host refuses the login of the engineer (as a real host does when the access token ended). */
+let acceptLogin = true;
+let refusePushPost: { status: number; headers: Record<string, string> } | null = null;
 let github: ReturnType<typeof Bun.serve>;
 let control: ReturnType<typeof Bun.serve>;
 let store: SqliteStore;
@@ -144,7 +151,7 @@ const packet = (text: string) => (text.length + 4).toString(16).padStart(4, "0")
 
 /** The Git smart HTTP protocol, with the `git` program as the engine. */
 async function smartHttp(request: Request, url: URL): Promise<Response> {
-  const expected = `Basic ${Buffer.from(`x-access-token:gh-access-${generation}`).toString("base64")}`;
+  const expected = acceptLogin ? `Basic ${Buffer.from(`x-access-token:gh-access-${generation}`).toString("base64")}` : null;
   const authorization = request.headers.get("authorization") ?? "";
   seenAuthorization.add(authorization);
   const path = url.pathname.slice(1);
@@ -156,6 +163,10 @@ async function smartHttp(request: Request, url: URL): Promise<Response> {
     const name = path.split("/")[1]!.replace(/\.git$/, "").toLowerCase();
     if (!grant || !grant.repositories.includes(name)) return new Response("", { status: 401, headers: { "www-authenticate": "Basic" } });
     if (service === "git-receive-pack" && grant.contents !== "write") return new Response("", { status: 403 });
+  }
+  if (refusePushPost && service === "git-receive-pack" && !path.endsWith("/info/refs")) {
+    await request.arrayBuffer();
+    return new Response("TF401027: the body of the Git host is never kept", { status: refusePushPost.status, headers: refusePushPost.headers });
   }
   // GitHub compares the owner and the name without case. The file system of a test computer does not always do that.
   const repository = join(dir, "upstream", path.replace(/\/(info\/refs|git-[a-z-]+)$/, "").toLowerCase());
@@ -234,6 +245,7 @@ beforeAll(async () => {
         return Response.json({ device_code: "device-1", user_code: "WXYZ-1234", verification_uri: "https://github.test/login/device", interval: 5 });
       }
       if (url.pathname === "/login/oauth/access_token") {
+        if (tokenEndpointDown) return new Response("down", { status: 503 });
         const form = new URLSearchParams(await request.text());
         if (form.get("client_id") !== "app") return Response.json({ error: "incorrect_client_credentials" });
         if (form.get("grant_type") === "refresh_token") {
@@ -379,7 +391,7 @@ test("git in the sandbox clones and pushes with only the sandbox token", async (
   expect([...seenAuthorization].filter((header) => header.startsWith("Basic "))).toEqual([`Basic ${Buffer.from("x-access-token:gh-access-1").toString("base64")}`]);
   expect([...seenAuthorization].join()).not.toContain("sbt_");
   const audit = (await store.listAudit(10)).filter((entry) => entry.action === "git.push");
-  expect(audit).toEqual([expect.objectContaining({ actor: "sandbox:sb1", detail: { host: HOST, repository: "org/repo.git" } })]);
+  expect(audit).toEqual([expect.objectContaining({ actor: "sandbox:sb1", detail: { host: HOST, repository: "org/repo.git", requestId: expect.stringMatching(/^git_[0-9a-f]{32}$/) } })]);
 
   // A second clone gets the commit through the proxy.
   const second = join(dir, "second");
@@ -408,11 +420,115 @@ test("the proxy refuses a push to main, master, or the default branch of a repos
   expect((await run(["branch", "--list", "feature-both"], bare)).out.trim()).toBe("");
 
   const refused = (await store.listAudit(100)).filter((entry) => entry.action === "git.push.refused");
-  expect(refused.at(-1)).toEqual(expect.objectContaining({ actor: "sandbox:sb1", detail: { host: HOST, repository: "org/repo.git", branches: ["main"] } }));
+  expect(refused.at(-1)).toEqual(expect.objectContaining({ actor: "sandbox:sb1", detail: { host: HOST, repository: "org/repo.git", branches: ["main"], requestId: expect.stringMatching(/^git_[0-9a-f]{32}$/) } }));
 
   // Another branch goes.
   expect((await run(["push", "origin", "HEAD:feature"], work)).code).toBe(0);
   expect((await run(["log", "-1", "--format=%s", "feature"], bare)).out.trim()).toBe("Try main");
+});
+
+test("a push larger than http.postBuffer goes: the probe of Git (a body of only 0000) is not refused", async () => {
+  // Git sends a pack larger than http.postBuffer (1 MiB) in chunks, and first sends a probe: a POST with only a flush
+  // packet. The proxy must answer the probe as the Git host does, and guard the real request.
+  const work = join(dir, "large");
+  expect((await run(["clone", remote(sandboxToken), work])).code).toBe(0);
+  writeFileSync(join(work, "large.bin"), randomBytes(2 * 1024 * 1024));
+  expect((await run(["add", "large.bin"], work)).code).toBe(0);
+  expect((await run(["commit", "-m", "Add a large file"], work)).code).toBe(0);
+  const push = await run(["push", "origin", "HEAD:large-push"], work);
+  expect(push.err).not.toContain("RPC failed");
+  expect(push.code).toBe(0);
+  expect((await run(["log", "-1", "--format=%s", "large-push"], bare)).out.trim()).toBe("Add a large file");
+  // The large push still has the guard: it cannot change main.
+  const main = await run(["push", "origin", "HEAD:main"], work);
+  expect(main.code).not.toBe(0);
+  expect(main.err).toContain("protected");
+});
+
+test("a push that the Git host refuses: Git shows the status and the request ID; the record has the facts and no secret", async () => {
+  const work = join(dir, "refused-push");
+  expect((await run(["clone", remote(sandboxToken), work])).code).toBe(0);
+  writeFileSync(join(work, "refused.txt"), "refused\n");
+  expect((await run(["add", "refused.txt"], work)).code).toBe(0);
+  expect((await run(["commit", "-m", "Refused"], work)).code).toBe(0);
+  refusePushPost = {
+    status: 403,
+    headers: { "x-tfs-serviceerror": "TF401027%3a+You+need+the+Git+%27GenericContribute%27+permission", "activityid": "0f8fad5b-d9cb-469f-a165-70867728950e", "x-github-request-id": "C0DE:1234:5678" },
+  };
+  let push: Awaited<ReturnType<typeof run>>;
+  try {
+    push = await run(["push", "origin", "HEAD:refused-push"], work);
+  } finally {
+    refusePushPost = null;
+  }
+  expect(push.code).not.toBe(0);
+  // Not "RPC failed": Git shows the message of sand and the rejected branch.
+  expect(push.err).not.toContain("RPC failed");
+  expect(push.err).toContain(`remote: sand: ${HOST} refused the login of the engineer for org/repo.git (HTTP 403, TF401027) (sand request git_`);
+  expect(push.err).toContain("[remote rejected] HEAD -> refused-push (sand request git_");
+  const requestId = /sand request (git_[0-9a-f]{32})/.exec(push.err)![1]!;
+
+  const failures = (await store.listAudit(100)).filter((entry) => entry.action === "git.failed");
+  expect(failures[0]).toEqual({
+    at: expect.any(String),
+    actor: "sandbox:sb1",
+    action: "git.failed",
+    detail: {
+      requestId, stage: "upstream", reason: "refused", status: 403, userId: expect.any(String), sandboxId: "sb1",
+      host: HOST, repository: "org/repo.git", operation: "git-receive-pack", access: "write", refs: ["refs/heads/refused-push"],
+      credential: "login", refresh: "not_due", loginExpiresIn: expect.any(Number),
+      upstream: { status: 403, code: "TF401027", ids: { activityid: "0f8fad5b-d9cb-469f-a165-70867728950e", "x-github-request-id": "C0DE:1234:5678" } },
+    },
+  });
+  const text = JSON.stringify(failures);
+  expect(text).not.toContain("gh-access");
+  expect(text).not.toContain("sbt_");
+  expect(text).not.toContain("Basic ");
+  expect(text).not.toContain("never kept");
+
+  // The engineer finds the record by the request ID; another user does not see it.
+  const mine = (await (await api(`/v1/git-failures?request=${requestId}`, "alice")).json()) as { failures: Record<string, unknown>[] };
+  expect(mine.failures).toEqual([expect.objectContaining({ requestId, stage: "upstream", sandboxId: "sb1", actor: "sandbox:sb1" })]);
+  const bySandbox = (await (await api("/v1/git-failures?sandbox=sb1&limit=1", "alice")).json()) as { failures: { requestId: string }[] };
+  expect(bySandbox.failures.map((failure) => failure.requestId)).toEqual([requestId]);
+  expect(((await (await api(`/v1/git-failures?request=${requestId}`, "bob")).json()) as { failures: unknown[] }).failures).toEqual([]);
+  expect((await api("/v1/git-failures?limit=0", "alice")).status).toBe(400);
+  expect((await api("/v1/git-failures?since=yesterday", "alice")).status).toBe(400);
+});
+
+test("a push that sand cannot read: 403 with the request ID, and a record of the stage parse", async () => {
+  const pkt = (text: string) => `${(text.length + 4).toString(16).padStart(4, "0")}${text}`;
+  // A signed push starts with push-cert, not with a ref update.
+  const answer = await fetch(`http://localhost:${control.port}/git/${HOST}/org/repo.git/git-receive-pack`, {
+    method: "POST",
+    headers: { authorization: `Basic ${Buffer.from(`sand:${sandboxToken}`).toString("base64")}`, "content-type": "application/x-git-receive-pack-request" },
+    body: `${pkt("push-cert\0report-status side-band-64k\n")}0000`,
+  });
+  expect(answer.status).toBe(403);
+  const requestId = answer.headers.get("x-sand-request-id")!;
+  expect(requestId).toMatch(/^git_[0-9a-f]{32}$/);
+  const { error } = (await answer.json()) as { error: { code: string; message: string; requestId: string } };
+  expect(error).toEqual({ code: "unreadable_push", message: expect.stringContaining(`(sand request ${requestId})`), requestId });
+  const record = (await store.listAudit(100)).filter((entry) => entry.action === "git.failed")[0]!;
+  expect(record.detail).toEqual({
+    requestId, stage: "parse", reason: "unreadable_push", status: 403, userId: expect.any(String), sandboxId: "sb1",
+    host: HOST, repository: "org/repo.git", operation: "git-receive-pack", access: "write", credential: "login", refresh: "not_due", loginExpiresIn: expect.any(Number),
+  });
+
+  // Git gets text that it shows ("remote: ..."); each answer has the request ID.
+  const viaGit = await fetch(`http://localhost:${control.port}/git/${HOST}/org/repo.git/git-receive-pack`, {
+    method: "POST",
+    headers: { authorization: `Basic ${Buffer.from(`sand:${sandboxToken}`).toString("base64")}`, "user-agent": "git/2.50.0" },
+    body: `${pkt("push-cert\0report-status\n")}0000`,
+  });
+  expect(viaGit.headers.get("content-type")).toStartWith("text/plain");
+  expect(await viaGit.text()).toContain(`(sand request ${viaGit.headers.get("x-sand-request-id")})`);
+  // A request with no sandbox token has no record: it has no owner.
+  const before = (await store.listAudit(500)).length;
+  const anonymous = await fetch(`http://localhost:${control.port}/git/${HOST}/org/repo.git/info/refs?service=git-upload-pack`);
+  expect(anonymous.status).toBe(401);
+  expect(anonymous.headers.get("x-sand-request-id")).toMatch(/^git_/);
+  expect((await store.listAudit(500)).length).toBe(before);
 });
 
 test("the push guard reads the commands of receive-pack and writes the refusal of the Git host", () => {
@@ -462,6 +578,32 @@ test("the control plane refreshes the Git login before it is too old", async () 
   const fetched = await run(["fetch", "origin"], join(dir, "work"));
   expect(fetched.code).toBe(0);
   expect(generation).toBe(2);
+});
+
+test("a refresh that fails keeps the old token: the record says refresh failed, the token ended, and the Git host answered 401", async () => {
+  // The login of generation 2 ends 8 h after its refresh. The token endpoint is down when the next refresh is due.
+  clock = new Date(clock.getTime() + 8.5 * 3600 * 1000);
+  tokenEndpointDown = true;
+  acceptLogin = false;
+  let fetched: Awaited<ReturnType<typeof run>>;
+  try {
+    fetched = await run(["fetch", "origin"], join(dir, "work"));
+  } finally {
+    tokenEndpointDown = false;
+    acceptLogin = true;
+  }
+  expect(fetched.code).not.toBe(0);
+  expect(fetched.err).toContain(`${HOST} refused the login of the engineer for org/repo.git (HTTP 401) (sand request git_`);
+  const record = (await store.listAudit(100)).filter((entry) => entry.action === "git.failed")[0]!;
+  expect(record.detail).toMatchObject({
+    stage: "upstream", reason: "refused", status: 403, operation: "info/refs", access: "read", credential: "login",
+    refresh: "failed", upstream: { status: 401, ids: {} },
+  });
+  expect((record.detail as { loginExpiresIn: number }).loginExpiresIn).toBeLessThan(0);
+  // The next try is 5 minutes later; then the refresh works.
+  clock = new Date(clock.getTime() + 6 * 60 * 1000);
+  expect((await run(["fetch", "origin"], join(dir, "work"))).code).toBe(0);
+  expect(generation).toBe(3);
 });
 
 test("the proxy refuses a bad token, a user with no login and other paths", async () => {
@@ -525,7 +667,7 @@ test("a sandbox with a Git policy clones and pushes with an installation token",
   expect([...seenAuthorization]).toEqual([basic("ghs_installation1")]);
   const audit = (await store.listAudit(50)).filter((entry) => entry.action === "git.push" && entry.actor === "sandbox:sb-writer");
   expect(audit).toEqual([
-    expect.objectContaining({ detail: { host: HOST, repository: "org/docs.git", credential: "installation", identity: "agent-writer", app: "default" } }),
+    expect.objectContaining({ detail: { host: HOST, repository: "org/docs.git", credential: "installation", identity: "agent-writer", app: "default", requestId: expect.stringMatching(/^git_[0-9a-f]{32}$/) } }),
   ]);
 });
 
@@ -630,7 +772,7 @@ test("an identity with a named App uses only that App; one repository that is no
   expect([...seenAuthorization]).toEqual([basic(`ghs_installation${requests + 2}`)]);
   const audit = (await store.listAudit(50)).filter((entry) => entry.action === "git.push" && entry.actor === "sandbox:sb-team-a");
   expect(audit).toEqual([
-    expect.objectContaining({ detail: { host: HOST, repository: "org/repo.git", credential: "installation", identity: "agent-team-a", app: "team-a" } }),
+    expect.objectContaining({ detail: { host: HOST, repository: "org/repo.git", credential: "installation", identity: "agent-team-a", app: "team-a", requestId: expect.stringMatching(/^git_[0-9a-f]{32}$/) } }),
   ]);
 
   // org/docs is in the policy, but only the other Apps are installed on it. The control plane never uses a different App for it.
@@ -749,6 +891,6 @@ test("an identity with two policies for a host: write through its team App, read
   // The audit record has the shape as before, with the App of the policy of the repository.
   const audit = (await store.listAudit(100)).filter((entry) => entry.action === "git.push" && entry.actor === "sandbox:sb-multi");
   expect(audit).toEqual([
-    expect.objectContaining({ detail: { host: HOST, repository: "org/repo.git", credential: "installation", identity: "agent-multi", app: "team-a" } }),
+    expect.objectContaining({ detail: { host: HOST, repository: "org/repo.git", credential: "installation", identity: "agent-multi", app: "team-a", requestId: expect.stringMatching(/^git_[0-9a-f]{32}$/) } }),
   ]);
 });
