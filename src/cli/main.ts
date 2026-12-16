@@ -993,6 +993,9 @@ export async function main(argv: string[]): Promise<number> {
     try {
       const link = await connectSandbox(engine, control, record, proxyOptions(record));
       if (link.gitUserError) console.error(`sand: warning: ${link.gitUserError}`);
+      for (const [provider, problem] of Object.entries(link.contextProblems ?? {})) {
+        console.error(`sand: warning: no context window limit for ${provider}: ${problem}`);
+      }
       const providers = link.providers;
       engine.setGateway(record.id, control.url);
       if (link.identity) await azureLogin(record);
@@ -2571,7 +2574,9 @@ function printRows(rows: string[][]): void {
   }
 }
 
-if (import.meta.main) {
+// In a built program this file is always the entry. Bun 1.4.5 gives import.meta.main = false in a Windows program
+// that Bun.build({ compile }) makes (scripts/build-release.ts), and the program then did nothing and ended with 0.
+if (import.meta.main || isBuilt()) {
   process.exit(await runCli(process.argv.slice(2)));
 }
 
