@@ -1,0 +1,54 @@
+# The pinned images of the BuildKit test (test/buildkit-engine.test.ts, the job `buildkit` of ci.yml) in one public
+# GHCR package: ghcr.io/<owner>/sand-test-images, one tag for each image, the same digests as Docker Hub. The test
+# then depends on no Docker Hub mirror: mirror.gcr.io answered "429 Too Many Requests" and failed the job.
+#
+# Run it when a pin changes (the file changes on a push, or by hand). The package must be public one time:
+# GitHub > Packages > sand-test-images > Package settings > Change visibility.
+name: test images
+
+on:
+  push:
+    paths: [.github/workflows/test-images.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: copy the pinned images (all platforms, the same digests)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          skopeo --version
+          repo="ghcr.io/${OWNER,,}/sand-test-images"
+          # copy <source by digest> <tag>: copy, then compare the digest of the copy with the pin.
+          # skopeo takes no reference with both a tag and a digest: the tag is only for people, the digest is the pin.
+          copy() {
+            src="${1%@*}"
+            case "${src##*/}" in *:*) src="${src%:*}" ;; esac
+            skopeo copy --all --preserve-digests --retry-times 0 --dest-creds "${ACTOR}:${TOKEN}" "docker://$src@${1##*@}" "docker://$repo:$2"
+            got="sha256:$(skopeo inspect --raw --creds "${ACTOR}:${TOKEN}" "docker://$repo:$2" | sha256sum | cut -d' ' -f1)"
+            [ "$got" = "${1##*@}" ] || { echo "::error::$2 has the digest $got, not ${1##*@}"; exit 1; }
+            echo "$repo:$2@$got"
+          }
+          copy docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f alpine-3.22
+          copy docker.io/oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b bun-1.4.5-alpine
+          copy docker.io/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183 dockerfile-1.29.0
+          copy docker.io/moby/buildkit@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585 buildkit
+          copy docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd ubuntu-26.04
+          # Public: a pull with no credential works.
+          path="${repo#ghcr.io/}"
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:${path}:pull" | jq -r '.token // empty' || true)
+          if [ -n "$token" ] && curl -fsS -o /dev/null -H "Authorization: Bearer $token" -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" "https://ghcr.io/v2/${path}/manifests/alpine-3.22"; then
+            echo "the package is public"
+          else
+            echo "::warning::the package ${repo} is not public yet: GitHub > Packages > sand-test-images > Package settings > Change visibility"
+          fi
