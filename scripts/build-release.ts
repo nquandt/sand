@@ -25,7 +25,7 @@ import {
   type ReleaseManifest,
 } from "../src/contract/release.ts";
 import { VERSION } from "../src/version.ts";
-import { nativeEmbedPlugin, ompPackageDir } from "./embed-native.ts";
+import { nativeEmbedPlugin, nativeLeafDir } from "./embed-native.ts";
 
 const root = join(import.meta.dir, "..");
 const { values } = parseArgs({
@@ -39,7 +39,7 @@ const targets = (values.targets ?? RELEASE_TARGETS.join(",")).split(",").map((te
 const out = values.out ?? join(root, "dist", "release", VERSION);
 mkdirSync(out, { recursive: true });
 
-if (targets.some((target) => !existsSync(ompPackageDir(root, `pi-natives-${target.replace("windows-", "win32-")}`)))) {
+if (targets.some((target) => !existsSync(nativeLeafDir(root, target)))) {
   const install = Bun.spawn(["bun", "install", "--frozen-lockfile", "--os", "*", "--cpu", "*"], { cwd: root, stdout: "inherit", stderr: "inherit" });
   if (await install.exited !== 0) throw new Error("cannot install pinned cross-platform native addons");
 }
