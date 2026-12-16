@@ -6,7 +6,7 @@
 //
 // It needs a Linux engine, the docker CLI with the buildx plugin in /usr/local/lib/docker/cli-plugins (as in the
 // base image) and the Compose plugin, and SAND_TEST_BUILDKIT=1 (it pulls images and builds). It pulls no image from
-// Docker Hub: the pinned images come from mirror.gcr.io by the same digests. CI runs it in the job `buildkit` on a
+// Docker Hub: the pinned images come from one public GHCR package by the same digests. CI runs it in the job `buildkit` on a
 // GitHub-hosted runner. Each wait is on a signal (a log line, the end of a command), not on a time.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,26 +19,28 @@ import { serveTunnel } from "../src/docker-host/tunnel.ts";
 import { fakeDialer } from "./fake-tunnel.ts";
 
 /**
- * The registry of the pinned images: mirror.gcr.io, the Docker Hub mirror of Google, by the same digests as Docker Hub.
- * A slow Docker Hub failed the job (a pull of the engine timed out).
+ * The registry of the pinned images: one public GHCR package with a tag for each image, by the same digests as Docker
+ * Hub (.github/workflows/test-images.yml copies them). A slow Docker Hub failed the job (a pull of the engine timed
+ * out), and then mirror.gcr.io answered "429 Too Many Requests".
  */
-const MIRROR = "mirror.gcr.io";
+const REGISTRY = "ghcr.io";
+const IMAGES = `${REGISTRY}/${process.env.SAND_TEST_IMAGES_OWNER ?? "nquandt"}/sand-test-images`;
 /** A host that the proxy of sandbox A reads (a rule): the pulls of buildkitd go there. */
-const MITM_HOST = MIRROR;
+const MITM_HOST = REGISTRY;
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const enabled = process.env.SAND_TEST_BUILDKIT === "1" && process.platform === "linux";
 const root = join(import.meta.dir, "..");
 
 /** The images of the test, by digest (alpine 3.22, and oven/bun 1.4.5 alpine for the egress proxy). */
-const ALPINE = `${MIRROR}/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`;
-const BUN = `${MIRROR}/oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b`;
+const ALPINE = `${IMAGES}:alpine-3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`;
+const BUN = `${IMAGES}:bun-1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b`;
 /** A `# syntax=` frontend, by digest (docker/dockerfile 1.29.0). */
-const FRONTEND = `${MIRROR}/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183`;
+const FRONTEND = `${IMAGES}:dockerfile-1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183`;
 /**
  * The builder image of the brokers (SAND_BROKER_BUILDKIT_IMAGE, as the mirror of a deployment): BUILDKIT_IMAGE on the
  * mirror, the same digest.
  */
-const BUILDKIT_MIRROR = `${MIRROR}/${BUILDKIT_REPOSITORY}@${BUILDKIT_DIGEST}`;
+const BUILDKIT_MIRROR = `${IMAGES}@${BUILDKIT_DIGEST}`;
 /** A builder image that no registry has (a `.invalid` registry: no name lookup succeeds): the builder cannot run. */
 const MISSING_IMAGE = `registry.invalid/${BUILDKIT_REPOSITORY}@sha256:${"0".repeat(64)}`;
 /**
@@ -58,8 +60,11 @@ const SLOW_START_MS = 45_000;
  * buildx together. A delay of the fake Docker host, not a wait of the test.
  */
 const HOST_START_MS = 50_000;
-/** The egress allow list of sandbox A: the mirror (its tokens, manifests and blobs) and the Alpine packages. */
-const ALLOW_HOSTS = [MIRROR, "dl-cdn.alpinelinux.org"];
+/**
+ * The egress allow list of sandbox A: the registry (its tokens and manifests), the blob host of GHCR (the registry
+ * sends each blob there), and the Alpine packages.
+ */
+const ALLOW_HOSTS = [REGISTRY, "pkg-containers.githubusercontent.com", "dl-cdn.alpinelinux.org"];
 
 interface Result {
   code: number;
@@ -355,7 +360,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
         "RUN apk add --no-cache curl >/dev/null",
         "RUN --mount=type=secret,id=sand-ca \\",
         "    if [ -f /run/secrets/sand-ca ]; then export SSL_CERT_FILE=/run/secrets/sand-ca NODE_EXTRA_CA_CERTS=/run/secrets/sand-ca; fi; \\",
-        `    curl -fsS -o /dev/null "https://${MITM_HOST}/v2/token?service=${MITM_HOST}&scope=repository:library/alpine:pull" && echo ca-step-ok`,
+        `    curl -fsS -o /dev/null "https://${MITM_HOST}/token?scope=repository:${IMAGES.slice(REGISTRY.length + 1)}:pull" && echo ca-step-ok`,
         "",
       ].join("\n"),
     };
@@ -580,7 +585,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const built = await docker("a", ["build", "--progress", "plain", "--output", `type=local,dest=${out}`, "."], join(dir, "no-network"));
     expect(built.code, built.err).toBe(0);
     // The frontend of the syntax line did the build.
-    expect(built.err).toContain("docker/dockerfile:1.29.0");
+    expect(built.err).toContain(`${IMAGES}:dockerfile-1.29.0`);
     // One device (lo), and curl cannot connect (no route, no name server, no proxy).
     expect(readFileSync(join(out, "devices"), "utf8").trim()).toBe("1");
     expect(readFileSync(join(out, "result"), "utf8").trim()).toBe("no-network");
