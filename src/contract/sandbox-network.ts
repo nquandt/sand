@@ -74,7 +74,15 @@ export async function waitForNetwork(
   const argv = networkWaitArgv(url, wait);
   const host = argv[4]!;
   const seconds = argv[6]!;
-  const result = await exec({ argv, cwd: "/tmp", timeoutMs: wait.timeoutMs + (REQUEST_SECONDS + 10) * 1000 });
+  let result: ExecResult;
+  try {
+    result = await exec({ argv, cwd: "/tmp", timeoutMs: wait.timeoutMs + (REQUEST_SECONDS + 10) * 1000 });
+  } catch (error) {
+    // The exec itself failed (an error of the exec API of the backend, or its time-out): the check did not run. This
+    // must not stop the steps after it (the clones, the agent), as before the wait existed.
+    const detail = (error instanceof Error ? error.message : String(error)).trim().split("\n").at(-1) || "no detail";
+    return { state: "unchecked", message: `The network check of the sandbox did not run (${detail}); Sand goes on.` };
+  }
   if (result.exitCode === 0) return { state: "ready" };
   if (result.exitCode === NETWORK_UNRESOLVED_EXIT) {
     return { state: "timeout", message: `The sandbox network was not ready: ${host} did not resolve within ${seconds} s.` };

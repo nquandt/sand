@@ -71,6 +71,8 @@ class CloningCloud extends FakeBackend {
   networkWaits: { args: string[]; timeoutMs: number | undefined }[] = [];
   /** The exit code of the network wait (0: ready; NETWORK_UNRESOLVED_EXIT: the time-out). */
   networkExit = 0;
+  /** Set: the exec of the network wait throws this error (an error of the exec API of the backend). */
+  networkThrows: Error | null = null;
   /** The order of the network waits and the clones. */
   order: string[] = [];
   override async exec(placement: Placement, request: ExecRequest): Promise<ExecResult> {
@@ -78,6 +80,7 @@ class CloningCloud extends FakeBackend {
     if (request.argv[0] === "sh" && request.argv[2] === NETWORK_WAIT_SCRIPT) {
       this.networkWaits.push({ args: request.argv.slice(4), timeoutMs: request.timeoutMs });
       this.order.push("network");
+      if (this.networkThrows) throw this.networkThrows;
       return { exitCode: this.networkExit, stdout: empty, stderr: empty };
     }
     if (request.argv[0] === "sh" && request.argv[2] === CLONE_PRELUDE) this.order.push("clone");
@@ -313,6 +316,18 @@ test("a network check that cannot run does not stop the clones", async () => {
   await settled();
   expect(cloud.order).toEqual(["network", "clone"]);
   expect((await notices(id)).filter(([level]) => level === "error")).toEqual([]);
+});
+
+test("a network check whose exec throws does not stop the clones or the agent", async () => {
+  const { link, cloud, call, notices, settled } = await setup();
+  cloud.networkThrows = new Error("azure: a command failed: HTTP 502");
+  const made = await call("POST", "/v1/sessions", { harness: "omp", backend: "azure", prompt: "x", sandbox: { new: {} }, repos: [{ repo: "org/app" }] });
+  expect(made.status).toBe(201);
+  const id = made.body.session.id;
+  await settled();
+  expect(cloud.order).toEqual(["network", "clone"]);
+  expect((await notices(id)).filter(([level]) => level === "error")).toEqual([]);
+  expect(link.runs).toEqual([bridgeStartArgv(id, "omp")]);
 });
 
 test("with no GitHub login, the transcript tells the person to sign in, and the agent starts", async () => {

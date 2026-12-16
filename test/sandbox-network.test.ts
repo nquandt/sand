@@ -46,6 +46,12 @@ describe("waitForNetwork", () => {
       state: "unchecked", message: "The network check of the sandbox did not run (sh: not found); Sand goes on.",
     });
   });
+
+  test("an exec that throws (an error of the exec API) is not a time-out and does not stop the steps", async () => {
+    expect(await waitForNetwork(async () => { throw new Error("azure: a command failed: HTTP 502"); }, "https://control.example")).toEqual({
+      state: "unchecked", message: "The network check of the sandbox did not run (azure: a command failed: HTTP 502); Sand goes on.",
+    });
+  });
 });
 
 /**
