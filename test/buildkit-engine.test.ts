@@ -585,7 +585,7 @@ describe.skipIf(!enabled)("BuildKit in a sandbox, with a real engine (SAND_TEST_
     const built = await docker("a", ["build", "--progress", "plain", "--output", `type=local,dest=${out}`, "."], join(dir, "no-network"));
     expect(built.code, built.err).toBe(0);
     // The frontend of the syntax line did the build.
-    expect(built.err).toContain("docker/dockerfile:1.29.0");
+    expect(built.err).toContain(`${IMAGES}:dockerfile-1.29.0`);
     // One device (lo), and curl cannot connect (no route, no name server, no proxy).
     expect(readFileSync(join(out, "devices"), "utf8").trim()).toBe("1");
     expect(readFileSync(join(out, "result"), "utf8").trim()).toBe("no-network");
