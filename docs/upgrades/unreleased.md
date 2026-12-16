@@ -1,6 +1,6 @@
 ---
 version: unreleased
-from: 0.41.1
+from: 0.42.0
 deploy: same-flags
 image-recipe: 46
 database: none
@@ -20,11 +20,7 @@ The usual command.
 
 ## After the deploy
 
-- Recipe 46 (the package `libatomic1`): the deploy makes the new disk image as for each new recipe. A cloud sandbox gets
-  it at its next roll.
-- Docker sandboxes: `sand new` and `sand move` to Docker pull `ghcr.io/nquandt/sand-base:recipe-46` once and tag it
-  `sand-base:latest` (docs/upgrade.md, "The base image of local Docker sandboxes"). Nothing to do. A computer with no
-  access to GHCR keeps its local image (a warning), or sets `SAND_BASE_IMAGE_REMOTE`.
+Nothing.
 
 ## Checks
 
@@ -32,4 +28,4 @@ The usual command.
 
 ## Rollback
 
-A deploy of 0.41.1 is possible.
+A deploy of 0.42.0 is possible.
