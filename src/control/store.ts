@@ -197,6 +197,33 @@ export interface KeptMcp {
   repository?: false;
 }
 
+/** A filter of `findAudit`. Each detail filter compares one top-level field of the detail as text. */
+export interface AuditFilter {
+  action: string;
+  /** Field name to value, for example { requestId: "git_..." } or { sandboxId: "sbx_..." }. */
+  detail?: Record<string, string>;
+  /** ISO time: only records at or after it. */
+  since?: string;
+  limit: number;
+}
+
+/** The SQL of `findAudit`, the same for the two stores. Field names are checked: they go into the JSON path. */
+export function auditFilterSql(filter: AuditFilter): { sql: string; args: (string | number)[] } {
+  const where = ["action = ?"];
+  const args: (string | number)[] = [filter.action];
+  for (const [field, value] of Object.entries(filter.detail ?? {})) {
+    if (!/^[A-Za-z][A-Za-z0-9]*$/.test(field)) throw new Error(`not a detail field: ${field}`);
+    where.push(`json_extract(detail, '$.${field}') = ?`);
+    args.push(value);
+  }
+  if (filter.since) {
+    where.push("at >= ?");
+    args.push(filter.since);
+  }
+  args.push(filter.limit);
+  return { sql: `SELECT at, actor, action, detail, via FROM audit WHERE ${where.join(" AND ")} ORDER BY seq DESC LIMIT ?`, args };
+}
+
 export interface AuditEntry {
   at: string;
   /** "user:<id>" or "sandbox:<id>". */
@@ -411,6 +438,8 @@ export interface Store {
   /** Append a service audit record and return entries newest first for operator views. */
   audit(entry: AuditEntry): Promise<void>;
   listAudit(limit: number): Promise<AuditEntry[]>;
+  /** The records of one audit action, the newest first, with optional filters on fields of the detail (docs/git.md, "Failed Git requests"). */
+  findAudit(filter: AuditFilter): Promise<AuditEntry[]>;
 
   enqueueNotification(entry: NewNotification): Promise<boolean>;
   dueNotifications(now: string, limit: number): Promise<NotificationOutboxEntry[]>;
@@ -1118,6 +1147,15 @@ export class SqliteStore implements Store {
     (await this.source.write())
       .query("INSERT INTO audit (at, actor, action, detail, via) VALUES (?, ?, ?, ?, ?)")
       .run(entry.at, entry.actor, entry.action, JSON.stringify(entry.detail), entry.via ?? null);
+  }
+
+  async findAudit(filter: AuditFilter): Promise<AuditEntry[]> {
+    const { sql, args } = auditFilterSql(filter);
+    return this.source
+      .read()
+      .query<{ at: string; actor: string; action: string; detail: string; via: string | null }, (string | number)[]>(sql)
+      .all(...args)
+      .map(toAudit);
   }
 
   async listAudit(limit: number): Promise<AuditEntry[]> {

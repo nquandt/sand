@@ -1,0 +1,103 @@
+# The models.yml gate on the CLI programs: each program, on its own platform, must write the context window limit
+# into a new sandbox (scripts/cli-models-gate.ts). The control plane of the gate is this checkout.
+#
+# - With a tag (by hand: gh workflow run cli-models-gate.yml -f tag=v0.44.0): the release assets of the tag, checked
+#   against the SHA-256 of its manifest.
+# - Else (a push that changes the gate, the release build or the writer): the job `build` makes the programs as the
+#   job `release` of release.yml does (a cross build on Ubuntu), and each platform tests its own program.
+name: cli models gate
+
+on:
+  push:
+    paths:
+      - .github/workflows/cli-models-gate.yml
+      - scripts/cli-models-gate.ts
+      - scripts/build-release.ts
+      - scripts/embed-native.ts
+      - src/client/gateway.ts
+      - src/cli/main.ts
+      - package.json
+      - bun.lock
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A release tag (for example v0.44.0). Empty: build the programs from this commit."
+        required: false
+      expect-writer:
+        description: "The first line of models.yml must name the writer (0.44.0 and later)."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      # The same command as the job `release` of release.yml.
+      - run: bun scripts/build-release.ts --no-bridge --out "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: ${{ runner.temp }}/release/
+          retention-days: 3
+
+  gate:
+    needs: build
+    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15, asset: sand-darwin-arm64 }
+          - { target: darwin-x64, runner: macos-15-intel, asset: sand-darwin-x64 }
+          - { target: linux-x64, runner: ubuntu-24.04, asset: sand-linux-x64 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, asset: sand-linux-arm64 }
+          - { target: windows-x64, runner: windows-2025, asset: sand-windows-x64.exe }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - if: ${{ !inputs.tag }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          path: ${{ runner.temp }}/release
+      - if: ${{ inputs.tag }}
+        name: the release assets of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release download "$TAG" -p manifest.json -p "${{ matrix.asset }}" -D "$RUNNER_TEMP/release"
+      - name: the program, checked against the manifest
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/release"
+          want=$(jq -r --arg t "${{ matrix.target }}" '.targets[$t].sha256' manifest.json)
+          if command -v sha256sum >/dev/null; then got=$(sha256sum "${{ matrix.asset }}" | cut -d' ' -f1); else got=$(shasum -a 256 "${{ matrix.asset }}" | cut -d' ' -f1); fi
+          echo "${{ inputs.tag || 'build' }} ${{ matrix.asset }} sha256 $got (manifest: $want, commit $(jq -r .commit manifest.json))"
+          [ "$got" = "$want" ] || { echo "::error::the SHA-256 of ${{ matrix.asset }} is not the one of the manifest"; exit 1; }
+          chmod +x "${{ matrix.asset }}"
+      - name: models.yml of a new sandbox, written by the program
+        env:
+          EXPECT_WRITER: ${{ (!inputs.tag || inputs.expect-writer) && '--expect-writer' || '' }}
+        run: bun scripts/cli-models-gate.ts --cli "$RUNNER_TEMP/release/${{ matrix.asset }}" $EXPECT_WRITER

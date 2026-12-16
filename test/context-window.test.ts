@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { contextOverrides, ompModels } from "../src/client/gateway.ts";
+import { catalogOverrides, contextOverrides, ompModels } from "../src/client/gateway.ts";
+import { VERSION } from "../src/version.ts";
 import { DEFAULT_MAX_CONTEXT_WINDOW, parseMaxContextWindow } from "../src/contract/models.ts";
 import { OmpRpcUiConverter } from "../src/adapters/omp/convert.ts";
 
@@ -48,4 +49,26 @@ test("get_state gives the context size of the model, also before the first turn"
     data: { model: { provider: "anthropic", id: "claude-sonnet-5-5", contextWindow: 400_000 }, contextUsage: { tokens: 1234, contextWindow: 400_000 } },
   });
   expect(after.filter((e) => e.type === "usage")).toEqual([{ type: "usage", scope: "session", contextUsed: 1234, contextSize: 400_000 }]);
+});
+
+test("no overrides although a limit applies: the reason goes into models.yml, and the header names the writer", async () => {
+  // A provider with no models in the catalog: the reason, not a silent empty list.
+  const none = await catalogOverrides("no-such-provider", 400_000);
+  expect(none.models).toEqual([]);
+  expect(none.problem).toBe(`the model catalog of sand ${VERSION} has no models for no-such-provider`);
+  // No limit: no overrides, and no problem.
+  expect(await catalogOverrides("github-copilot", null)).toEqual({ models: [], problem: null });
+  const copilot = await catalogOverrides("github-copilot", 400_000);
+  expect(copilot.problem).toBeNull();
+  expect(copilot.models.length).toBeGreaterThan(0);
+
+  const text = ompModels("https://control.example", "sbt_x", ["github-copilot", "no-such-provider"], { "github-copilot": copilot.models, "no-such-provider": [] }, {
+    by: "control plane",
+    problems: { "no-such-provider": none.problem! },
+  });
+  expect(text.split("\n")[0]).toBe(`# Written by sand ${VERSION} (control plane). Do not edit: sand writes this file again.`);
+  expect(text).toContain('      "gpt-6-luna":\n        contextWindow: 272000\n        maxContextWindow: 400000\n');
+  expect(text).toContain(`  no-such-provider:\n    baseUrl: "https://control.example/gateway"\n    apiKey: "sbt_x"\n    transport: pi-native\n    # No modelOverrides: the model catalog of sand ${VERSION} has no models for no-such-provider. OMP uses the context windows of its own catalog.\n`);
+  // No provider: still the empty map.
+  expect(ompModels("https://control.example", "sbt_x", [], {}, { by: "cli" })).toBe(`# Written by sand ${VERSION} (cli). Do not edit: sand writes this file again.\nproviders: {}\n`);
 });

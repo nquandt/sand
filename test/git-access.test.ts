@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { parseGitRepositories, type GitRepositories } from "@sand/repo-key/pattern";
 import { gitAccessCommand, parseGitAccess, type GitAccessClient } from "../src/cli/git-access.ts";
-import type { GitAccessRequestView, GitGrantView } from "../src/contract/repo-spec.ts";
+import type { GitAccessRequestView, GitFailureView, GitGrantView } from "../src/contract/repo-spec.ts";
 import {
   DENY_SILENCE_MS,
   GitAccessStore,
@@ -349,6 +349,10 @@ describe("the CLI", () => {
       id: GRANT, sandboxId: "sbx-1", repo: "github.com/contoso/tool", access: "read", via: "approval", grantedBy: A, requestId: ID,
       createdAt: "2026-12-08T10:00:00.000Z", expiresAt: "2027-01-07T10:00:00.000Z", revokedAt: null, endReason: null,
     };
+    const failure: GitFailureView = {
+      at: "2026-12-16T21:47:12.345Z", requestId: `git_${"a".repeat(32)}`, stage: "upstream", reason: "refused", status: 403, sandboxId: "sbx-1",
+      repository: "contoso/p/_git/app", refresh: "not_due", upstream: { status: 403, code: "TF401027", ids: { activityid: "id-1" } },
+    };
     const calls: string[] = [];
     const client: GitAccessClient = {
       async gitAccessRequests(status) {
@@ -366,6 +370,10 @@ describe("the CLI", () => {
       async revokeGitGrant(id) {
         calls.push(`revoke ${id}`);
         return { ...grant, revokedAt: "x", endReason: "revoked" };
+      },
+      async gitFailures(filter) {
+        calls.push(`failures ${JSON.stringify(filter)}`);
+        return [failure];
       },
     };
     const lines: string[] = [];
@@ -385,6 +393,16 @@ describe("the CLI", () => {
     await gitAccessCommand(client, "revoke", [GRANT], {}, out);
     expect(lines.pop()).toBe("Revoked read access to github.com/contoso/tool for the sandbox sbx-1. It applies at the next Git request.");
     await gitAccessCommand(client, "approvals", [], { all: true, json: true }, out);
-    expect(calls).toEqual(["requests open", `approve ${ID}`, `deny ${ID}`, "grants sbx-1", `revoke ${GRANT}`, "requests all"]);
+    await gitAccessCommand(client, "git-failures", [failure.requestId], {}, out);
+    expect(lines.pop()).toBe(
+      "TIME (UTC)           REQUEST                               SANDBOX  REPOSITORY          STAGE     REASON   REFRESH  GIT HOST\n" +
+      `2026-12-16 21:47:12  ${failure.requestId}  sbx-1    contoso/p/_git/app  upstream  refused  not_due  403 TF401027 activityid=id-1`,
+    );
+    await gitAccessCommand(client, "git-failures", ["sbx-1"], { all: true, json: true }, out);
+    expect(JSON.parse(lines.pop()!)).toEqual({ failures: [failure] });
+    expect(calls).toEqual([
+      "requests open", `approve ${ID}`, `deny ${ID}`, "grants sbx-1", `revoke ${GRANT}`, "requests all",
+      `failures {"request":"${failure.requestId}","all":false}`, 'failures {"sandbox":"sbx-1","all":true}',
+    ]);
   });
 });

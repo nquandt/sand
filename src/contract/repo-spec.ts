@@ -231,3 +231,19 @@ export interface GitGrantView {
   revokedAt: string | null;
   endReason: string | null;
 }
+
+/** A record `git.failed` (docs/git.md, "Failed Git requests"). */
+export interface GitFailureView {
+  at: string;
+  requestId: string;
+  stage: string;
+  reason: string;
+  status: number;
+  sandboxId?: string;
+  host?: string;
+  repository?: string;
+  operation?: string;
+  refresh?: string;
+  upstream?: { status: number; code?: string; ids: Record<string, string> };
+  [field: string]: unknown;
+}
