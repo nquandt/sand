@@ -39,7 +39,7 @@ test("search gives the topic and the line, with no case", () => {
 });
 
 test("each command in the help text has its own help with a docs pointer", () => {
-  const commands = new Set([...USAGE.matchAll(/^  sand ([a-z]+)/gm)].map((m) => m[1]!));
+  const commands = new Set([...USAGE.matchAll(/^  sand ([a-z][a-z-]*)/gm)].map((m) => m[1]!));
   expect(commands.has("docs")).toBe(true);
   for (const command of commands) {
     const text = commandHelp(USAGE, command)!;

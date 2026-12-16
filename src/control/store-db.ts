@@ -13,7 +13,7 @@ import type { Db, Statement } from "./sessions/db.ts";
 import {
   MAX_ACTIVITY_ROWS, SCHEMA_STATEMENTS, connectionGrantValues, toActivity, toAudit, toComputer, toConnectionGrant, toCredential,
   toSandbox, toServiceGrant, toToken, toUsageSum, usageSumSql,
-  type ActivityEntry, type ActivityInput, type AuditEntry, type ComputerRecord, type ComputerRow, type ConnectionGrant,
+  type ActivityEntry, type ActivityInput, type AuditEntry, type AuditFilter, auditFilterSql, type ComputerRecord, type ComputerRow, type ConnectionGrant,
   type ConnectionGrantRow, type Credential, type CredentialRow, type NewNotification, type NotificationAttempt,
   type NotificationKind, type NotificationOutboxEntry, type RulesRecord, type SandboxEntry, type SandboxRow, type SandboxToken,
   type ServiceGrantRecord, type ServiceGrantRow, type Store, type TokenRow, type UsageEntry, type UsageQuery, type UsageSum,
@@ -317,6 +317,12 @@ export class DbStore implements Store {
       "INSERT INTO audit (at, actor, action, detail, via) VALUES (?, ?, ?, ?, ?)",
       entry.at, entry.actor, entry.action, JSON.stringify(entry.detail), entry.via ?? null,
     );
+  }
+
+  async findAudit(filter: AuditFilter): Promise<AuditEntry[]> {
+    const { sql, args } = auditFilterSql(filter);
+    const rows = await this.db.all<{ at: string; actor: string; action: string; detail: string; via: string | null }>(sql, ...args);
+    return rows.map(toAudit);
   }
 
   async listAudit(limit: number): Promise<AuditEntry[]> {

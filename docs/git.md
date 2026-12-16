@@ -29,9 +29,50 @@ The proxy speaks only the Git smart HTTP protocol. It permits three operations f
 | `POST <repository>/git-upload-pack` | Clone and fetch. |
 | `POST <repository>/git-receive-pack` | Push. |
 
-All other paths give 404. Thus the sandbox cannot reach the API or the web pages of the Git host through the proxy. The proxy writes an audit record for each push, with the sandbox and the repository. A challenge of the Git host (401 or 403) goes to the sandbox as 403 with no detail of the token.
+All other paths give 404. Thus the sandbox cannot reach the API or the web pages of the Git host through the proxy. The proxy writes an audit record for each push, with the sandbox and the repository. A challenge of the Git host (401 or 403) goes to the sandbox as 403 with no detail of the token. The message names the status of the Git host, for example `(HTTP 401)` or `(HTTP 403, TF401027)`.
 
 One Git request can have a body of 64 MB at most. A push with more data must go in parts.
+
+Git sends a push larger than `http.postBuffer` (1 MiB by default) in chunks. Before that request, Git sends a probe: a `POST` to `git-receive-pack` with only a flush packet (`0000`). The probe changes no ref, thus the proxy sends it to the Git host with no guard and no push record. Before 0.44.0 the proxy refused the probe with 403, and Git showed `error: RPC failed; HTTP 403` for each push larger than 1 MiB.
+
+### Failed Git requests
+
+Each answer of the proxy has the header `x-sand-request-id` (`git_` and 32 hexadecimal characters). When a request fails after the proxy knows the sandbox, the proxy writes one audit record `git.failed`. A request with no sandbox token or a bad one (401) has no record.
+
+| Field | Value |
+|---|---|
+| `requestId` | The ID of the request, the same as the header. |
+| `stage` | Where the request stopped: `policy`, `credential`, `body`, `parse`, `guard` or `upstream`. |
+| `reason`, `status` | The error code and the HTTP status that the proxy gave. `unreadable_push`: the proxy could not read the ref updates of the push (stage `parse`). |
+| `userId`, `sandboxId`, `host`, `repository`, `operation`, `access` | Who sent the request, and to which repository. |
+| `refs` | The refs of a push, when the proxy could read them. |
+| `credential` | `login` (the login of the engineer), `installation` or `managed-identity`. |
+| `refresh` | The refresh of the login in this request: `not_due`, `refreshed`, `failed` (the provider did not answer; the old token stayed), `expired` (the engineer must log in again), `skipped` or `no_login`. |
+| `loginExpiresIn` | Seconds until the access token of the login ends, when the request used it. Below 0: the token had ended. |
+| `upstream` | The answer of the Git host, when the request got to it: `status`, the Azure DevOps error `code` (`TF...` or `VS...` from `x-tfs-serviceerror`), and its request IDs in `ids` (`activityid`, `x-vss-e2eid`, `x-tfs-session`, `x-github-request-id`, `x-ms-request-id`, `x-msedge-ref`). |
+
+The record has no token, no header value other than these IDs, and no body. The refusals of a policy keep their own records (`git.refused`, `git.push.refused`), and these records also have the `requestId`.
+
+Git shows the request ID:
+
+- A push that the proxy can read gets the report of `receive-pack`: Git shows `remote: sand: <message> (sand request git_...)` and `[remote rejected] <branch> (sand request git_...)`.
+- An error of `info/refs` goes to Git as text: Git shows it as `remote: ...`.
+- To another error of a `POST`, Git shows only `RPC failed; HTTP <status>`. Then run Git with `GIT_TRACE_CURL=1` to see the header `x-sand-request-id`, or find the record by the sandbox.
+
+To find a record:
+
+```sh
+sand git-failures git_<32 hexadecimal characters>    # one request
+sand git-failures <sandbox ID>                       # the newest failures of one sandbox
+sand git-failures --all <sandbox ID>                 # an admin: the records of all users
+```
+
+The API is `GET /v1/git-failures` (the records of the caller) and `GET /v1/admin/git-failures` (all users, an admin only), with the filters `request`, `sandbox`, `since` (an ISO time) and `limit` (1 to 500, default 50). The answer is `{ "failures": [...] }`, the newest first.
+
+How to read a record of the stage `upstream`:
+
+- `upstream.status` 401: the Git host refused the credential. Look at `refresh` and `loginExpiresIn`. `refresh: failed` with `loginExpiresIn` below 0 means that the refresh failed and the token had ended.
+- `upstream.status` 403: the Git host refused the operation. On Azure DevOps, `TF401027` is a missing Git permission (for example "Contribute" or "Create branch"). Give `upstream.ids.activityid` to the Azure DevOps administrator.
 
 ### Protected branches
 
@@ -43,7 +84,7 @@ The proxy refuses a push that changes a protected branch. The protected branches
 4. The proxy writes the audit record `git.push.refused` with the repository and the branches.
 5. Git in the sandbox shows `[remote rejected] main (protected branch: push another branch and open a pull request)`, and the line `remote: sand: ...` with the reason.
 
-An empty repository has no protected branch: the first push can make `main`. If the proxy cannot read the ref updates (for example a signed push), it refuses the push with 403.
+An empty repository has no protected branch: the first push can make `main`. If the proxy cannot read the ref updates (for example a signed push), it refuses the push with 403 and writes the record `git.failed` with the stage `parse` (see "Failed Git requests").
 
 This rule does not replace the branch protection of the Git host. It is the rule of sand for its agents. A person with a token outside sand is not in its scope.
 
