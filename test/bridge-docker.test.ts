@@ -115,8 +115,9 @@ describe.skipIf(!IMAGE && !REUSE)("sand-bridge in a docker sandbox", () => {
     const id = created.body.session.id as string;
 
     const started = await run("docker", "exec", container, "sand-bridge-start", id, "omp", "-", ...(MODEL ? ["--model", MODEL] : []));
-    expect(started.out).toBe("started");
-    expect((await run("docker", "exec", container, "sand-bridge-start", id, "omp", "-")).out).toBe("running");
+    // "starting": a program of the release downloads in the background, and the bridge connects after it.
+    expect(started.out).toMatch(/^start(ed|ing)$/);
+    expect((await run("docker", "exec", container, "sand-bridge-start", id, "omp", "-")).out).toMatch(/^(running|starting)$/);
 
     await until(async () => (await call("GET", `/v1/sessions/${id}`)).body.bridge === true, "the bridge connects", 60_000);
     // The real omp gives its native session after `ready`.

@@ -4,6 +4,10 @@
 # <folder>: "-" or no value: the work folder of sand-workdir.
 # The spool and the log are in /state/sand/bridge/<session id>, thus they stay after a stop or a move.
 # The token file (/state/home/.sand/token) must exist: "sand" writes it.
+# Output: "running" (a bridge runs), "started" (this call started it), or "starting" (a download of a program of the
+# release is necessary, or another call starts it: the bridge connects when it is ready). Thus a slow download never
+# makes the exec of the caller time out, and two calls never start two bridges.
+# SAND_BRIDGE_START_BACKGROUND=1 (internal): the detached second part, which holds the lock on fd 9.
 set -euo pipefail
 session="${1:?usage: sand-bridge-start <session id> [<harness> [<folder> [<harness arguments>...]]]}"
 harness="${2:-omp}"
@@ -15,9 +19,23 @@ if [[ ! "$session" =~ ^[A-Za-z0-9_-]{1,100}$ ]]; then
 fi
 state="/state/sand/bridge/$session"
 mkdir -p "$state"
-if pgrep -u "$(id -u)" -f -- "sand-bridge --session $session( |\$)" >/dev/null; then
-  echo "running"
-  exit 0
+bridge_runs() { pgrep -u "$(id -u)" -f -- "sand-bridge --session $session( |\$)" >/dev/null; }
+background="${SAND_BRIDGE_START_BACKGROUND:-}"
+if [ "$background" != "1" ]; then
+  if bridge_runs; then
+    echo "running"
+    exit 0
+  fi
+  # One start at a time for each session. A call that does not get the lock at once: another call starts the bridge.
+  exec 9>"$state/start.lock"
+  if ! flock --nonblock 9; then
+    echo "starting"
+    exit 0
+  fi
+  if bridge_runs; then
+    echo "running"
+    exit 0
+  fi
 fi
 # The variables of the sandbox and the work folder of the agent.
 . /usr/local/bin/sand-workdir
@@ -42,6 +60,23 @@ read_release() {
   release_cache=/state/sand/programs
   mkdir -p "$release_cache" 2>/dev/null && [ -w "$release_cache" ] || release_cache="$HOME/.sand/programs"
 }
+# have_program <kind> <version> <sha256> <file name> <program of the image>: print the path of a checked program that
+# is already here (the cache, or the image when its program has the same SHA-256), else fail. No download.
+have_program() {
+  local kind="$1" version="$2" sha="$3" name="$4" image="$5" file
+  [[ "$version" =~ ^[0-9A-Za-z.+-]{1,40}$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+  file="$release_cache/$kind-$version/$name"
+  if [ -x "$file" ] && echo "$sha  $file" | sha256sum --check --status; then
+    echo "$file"
+    return 0
+  fi
+  image="$(command -v "$image" 2>/dev/null)" || return 1
+  if [ -x "$image" ] && echo "$sha  $image" | sha256sum --check --status; then
+    echo "$image"
+    return 0
+  fi
+  return 1
+}
 # fetch_program <kind> <version> <sha256> <path of the download> <file name>: print the path of the checked program.
 fetch_program() {
   local kind="$1" version="$2" sha="$3" path="$4" name="$5" folder file tmp
@@ -64,24 +99,52 @@ fetch_program() {
   rm -f "$tmp"
   return 1
 }
-release_bridge() {
+bridge_usable() {
   local min image
   min="$(jq -r '.minImage // empty' <<<"$release_info")"
   [[ "$min" =~ ^[0-9]{1,6}$ ]] || return 1
   image="$(cat /etc/sand-image 2>/dev/null || echo 0)"
-  [[ "$image" =~ ^[0-9]+$ ]] && [ "$image" -ge "$min" ] || return 1
-  fetch_program bridge "$(jq -r '.version // empty' <<<"$release_info")" "$(jq -r '.sha256 // empty' <<<"$release_info")"     /bridge/v1/program/file sand-bridge
+  [[ "$image" =~ ^[0-9]+$ ]] && [ "$image" -ge "$min" ]
+}
+bridge_args() { jq -r '.version // empty' <<<"$release_info"; jq -r '.sha256 // empty' <<<"$release_info"; }
+omp_args() { jq -r '.omp.version // empty' <<<"$release_info"; jq -r '.omp.sha256 // empty' <<<"$release_info"; }
+# need_download: 0 when a program of the release is not here yet (a usable bridge, or an OMP of the release).
+need_download() {
+  local v
+  if bridge_usable; then
+    mapfile -t v < <(bridge_args)
+    have_program bridge "${v[0]:-}" "${v[1]:-}" sand-bridge sand-bridge >/dev/null || return 0
+  fi
+  mapfile -t v < <(omp_args)
+  if [ -n "${v[0]:-}" ]; then have_program omp "${v[0]}" "${v[1]:-}" omp omp >/dev/null || return 0; fi
+  return 1
+}
+release_bridge() {
+  local v
+  bridge_usable || return 1
+  mapfile -t v < <(bridge_args)
+  have_program bridge "${v[0]:-}" "${v[1]:-}" sand-bridge sand-bridge && return 0
+  fetch_program bridge "${v[0]:-}" "${v[1]:-}" /bridge/v1/program/file sand-bridge
 }
 release_omp() {
-  local file
-  file="$(fetch_program omp "$(jq -r '.omp.version // empty' <<<"$release_info")" "$(jq -r '.omp.sha256 // empty' <<<"$release_info")"     /bridge/v1/omp/file omp)" || return 1
+  local file v
+  mapfile -t v < <(omp_args)
+  file="$(have_program omp "${v[0]:-}" "${v[1]:-}" omp omp || fetch_program omp "${v[0]:-}" "${v[1]:-}" /bridge/v1/omp/file omp)" || return 1
   # The terminal of the agent (sand-harness-omp) uses the same OMP as the chat.
   ln -sfn "$file" "$release_cache/current-omp" 2>/dev/null || true
   echo "$file"
 }
 bridge_program=sand-bridge
 omp_program=""
-if read_release 2>>"$state/bridge.log"; then
+have_release=0
+read_release 2>>"$state/bridge.log" && have_release=1
+if [ "$background" != "1" ] && [ "$have_release" = "1" ] && need_download; then
+  # The download can take minutes (several sandboxes at once): it and the start run detached, with the lock (fd 9).
+  SAND_BRIDGE_START_BACKGROUND=1 setsid nohup "$0" "$session" "$harness" "$folder" "$@" >>"$state/bridge.log" 2>&1 </dev/null &
+  echo "starting"
+  exit 0
+fi
+if [ "$have_release" = "1" ]; then
   bridge_program="$(release_bridge 2>>"$state/bridge.log")" || bridge_program=sand-bridge
   omp_program="$(release_omp 2>>"$state/bridge.log")" || omp_program=""
 fi
@@ -96,7 +159,8 @@ if [ "$folder" != "-" ]; then cd "$folder"; fi
 # sand-link runs this script in a pseudo terminal. When the script stops, the kernel sends SIGHUP to its
 # process group, and the bridge can get it before setsid and nohup take effect. Thus ignore SIGHUP first.
 trap '' HUP
-setsid nohup "$bridge_program" --session "$session" --harness "$harness" --cwd "$PWD" -- "$@" >>"$state/bridge.log" 2>&1 </dev/null &
+# 9>&-: the bridge and its harness must not keep the start lock.
+setsid nohup "$bridge_program" --session "$session" --harness "$harness" --cwd "$PWD" -- "$@" >>"$state/bridge.log" 2>&1 </dev/null 9>&- &
 bridge=$!
 # A bridge that stops at once (for example no token) must not give "started".
 sleep 1

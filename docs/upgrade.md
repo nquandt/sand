@@ -112,7 +112,15 @@ CAUTION: Do not change the prefix in the profile. A prefix change makes a new Ke
 ## The base image of local Docker sandboxes (`sand image build`)
 
 A local Docker sandbox (`--backend docker`, the default of `sand new` on a computer) runs the image `sand-base:latest`.
-`sand image build` builds it. A cloud sandbox does not use this image: the deploy makes its disk image from the source
+
+From 0.42.0, `sand new` and `sand move` to Docker (with no `--image`) keep this image current. When `sand-base:latest`
+is missing, or its label `sand.image.version` is lower than the recipe of the CLI, they pull
+`ghcr.io/nquandt/sand-base:recipe-<recipe>` (the image that the deploy pushes, public) and tag it `sand-base:latest`.
+This occurs once for each recipe. A local image of the same recipe or a newer one stays. If the pull fails, the old
+local image stays (a warning); with no local image, the command fails. `SAND_BASE_IMAGE_REMOTE=<registry>/<repository>`
+pulls from another repository; an empty value turns the pull off (`src/cli/base-image.ts`).
+
+`sand image build` builds the image from the source. A cloud sandbox does not use this image: the deploy makes its disk image from the source
 (`--base-image` or `--base-image-if-needed`, section 4 of `docs/deploy-new-tenant.md`).
 
 `sand image build` needs a checkout of the repository: a built `sand` program has no `images/` folder. Run it from a
