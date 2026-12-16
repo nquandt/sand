@@ -14,7 +14,7 @@ test("SAND_MAX_CONTEXT_WINDOW: the default, a number, 400k, and no limit", () =>
   expect(() => parseMaxContextWindow("12")).toThrow(/SAND_MAX_CONTEXT_WINDOW/);
 });
 
-test("only the catalog models with a larger window get an override", async () => {
+test("each catalog model gets an override with a window of the limit or less", async () => {
   const overrides = await contextOverrides("anthropic", 400_000);
   expect(overrides.length).toBeGreaterThan(0);
   for (const model of overrides) {
@@ -22,6 +22,10 @@ test("only the catalog models with a larger window get an override", async () =>
     expect(model.maxContextWindow).toBe(400_000);
   }
   expect(overrides.some((model) => model.id === "claude-sonnet-5-5")).toBe(true);
+  // A model below the limit in this catalog gets an entry too: the OMP of the sandbox can give it a larger window.
+  const copilot = await contextOverrides("github-copilot", 400_000);
+  expect(copilot.find((model) => model.id === "gpt-6-luna")).toEqual({ id: "gpt-6-luna", contextWindow: 272_000, maxContextWindow: 400_000 });
+  expect(copilot.find((model) => model.id === "gpt-6-luna-1m")).toEqual({ id: "gpt-6-luna-1m", contextWindow: 400_000, maxContextWindow: 400_000 });
   expect(await contextOverrides("anthropic", null)).toEqual([]);
   expect(await contextOverrides("no-such-provider", 400_000)).toEqual([]);
 });
