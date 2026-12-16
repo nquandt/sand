@@ -4397,7 +4397,7 @@ export class ControlPlane {
     // Each step writes a row of the activity timeline (docs/research/notes-sandbox-activity-timeline.md, slice 1).
     await run.step("connect", async (log) => {
       log.line("Writing the sandbox token, the Git settings, and the model settings.");
-      await connectSandbox(
+      const link = await connectSandbox(
         {
           putFile: (_name, path, data, mode) => backend.putFile(placement, path, data, mode),
           getFile: (_name, path) => backend.getFile(placement, path),
@@ -4416,7 +4416,12 @@ export class ControlPlane {
           sandboxFeeds: () => this.sandboxFeeds(entry),
         },
         { id: entry.sandboxId, name: entry.name },
+        { writer: "control plane" },
       );
+      for (const [provider, problem] of Object.entries(link.contextProblems ?? {})) {
+        log.line(`No context window limit for ${provider}: ${problem}.`);
+        console.error(`sand: no context window limit for ${provider} in ${entry.sandboxId}: ${problem}`);
+      }
     });
     // The connect step only writes files through the API of the backend. The next steps need the network of the
     // sandbox: a fresh sandbox can run commands before it resolves names. Thus one bounded wait for the host of the
