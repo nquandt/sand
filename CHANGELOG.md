@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Web: the session list groups by repository without case (and without the scheme, a user part, an end slash or `.git`): the same Azure DevOps repository with two casings was two groups. The group shows the repository name, and the full URL on a small second line.
+
 - Test fix (no product change): "a file written again with the same size and file time names the new object" set the file time to the start of the test; when the setup took more than RACY_MS (3 s) on a slow runner, the cache trusted that time and the test failed (the 0.42.0 release run). The file time is now in the future, so it is never trusted. Proven: with a 3.5 s wait after the setup, the old test fails and the new one passes.
 
 ## 0.42.0

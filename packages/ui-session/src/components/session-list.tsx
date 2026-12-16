@@ -184,7 +184,12 @@ function Card({ g, open, locked, onToggle, mono, now, action, children }: { g: S
       {isUnnamedGroup(g.key, g.label)
         ? <span aria-hidden data-testid="group-tile-icon" className="flex size-5 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground"><FolderX className="size-3.5" /></span>
         : <span aria-hidden className={cn("flex size-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold text-white", TILE_COLORS[tileIndex(g.label)])}>{tileLetter(g.label)}</span>}
-      <span className={cn("min-w-0 truncate text-[13px] font-medium", mono && g.key !== NO_REPO && "font-mono")}>{g.label}</span>
+      {g.detail
+        ? <span className="flex min-w-0 flex-col">
+            <span className="truncate text-[13px] font-medium">{g.label}</span>
+            <span className="truncate font-mono text-[10px] text-muted-foreground" title={g.detail}>{g.detail}</span>
+          </span>
+        : <span className={cn("min-w-0 truncate text-[13px] font-medium", mono && g.key !== NO_REPO && "font-mono")}>{g.label}</span>}
       <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">{g.sessions.length > 0 ? relTime(latestAt(g.sessions), now) : ""}</span>
       <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
     </button>

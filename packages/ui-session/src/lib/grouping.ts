@@ -8,17 +8,40 @@ export const NO_REPO = "\u0000none";
 export interface SessionGroup {
   key: string;
   label: string;
+  /** Repo mode: the full repository URL under the short name. */
+  detail?: string;
   sessions: SessionSummary[];
   /** How many sessions in the group wait for the user. */
   waiting: number;
 }
 export interface Grouped { groups: SessionGroup[]; ended: SessionSummary[] }
 
-/** The key and label of a session in a mode (repo and project only). */
-export function groupKey(s: SessionSummary, by: "repo" | "project"): { key: string; label: string } {
+/**
+ * The group key of a repository. Hosts and Azure DevOps names do not use case, thus the same repository with another
+ * casing, with or without the scheme, a user part, an end slash or ".git" is one group.
+ */
+export function repoKey(repo: string): string {
+  return repo.trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .replace(/^[^@/]+@/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "")
+    .toLowerCase();
+}
+
+/** The short name of a repository: the last part of its path, without ".git". */
+export function repoName(repo: string): string {
+  const parts = repo.trim().replace(/\/+$/, "").replace(/\.git$/i, "").split(/[/:]/);
+  return parts[parts.length - 1] || repo;
+}
+
+/** The key and label of a session in a mode (repo and project only). Repo mode: the full URL is the detail. */
+export function groupKey(s: SessionSummary, by: "repo" | "project"): { key: string; label: string; detail?: string } {
   if (by === "project") return { key: s.project.id, label: s.project.name };
   const r = s.repos[0];
-  return r ? { key: r, label: r } : { key: NO_REPO, label: "No repository" };
+  if (!r) return { key: NO_REPO, label: "No repository" };
+  const label = repoName(r);
+  return { key: repoKey(r), label, ...(label !== r ? { detail: r } : {}) };
 }
 
 /**
@@ -30,9 +53,9 @@ export function groupSessions(list: SessionSummary[], by: "repo" | "project"): G
   const ended: SessionSummary[] = [];
   for (const s of list) {
     if (groupOf(s) === "ended") { ended.push(s); continue; }
-    const { key, label } = groupKey(s, by);
+    const { key, label, detail } = groupKey(s, by);
     let g = map.get(key);
-    if (!g) map.set(key, g = { key, label, sessions: [], waiting: 0 });
+    if (!g) map.set(key, g = { key, label, ...(detail ? { detail } : {}), sessions: [], waiting: 0 });
     g.sessions.push(s);
     if (groupOf(s) === "waiting") g.waiting++;
   }

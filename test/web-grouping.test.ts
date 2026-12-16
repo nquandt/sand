@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { extraRepos, groupSessions, NO_REPO } from "@sand/ui-session/lib/grouping.ts";
+import { extraRepos, groupSessions, NO_REPO, repoKey, repoName } from "@sand/ui-session/lib/grouping.ts";
 import type { SessionSummary } from "@sand/client-core/types.ts";
 
 let n = 0;
@@ -19,6 +19,22 @@ test("groups by the first repository, the newest group first, no repository last
   // A multi-repo session shows once, under its first repo.
   expect(groups.flatMap((g) => g.sessions).map((s) => s.id).sort()).toEqual(["x1", "x2", "x3"]);
   expect(extraRepos(mk({ repos: ["a", "b", "c"], updatedAt: 0 }))).toEqual(["b", "c"]);
+});
+
+test("one group for each repository, also with another casing; the label is the name, the detail the URL", () => {
+  const a = "dev.azure.com/ExampleOrg/Example/_git/condenser-web-pwa";
+  const { groups } = groupSessions([
+    mk({ id: "y1", repos: [a], updatedAt: 300 }),
+    mk({ id: "y2", repos: ["https://dev.azure.com/exampleorg/example/_git/Condenser-Web-PWA"], updatedAt: 200 }),
+    mk({ id: "y3", repos: ["github.com/o/r.git"], updatedAt: 100 }),
+  ], "repo");
+  expect(groups.map((g) => [g.label, g.detail, g.sessions.map((s) => s.id)])).toEqual([
+    ["condenser-web-pwa", a, ["y1", "y2"]],
+    ["r", "github.com/o/r.git", ["y3"]],
+  ]);
+  expect(repoKey("git@github.com:O/R.git/")).toBe("github.com:o/r");
+  expect(repoName("git@github.com:o/r.git")).toBe("r");
+  expect(repoName("r")).toBe("r");
 });
 
 test("waiting sessions come first in a group, and count", () => {
