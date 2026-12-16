@@ -5,6 +5,8 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Web: the session list groups by repository without case (and without the scheme, a user part, an end slash or `.git`): the same Azure DevOps repository with two casings was two groups. The group shows the repository name, and the full URL on a small second line.
+
 - Test fix (no product change): "a file written again with the same size and file time names the new object" set the file time to the start of the test; when the setup took more than RACY_MS (3 s) on a slow runner, the cache trusted that time and the test failed (the 0.42.0 release run). The file time is now in the future, so it is never trusted. Proven: with a 3.5 s wait after the setup, the old test fails and the new one passes.
 - Fix: SAND_MAX_CONTEXT_WINDOW did not cap github-copilot/gpt-6-luna. Sand wrote a `modelOverrides` entry only for the models above the limit in its own catalog (272,000 for gpt-6-luna), but the OMP of the sandbox (18.22.2) has its own catalog and gives 1,050,000 (the meter showed 1.1M). Now each catalog model gets an entry with the smaller of its window and the limit. Proven with the real OMP 18.22.2 (`get_state`): 1,050,000 before, 272,000 after. A sandbox gets the new `models.yml` at its next start.
 
