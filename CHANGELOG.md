@@ -5,6 +5,9 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+## 0.42.0
+
+- Upgrade: [docs/upgrades/0.42.0.md](docs/upgrades/0.42.0.md).
 - Fix (Docker sandboxes, the bridge start): each new sandbox downloaded the bridge and OMP of the release (about 400 MB) in the 30 s exec of `sand-bridge-start`. With several new sandboxes at once, the exec timed out, the CLI reported that the bridge did not start, and a prompt sent then stayed queued until the control plane interrupted it after 5 minutes (`bridge_lost`). Also, a second start during the download did not see the first, so two bridges could start. Now `sand-bridge-start` (images/base) uses a program of the image when its SHA-256 is the SHA-256 of the release (no download of OMP when the image is current), takes a lock for each session (`flock`; a second call answers `starting`), and when a download is necessary it runs the download and the start detached and answers `starting` at once; the bridge connects when it is ready. The CLI and the control plane accept `starting`. Measured in a Docker sandbox: 6 starts at once all answered in 220 ms or less, and one bridge started. Tests: `test/bridge-docker.test.ts` (with an image).
 - Fix (Docker sandboxes, the base image): a computer kept the `sand-base:latest` of the last `sand image build`, so local sandboxes ran an old recipe (for example 39, with an old bridge and OMP) while the cloud ran the current one. `sand new` and `sand move` to Docker, with no `--image`, now pull `ghcr.io/nquandt/sand-base:recipe-<recipe>` once when the local image is missing or older than the recipe of the CLI, and tag it `sand-base:latest`. `SAND_BASE_IMAGE_REMOTE` selects another repository; empty turns it off. Tests: `test/base-image.test.ts`.
 - Image recipe 46: the package `libatomic1` (a system library). Without it, `mise` cannot install Node in a sandbox, so a mise tool that needs Node (for example Playwright) fails.
