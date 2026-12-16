@@ -308,8 +308,10 @@ describe("Checkpointer", () => {
     // No repository: the test checks the files, and Git is not needed.
     const ws = folder();
     const file = join(ws, "scratch.md");
-    // One file time for both versions: a write within one tick of the clock of the kernel keeps it.
-    const tick = new Date();
+    // One file time for both versions: a write within one tick of the clock of the kernel keeps it. The time is not
+    // older than RACY_MS at either stat (here: in the future), as for two writes in one tick: the cache must not trust
+    // it, also when the setup below is slow (a time of "now" became trusted on a slow runner).
+    const tick = new Date(Date.now() + 10 * 60_000);
     writeFileSync(file, "notes-1\n");
     utimesSync(file, tick, tick);
     const api = await setup();
