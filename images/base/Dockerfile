@@ -91,6 +91,7 @@ RUN apt-get update \
         iptables \
         jq \
         less \
+        libatomic1 \
         libicu78 \
         libnss-myhostname \
         openssh-client \

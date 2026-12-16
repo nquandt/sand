@@ -164,7 +164,7 @@ A CLI that runs from a Git checkout is different: its `sand update` does `git fe
 
 ## Not built
 
-- A built program cannot build the base image for Docker (`sand image build` needs the repository). A registry must give the image.
+- A built program cannot build the base image for Docker (`sand image build` needs the repository). From 0.42.0, `sand new` pulls it from GHCR (docs/upgrade.md).
 - A package for `winget`, `brew`, or the software center of an organization.
 - An update of the loader. The loader is small and its job does not change, thus this can wait.
 - `sand-link` on the computer of the engineer. It is in preview and is not part of the release.

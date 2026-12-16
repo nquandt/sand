@@ -9,6 +9,7 @@ import { AzureBackend, DEFAULT_AZURE_IMAGE } from "../backends/azure.ts";
 import { ControlBackend, toInfo } from "../backends/control.ts";
 import { AZURE_RESOURCE } from "../backends/azure-api.ts";
 import { DockerBackend, PROXY_ADDRESS } from "../backends/docker.ts";
+import { ensureBaseImage } from "./base-image.ts";
 import { FakeBackend } from "../backends/fake.ts";
 import { ApiError, type PromptWaitAnswer } from "@sand/client-core/api.ts";
 import type { AgentRequest, OpenRequest, RequestDecision } from "@sand/client-core/types.ts";
@@ -808,6 +809,17 @@ export async function main(argv: string[]): Promise<number> {
   };
   const defaultImage = (backend: BackendKind) =>
     backend === "azure" ? (azureConfig?.image ?? DEFAULT_AZURE_IMAGE) : DEFAULT_IMAGE;
+  // A Docker sandbox with the default image gets the image of the current recipe, as the cloud does (src/cli/base-image.ts).
+  const currentBaseImage = async (backend: BackendKind, image: string | undefined) => {
+    if (backend !== "docker" || image !== undefined) return;
+    const docker = process.env.SAND_DOCKER ?? "docker";
+    const terminal = !values.json && process.stderr.isTTY === true;
+    await ensureBaseImage(async (args, showOutput) => {
+      const child = Bun.spawn([docker, ...args], { stdin: "ignore", stdout: showOutput ? "inherit" : "pipe", stderr: showOutput ? "inherit" : "pipe" });
+      const stdout = showOutput ? "" : await new Response(child.stdout as ReadableStream).text();
+      return { exitCode: await child.exited, stdout };
+    }, (text) => console.error(text), terminal);
+  };
   const show = (record: SandboxRecord) =>
     values.json ? printJson(record) : console.log(`${record.name}  ${record.state}  ${record.id}`);
   const terminalEnv = {
@@ -950,7 +962,10 @@ export async function main(argv: string[]): Promise<number> {
       warn("the proxy of the old placement keeps its rules; the control plane revokes their token at the next connection", error);
     }
   };
-  /** Start the chat bridge of a session in a sandbox (images/base/sand-bridge-start). It needs image recipe 7. */
+  /**
+   * Start the chat bridge of a session in a sandbox (images/base/sand-bridge-start). It needs image recipe 7.
+   * The answer: "running", "started", or "starting" (a download runs in the sandbox; the bridge connects after it).
+   */
   const startBridge = async (record: SandboxRecord, sessionId: string, harness: string, harnessArgs: string[] = []): Promise<string> => {
     const result = await engine.exec(record.id, { argv: ["sand-bridge-start", sessionId, harness, "-", ...harnessArgs], cwd: "/tmp", timeoutMs: 30_000 });
     if (result.exitCode !== 0) {
@@ -1589,6 +1604,7 @@ export async function main(argv: string[]): Promise<number> {
         const progress = (text: string) => {
           if (!values.json && process.stderr.isTTY === true) console.error(text);
         };
+        await currentBaseImage(backend, values.image);
         progress(`creating the sandbox ${newName} (${backend})...`);
         const record = await engine.create({
           name: newName,
@@ -2252,6 +2268,7 @@ export async function main(argv: string[]): Promise<number> {
         if (!values.json) console.error(`Saved at ${released.checkpoint.at}. Moving "${record.name}" from "${record.spec.backend}" to "${backend}"...`);
         let moved: SandboxRecord;
         try {
+          await currentBaseImage(backend, values.image);
           moved = await engine.move(record.id, { backend, image: values.image ?? defaultImage(backend), credentials, minImageVersion: RESTORE_IMAGE_VERSION });
         } catch (error) {
           await resume();
