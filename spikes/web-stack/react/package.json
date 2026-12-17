@@ -7,7 +7,7 @@
     "preview": "vite preview --port 4301"
   },
   "dependencies": {
-    "@pierre/diffs": "1.7.1",
+    "@pierre/diffs": "1.7.3",
     "@tanstack/react-virtual": "3.14.28",
     "react": "19.3.1",
     "react-dom": "19.3.1",
