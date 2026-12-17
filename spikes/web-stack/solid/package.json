@@ -7,7 +7,7 @@
     "preview": "vite preview --port 4302"
   },
   "dependencies": {
-    "@pierre/diffs": "1.7.1",
+    "@pierre/diffs": "1.7.3",
     "@solidjs/web": "2.0.5",
     "@tanstack/virtual-core": "3.19.13",
     "dompurify": "3.5.0",
