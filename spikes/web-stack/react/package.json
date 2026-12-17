@@ -14,7 +14,7 @@
     "streamdown": "2.8.1",
     "dompurify": "3.5.0",
     "marked": "18.3.0",
-    "remend": "1.5.1"
+    "remend": "1.5.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
