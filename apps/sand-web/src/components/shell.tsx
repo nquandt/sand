@@ -29,7 +29,8 @@ export function Shell() {
     <AppFrame
       appName="sand"
       logo={<Link to="/" className="flex items-center justify-center" aria-label="sand"><Logo className="size-7" /></Link>}
-      navigationItems={navigationItems}
+      // On a phone, a session has the whole height: its back button goes to the list.
+      navigationItems={!wide && sessionTabId ? [] : navigationItems}
       accountMenu={accountMenu}
       sidebar={withList ? <SessionListPane activeId={activeId} search={listSearch} wide /> : null}
       sidebarClassName="w-[380px] xl:w-[420px]"

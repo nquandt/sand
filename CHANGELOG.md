@@ -5,6 +5,11 @@ Add each change to `## Unreleased` in the same commit as the code. If the change
 
 ## Unreleased
 
+- Web, tool calls: a row now names the tool that the agent really called. omp calls some tools as devices (`write xd://<tool>` with the arguments as JSON) and the MCP gateway calls tools through `call_tool({ name, arguments })`; the omp converter now resolves both (`resolveTool`, `src/adapters/omp/convert.ts`), so the transcript shows for example `ado · get_build` with its arguments, not `write xd://mcp__default_call_tool`. `tool_search` shows as a search with its query. Stored transcripts get the same view in the page (`packages/ui-session/src/lib/tool-display.ts`). An approval still links to its call by the raw or the resolved name. Every tool row now opens to a card: the full tool name (with a copy button), the server, how it was called, the status, the intent, the path, and the arguments and result. The bridge has the converter, thus this is image recipe 48 (`docs/upgrades/unreleased.md`). Tests: `test/convert-omp.test.ts`, `packages/ui-session/test/tool-display.test.ts`.
+- Web, transcript density: the "More actions" menu of a session has Compact, Detailed (the default, as before) and Verbose. Compact folds each run of tool calls, thoughts and subagents between two messages into one line ("6 steps · edit, bash, get_build"), which opens to the steps. Verbose opens tool calls and thoughts. The choice is kept in the browser for all sessions (`sand.transcript.density`).
+- Web, composer: one row, a "+" button, the prompt and the send button. The model, the tool approvals, the thinking level, steer or queue, and the context use are in the menu of the "+" button. The prompt uses 16 px text on a phone, so Safari on iOS does not zoom in at a tap.
+- Web, phone: in a session the bottom navigation is hidden (the back button goes to the list), and the strip of open sessions shows only with two sessions or more.
+
 ## 0.44.0
 
 - Upgrade: [docs/upgrades/0.44.0.md](docs/upgrades/0.44.0.md).

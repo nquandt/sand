@@ -147,6 +147,8 @@ export function heartbeatTranscript(p: string): Item[] {
     { kind: "tool_call", id: id.next("tool"), name: "bash", status: "failed", error: "exit code 2", detail: { type: "shell", command: "bun run typecheck", cwd: "/workspace/sand", output: TSC_FAIL, exitCode: 2 } },
     { kind: "reasoning", id: id.next("reason"), text: "`opts.heartbeatMs ?? 15_000` is fine. The error is in line 31: `opts.after` can be undefined from the query string parser. I give it a default of 0 at the route." },
     { kind: "tool_call", id: id.next("tool"), name: "edit", status: "completed", detail: { type: "edit", path: "test/control/stream.test.ts", diff: DIFF_TEST } },
+    { kind: "tool_call", id: id.next("tool"), name: "mcp__default_call_tool", status: "completed", detail: { type: "other", input: { name: "ado__get_build", arguments: { project: "Platform", buildId: 438285 } }, output: "Build 438285 · succeeded · 14 changes" } },
+    { kind: "tool_call", id: id.next("tool"), name: "write", status: "completed", detail: { type: "write", path: "xd://mcp__default_tool_search" } },
     { kind: "tool_call", id: id.next("tool"), name: "mcp__github__search_issues", status: "completed", detail: { type: "other", title: "github: search issues", input: { repo: "sand", q: "heartbeat stream" }, output: { total: 1, items: [{ number: 214, title: "Session stream drops after 4 minutes on Azure", state: "open" }] } } },
     { kind: "compaction", id: id.next("compact"), status: "completed" },
     { kind: "user_message", id: id.next("user"), text: "Good. Also link issue #214 in the commit message." },

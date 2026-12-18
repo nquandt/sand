@@ -1,9 +1,9 @@
 // The transcript: a virtual list over the session store (from spikes/web-stack/react/src/main.tsx).
-import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDown, Ban, Bot, Brain, Check, ChevronRight, Circle, CircleCheck, CircleDot, FileDiff, FilePen, FileText, Globe, Layers,
-  CircleAlert, Info, ListTodo, Loader2, Search, SquareTerminal, Timer, Wrench, X,
+  CircleAlert, Footprints, Info, ListTodo, Loader2, Search, SquareTerminal, Timer, Wrench, X,
 } from "lucide-react";
 import { Markdown } from "../lib/markdown.tsx";
 import { CopyButton } from "./copy-button.tsx";
@@ -13,14 +13,17 @@ import { estimateHeight } from "../lib/estimate.ts";
 import type { Item, ToolDetail } from "@sand/client-core/types.ts";
 import { useTheme } from "../lib/theme.ts";
 import { cn } from "../lib/utils.ts";
+import { buildRows, useDensity, type Density, type RowSpec } from "../lib/density.ts";
+import { describeTool, toolSummary, type ToolView } from "../lib/tool-display.ts";
 
 const PatchDiff = lazy(() => import("@pierre/diffs/react").then((m) => ({ default: m.PatchDiff })));
 
 const StoreCtx = createContext<SessionStore>(null!);
 /** Opens a pane of the side panel by its ID. No value: the page has no side panel, and the transcript shows the full to-do list. */
 const OpenPaneCtx = createContext<((paneId: string) => void) | undefined>(undefined);
-/** Which tool calls are open. It stays when a row leaves the virtual window. */
-const openSet = new Set<string>();
+/** Which rows are open or closed, for each density. It stays when a row leaves the virtual window. */
+const openState: Record<Density, Map<string, boolean>> = { compact: new Map(), detailed: new Map(), verbose: new Map() };
+const DensityCtx = createContext<Density>("detailed");
 
 function useItem(store: SessionStore, id: string) {
   useSyncExternalStore((cb) => store.subscribeItem(id, cb), () => store.itemVersion(id));
@@ -29,16 +32,18 @@ function useItem(store: SessionStore, id: string) {
 
 export function Transcript({ store, focusId, className, onOpenPane, before }: { store: SessionStore; focusId?: string; className?: string; onOpenPane?: (paneId: string) => void; before?: ReactNode }) {
   const ids = useSyncExternalStore(store.subscribeList, () => store.ids);
+  const [density] = useDensity();
+  const specs = useMemo(() => buildRows(ids, (id) => store.items.get(id)?.kind, density), [ids, store, density]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef<ReturnType<typeof attachFollow>>(undefined);
   const [atBottom, setAtBottom] = useState(true);
   const [flashId, setFlashId] = useState<string>();
   const v = useVirtualizer({
-    count: ids.length,
+    count: specs.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (i) => estimateHeight(store.items.get(ids[i]!), Math.min(scrollRef.current?.clientWidth ?? 800, 820)),
-    getItemKey: (i) => ids[i]!,
+    estimateSize: (i) => specs[i]!.steps ? 36 : estimateHeight(store.items.get(specs[i]!.ids[0]!), Math.min(scrollRef.current?.clientWidth ?? 800, 820)),
+    getItemKey: (i) => specs[i]!.key,
     overscan: 6,
     paddingStart: 12,
     paddingEnd: 16,
@@ -56,12 +61,13 @@ export function Transcript({ store, focusId, className, onOpenPane, before }: { 
   // A link from the search: open the parents, scroll to the item, and flash it.
   useLayoutEffect(() => {
     if (!focusId) return;
-    const idx = store.indexOf(focusId);
+    const top = ids[store.indexOf(focusId)];
+    const idx = top === undefined ? -1 : specs.findIndex((r) => r.ids.includes(top));
     if (idx < 0) return;
-    for (const a of store.ancestors(focusId)) openSet.add(a);
+    for (const a of store.ancestors(focusId)) openState[density].set(a, true);
+    if (specs[idx]!.steps) openState[density].set(specs[idx]!.key, true);
     if (followRef.current) followRef.current.state.following = false;
-    const top = ids[idx]!;
-    setFlashId(top);
+    setFlashId(specs[idx]!.key);
     const go = () => v.scrollToIndex(idx, { align: "center" });
     go();
     const t1 = setTimeout(go, 80), t2 = setTimeout(go, 300), t3 = setTimeout(() => setFlashId(undefined), 2600);
@@ -72,6 +78,7 @@ export function Transcript({ store, focusId, className, onOpenPane, before }: { 
   const rows = v.getVirtualItems();
   return (
     <StoreCtx.Provider value={store}>
+      <DensityCtx.Provider value={density}>
       <OpenPaneCtx.Provider value={onOpenPane}>
       <div className={cn("relative flex min-h-0 flex-1 flex-col", className)}>
         {before}
@@ -79,21 +86,24 @@ export function Transcript({ store, focusId, className, onOpenPane, before }: { 
           <div ref={contentRef} style={{ height: v.getTotalSize(), position: "relative" }}>
             <div style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${rows[0]?.start ?? 0}px)` }}>
               {rows.map((r) => (
-                <div key={r.key} data-index={r.index} data-id={ids[r.index]} ref={v.measureElement} className="mx-auto max-w-[820px] px-3 py-1 sm:px-5">
-                  <div className={cn(flashId === ids[r.index] && "flash")}><Row id={ids[r.index]!} /></div>
+                <div key={r.key} data-index={r.index} data-id={specs[r.index]!.ids[0]} ref={v.measureElement} className="mx-auto max-w-[820px] px-3 py-1 sm:px-5">
+                  <div className={cn(flashId === specs[r.index]!.key && "flash")}>
+                    {specs[r.index]!.steps ? <Steps spec={specs[r.index]!} /> : <Row id={specs[r.index]!.ids[0]!} />}
+                  </div>
                 </div>
               ))}
             </div>
           </div>
         </div>
         {!atBottom && (
-          <button onClick={() => { if (followRef.current) { followRef.current.state.following = true; followRef.current.pin(); } v.scrollToIndex(ids.length - 1, { align: "end" }); }}
+          <button onClick={() => { if (followRef.current) { followRef.current.state.following = true; followRef.current.pin(); } v.scrollToIndex(specs.length - 1, { align: "end" }); }}
             className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-card px-3 py-1 text-xs shadow-md hover:bg-accent">
             <ArrowDown className="size-3.5" /> Latest
           </button>
         )}
       </div>
       </OpenPaneCtx.Provider>
+      </DensityCtx.Provider>
     </StoreCtx.Provider>
   );
 }
@@ -164,10 +174,48 @@ export function AssistantMessage({ text, draft }: { text: string; draft: boolean
   );
 }
 
-function useOpen(id: string, initial = false) {
-  const [open, setOpen] = useState(openSet.has(id) || initial);
-  const toggle = () => { if (open) openSet.delete(id); else openSet.add(id); setOpen(!open); };
+/** Whether a row is open: what the person chose in this density, else open in verbose mode only. */
+function useOpen(id: string) {
+  const density = useContext(DensityCtx);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const open = openState[density].get(id) ?? density === "verbose";
+  const toggle = () => { openState[density].set(id, !open); rerender(); };
   return [open, toggle] as const;
+}
+
+/** Compact mode: a run of tool calls, thoughts and subagents in one line, which opens to the steps in detailed form. */
+function Steps({ spec }: { spec: RowSpec }) {
+  const store = useContext(StoreCtx);
+  const ids = spec.ids;
+  useSyncExternalStore(
+    (cb) => { const offs = ids.map((id) => store.subscribeItem(id, cb)); return () => offs.forEach((off) => off()); },
+    () => ids.map((id) => store.itemVersion(id)).join(","),
+  );
+  const [open, toggle] = useOpen(spec.key);
+  const items = ids.map((id) => store.items.get(id)).filter((it): it is Item => !!it);
+  const status = items.some((it) => "status" in it && it.status === "running") ? "running"
+    : items.some((it) => "status" in it && it.status === "failed") ? "failed" : "completed";
+  const calls = items.filter((it) => it.kind === "tool_call" || it.kind === "subagent");
+  const names = [...new Set(calls.map((it) => it.kind === "tool_call" ? describeTool(it.name, it.detail).tool : "subagent"))];
+  const last = calls.at(-1);
+  const now = status === "running" && last?.kind === "tool_call" ? toolSummary(describeTool(last.name, last.detail)) : undefined;
+  const thoughts = items.length - calls.length;
+  const count = calls.length > 0 ? `${calls.length} ${calls.length === 1 ? "step" : "steps"}` : `${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`;
+  return (
+    <div className="py-0.5">
+      <button onClick={toggle} aria-expanded={open} data-tool-toggle className="flex w-full min-w-0 items-center gap-1.5 rounded px-1 py-1 text-left text-xs text-muted-foreground hover:bg-accent">
+        <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+        {status === "running" ? <StatusIcon status="running" /> : status === "failed" ? <StatusIcon status="failed" /> : <Footprints className="size-3.5 shrink-0" />}
+        <span className="shrink-0 font-medium text-foreground">{count}</span>
+        <span className="min-w-0 truncate font-mono opacity-80">{now ?? names.join(", ")}</span>
+      </button>
+      {open && (
+        <div className="mt-1 ml-[9px] space-y-1.5 border-l-2 border-border pl-2.5">
+          {ids.map((id) => <Child key={id} id={id} />)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function Reasoning({ id }: { id: string }) {
@@ -207,15 +255,6 @@ function toolIcon(d: ToolDetail) {
     default: return Wrench;
   }
 }
-function toolLabel(name: string, d: ToolDetail) {
-  switch (d.type) {
-    case "shell": return d.command;
-    case "search": return d.query;
-    case "fetch": return d.url;
-    case "other": return d.title ?? name;
-    default: return d.path;
-  }
-}
 function diffStat(diff?: string) {
   if (!diff) return undefined;
   let add = 0, del = 0;
@@ -234,35 +273,73 @@ function ToolCall({ item, nested }: { item: Extract<Item, { kind: "tool_call" }>
   const sub = kids.map((k) => store.items.get(k)).find((x) => x?.kind === "subagent");
   // A tool call that started a subagent shows as the subagent.
   if (sub && sub.kind === "subagent") return <Subagent item={sub} tool={item} nested={nested} />;
-  const Icon = toolIcon(d);
+  const view = describeTool(item.name, d);
+  const Icon = toolIcon(view.detail);
   const stat = d.type === "edit" ? diffStat(d.diff) : undefined;
-  const hasBody = d.type === "shell" || d.type === "edit" || d.type === "other" || d.type === "search" || d.type === "fetch" || !!item.error || kids.length > 0;
+  const summary = toolSummary(view);
   return (
     <div className={cn("rounded-md border border-border bg-card", item.status === "failed" && "border-danger/40")}>
-      <button onClick={toggle} aria-expanded={open} disabled={!hasBody} data-tool-toggle
-        className="flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent">
+      <button onClick={toggle} aria-expanded={open} data-tool-toggle title={view.fullName}
+        className="flex min-h-9 w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-accent">
         <StatusIcon status={item.status} />
         <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 font-mono font-semibold">{item.name}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{toolLabel(item.name, d)}</span>
+        <span className="max-w-[55%] shrink-0 truncate font-mono font-semibold">
+          {view.server && <span className="font-normal text-muted-foreground">{view.server} · </span>}{view.tool}
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{summary}</span>
         {stat && <span className="shrink-0 font-mono text-[11px]"><span className="text-ok">+{stat.add}</span> <span className="text-danger">−{stat.del}</span></span>}
         {d.type === "shell" && d.exitCode !== undefined && d.exitCode !== 0 && <span className="shrink-0 font-mono text-[11px] text-danger">exit {d.exitCode}</span>}
         {d.type === "search" && d.resultCount !== undefined && <span className="shrink-0 text-[11px] text-muted-foreground">{d.resultCount} hits</span>}
-        {hasBody && <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />}
+        <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
       </button>
       {item.status === "running" && d.type === "shell" && !open && d.output && (
         <pre className="max-h-[4.5em] overflow-hidden border-t border-border px-2.5 py-1 font-mono text-[11px] leading-[1.5em] whitespace-pre-wrap text-muted-foreground">{d.output.split("\n").slice(-3).join("\n")}</pre>
       )}
-      {open && <div className="border-t border-border" data-tool-body><ToolBody item={item} kids={kids} /></div>}
+      {open && <div className="border-t border-border" data-tool-body><ToolBody item={item} view={view} kids={kids} /></div>}
     </div>
   );
 }
 
-function ToolBody({ item, kids }: { item: Extract<Item, { kind: "tool_call" }>; kids: string[] }) {
-  const d = item.detail;
+const STATUS_TEXT = { running: "Running", completed: "Completed", failed: "Failed", canceled: "Canceled" } as const;
+
+/** The card of a tool call: what was called, how, and with what. */
+function ToolMeta({ item, view }: { item: Extract<Item, { kind: "tool_call" }>; view: ToolView }) {
+  const d = view.detail;
+  const target = d.type === "read" || d.type === "write" || d.type === "edit" ? d.path : undefined;
+  const intent = d.type === "other" ? d.title : undefined;
+  return (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 px-1 text-[11.5px]">
+      <dt className="text-muted-foreground">Tool</dt>
+      <dd className="flex min-w-0 items-center gap-1 font-mono"><span className="min-w-0 break-all">{view.fullName}</span><CopyButton text={view.fullName} label="Copy the tool name" /></dd>
+      {view.server && <><dt className="text-muted-foreground">Server</dt><dd className="font-mono">{view.server}</dd></>}
+      {view.via && <><dt className="text-muted-foreground">Called through</dt><dd>{view.via === "gateway" ? `the MCP gateway (${item.name === view.fullName ? "call_tool" : item.name})` : `an omp device (write xd://${view.fullName})`}</dd></>}
+      <dt className="text-muted-foreground">Status</dt><dd>{STATUS_TEXT[item.status]}</dd>
+      {intent && <><dt className="text-muted-foreground">Intent</dt><dd>{intent}</dd></>}
+      {target && <><dt className="text-muted-foreground">Path</dt><dd className="font-mono break-all">{target}</dd></>}
+    </dl>
+  );
+}
+
+function Json({ label, value }: { label: string; value: unknown }) {
+  if (value === undefined) return null;
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  if (!text || text === "{}") return null;
+  return (
+    <div className="overflow-hidden rounded border border-border bg-code">
+      <div className="flex items-center justify-between border-b border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+        <span>{label}</span><CopyButton text={text} label={`Copy the ${label.toLowerCase()}`} />
+      </div>
+      <pre className="scrollbar-thin max-h-80 overflow-auto px-2 py-1.5 font-mono text-[11.5px] leading-[1.45] whitespace-pre-wrap break-words">{text}</pre>
+    </div>
+  );
+}
+
+function ToolBody({ item, view, kids }: { item: Extract<Item, { kind: "tool_call" }>; view: ToolView; kids: string[] }) {
+  const d = view.detail;
   const { resolved } = useTheme();
   return (
     <div className="space-y-2 p-2">
+      <ToolMeta item={item} view={view} />
       {item.error && <div className="rounded bg-danger-bg px-2 py-1 text-xs text-danger">{item.error}</div>}
       {d.type === "shell" && (
         <div className="overflow-hidden rounded border border-border bg-code">
@@ -282,9 +359,7 @@ function ToolBody({ item, kids }: { item: Extract<Item, { kind: "tool_call" }>; 
       )}
       {d.type === "search" && <div className="px-1 text-xs text-muted-foreground">{d.resultCount ?? 0} matches for <code className="font-mono">{d.query}</code>. The full list loads on demand (mock).</div>}
       {d.type === "fetch" && <a href={d.url} target="_blank" rel="noreferrer" className="block truncate px-1 text-xs text-info underline">{d.url}</a>}
-      {d.type === "other" && (
-        <pre className="scrollbar-thin max-h-80 overflow-auto rounded border border-border bg-code p-2 font-mono text-[11.5px]">{JSON.stringify({ input: d.input, output: d.output }, null, 2)}</pre>
-      )}
+      {d.type === "other" && <><Json label="Arguments" value={d.input} /><Json label="Result" value={d.output} /></>}
       {kids.length > 0 && <div className="space-y-1.5">{kids.map((k) => <Child key={k} id={k} />)}</div>}
     </div>
   );

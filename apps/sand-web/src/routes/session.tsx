@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { Archive, ArchiveRestore, ArrowRightLeft, CircleStop, Cloud, Container, Ellipsis, Info, Pause, PanelRight, PanelRightClose, Play, RotateCcw, SquareTerminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowRightLeft, Check, CircleStop, Cloud, Container, Ellipsis, Info, Pause, PanelRight, PanelRightClose, Play, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { api } from "@/api.ts";
 import type { Backend, SessionSnapshot } from "@sand/client-core/types.ts";
 import { useNow } from "@sand/ui-session/lib/hooks.ts";
@@ -17,7 +17,8 @@ import { PageHeader } from "@/components/shell.tsx";
 import { BackendLabel, StatusBadge } from "@sand/ui-session/components/status.tsx";
 import { EmptyState, ErrorState, LoadingState } from "@sand/ui-session/components/app-state.tsx";
 import { Button } from "@sand/ui-session/components/ui/button.tsx";
-import { Menu, MenuItem } from "@sand/ui-session/components/ui/menu.tsx";
+import { Menu, MenuItem, MenuLabel } from "@sand/ui-session/components/ui/menu.tsx";
+import { DENSITIES, useDensity } from "@sand/ui-session/lib/density.ts";
 import { Sheet } from "@sand/ui-session/components/ui/sheet.tsx";
 import { PanelSheet, SidePanel, usePaneSnapshot, PANES } from "@sand/ui-session/components/panel.tsx";
 import { usageRows } from "@sand/client-core/usage.ts";
@@ -114,6 +115,7 @@ function SessionView({ snap, focusId, onResync, embedded = false }: { snap: Sess
   const run = (action: SessionCommand) => command.mutate({ id, ...action });
   const [moveOpen, setMoveOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [density, setDensity] = useDensity();
   const s = store.session;
   const caps = new Set(s.capabilities);
   const ended = s.status === "archived";
@@ -156,13 +158,22 @@ function SessionView({ snap, focusId, onResync, embedded = false }: { snap: Sess
           {panelShown && wide ? <PanelRightClose /> : <PanelRight />}
         </Button>
       )}
-      <Menu trigger={({ toggle }) => <Button variant="ghost" size="icon" aria-label="More actions" onClick={toggle}><Ellipsis /></Button>}>
+      <Menu className="w-72 max-w-[calc(100vw-1rem)]" trigger={({ toggle }) => <Button variant="ghost" size="icon" aria-label="More actions" onClick={toggle}><Ellipsis /></Button>}>
         {(close) => (
           <>
             {!wide && canPause && <MenuItem onClick={() => { close(); run({ action: "pause" }); }}><Pause />Pause</MenuItem>}
             {!wide && canMove && <MenuItem onClick={() => { close(); setMoveOpen(true); }}><ArrowRightLeft />Move to another backend</MenuItem>}
             {!ended && s.sandboxId && <MenuItem onClick={() => { close(); void navigate({ to: "/s/$id/terminal", params: { id }, search: { command: "shell" } }); }}><SquareTerminal />Open a shell on the sandbox</MenuItem>}
             <MenuItem onClick={() => { close(); setInfoOpen(true); }}><Info />Details and usage</MenuItem>
+            <div className="my-1 h-px bg-border" />
+            <MenuLabel>Transcript</MenuLabel>
+            {DENSITIES.map((d) => (
+              <MenuItem key={d.value} onClick={() => { close(); setDensity(d.value); }}>
+                <Check className={cn(density !== d.value && "invisible")} />
+                <span className="flex min-w-0 flex-col"><span>{d.label}</span><span className="text-[11px] text-muted-foreground">{d.hint}</span></span>
+              </MenuItem>
+            ))}
+            <div className="my-1 h-px bg-border" />
             <MenuItem onClick={() => { close(); archive.mutate({ id, archived: !ended }, { onError: (e) => window.alert(e.message) }); }}>{ended ? <ArchiveRestore /> : <Archive />}{ended ? "Restore" : "Archive"}</MenuItem>
           </>
         )}

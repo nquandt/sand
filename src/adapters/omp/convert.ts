@@ -177,6 +177,36 @@ function editPath(input: unknown): string | undefined {
   return /^\[([^\]#]+)#[0-9A-Fa-f]+\]/m.exec(input)?.[1];
 }
 
+function parseObject(text: unknown): Json | undefined {
+  if (typeof text !== "string") return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * The tool that a call really runs. omp mounts some tools as devices: `write xd://<tool>` with the arguments as JSON
+ * content calls `<tool>`. An MCP gateway gives the meta-tool `call_tool({ name, arguments })`, which calls `name`.
+ * The transcript shows the real tool, not `write` or `call_tool`. The intent (`i`) of a device payload is the intent.
+ */
+export function resolveTool(name: string, args: Json, intent?: string): { name: string; args: Json; intent?: string } {
+  let tool = name, input = args, why = intent;
+  const device = tool === "write" && typeof input.path === "string" ? /^xd:\/\/([^/?#\s]+)\/?$/.exec(input.path)?.[1] : undefined;
+  if (device) {
+    const payload = parseObject(input.content);
+    tool = device;
+    input = payload ? { ...payload } : {};
+    if (typeof input.i === "string") { why ??= input.i; delete input.i; }
+  }
+  if (/(^|_)call_tool$/.test(tool) && typeof input.name === "string" && input.name && !/(^|_)call_tool$/.test(input.name)) {
+    const inner = input.arguments;
+    tool = input.name;
+    input = inner && typeof inner === "object" && !Array.isArray(inner) ? inner as Json : {};
+  }
+  return { name: tool, args: input, ...(why ? { intent: why } : {}) };
+}
+
 /** Make the `ToolDetail` of a tool call from its name, its arguments, and (when it ended) its result. */
 export function toolDetail(name: string, args: Json, intent: string | undefined, result?: Json): ToolDetail {
   const details: Json = result?.details ?? {};
@@ -211,6 +241,8 @@ export function toolDetail(name: string, args: Json, intent: string | undefined,
     case "web_search":
       return { type: "search", query: String(args.query ?? "") };
     default: {
+      // The search of an MCP gateway (`tool_search`, `mcp__<server>__tool_search`) finds the other tools.
+      if (/(^|_)tool_search$/.test(name) && typeof args.query === "string") return { type: "search", query: args.query };
       const detail: ToolDetail = { type: "other", input: args };
       if (intent) detail.title = intent;
       if (output !== undefined) detail.output = output;
@@ -221,6 +253,8 @@ export function toolDetail(name: string, args: Json, intent: string | undefined,
 
 interface ToolState {
   item: ToolCallItem;
+  /** The name that omp gave (`write` for a device call); `item.name` is the resolved tool. */
+  raw: string;
   args: Json;
   intent?: string;
   open: boolean;
@@ -885,35 +919,37 @@ export class OmpRpcUiConverter {
   private toolAnnounced(call: Json, sub: string | null): void {
     const id = String(call.id);
     if (this.tools.has(id)) return;
-    const args: Json = { ...(call.arguments ?? {}) };
-    const intent = typeof args.i === "string" ? args.i : call.intent;
-    delete args.i;
+    const raw: Json = { ...(call.arguments ?? {}) };
+    const said = typeof raw.i === "string" ? raw.i : call.intent;
+    delete raw.i;
+    const { name, args, intent } = resolveTool(String(call.name), raw, said);
     const item: ToolCallItem = {
-      kind: "tool_call", id, name: String(call.name), status: "running", detail: toolDetail(String(call.name), args, intent),
+      kind: "tool_call", id, name, status: "running", detail: toolDetail(name, args, intent),
       ...(sub ? { parentItemId: sub } : {}),
     };
-    this.tools.set(id, { item, args, intent, open: true, order: ++this.order });
+    this.tools.set(id, { item, raw: String(call.name), args, intent, open: true, order: ++this.order });
     this.upsert(item);
   }
 
   private toolStart(m: Json, sub: string | null): void {
     const id = String(m.toolCallId);
-    const args: Json = m.args ?? {};
+    const { name, args, intent } = resolveTool(String(m.toolName), m.args ?? {}, m.intent);
     const state = this.tools.get(id);
     const item: ToolCallItem = {
-      kind: "tool_call", id, name: String(m.toolName), status: "running", detail: toolDetail(String(m.toolName), args, m.intent),
+      kind: "tool_call", id, name, status: "running", detail: toolDetail(name, args, intent),
       ...(sub ? { parentItemId: sub } : {}),
     };
-    this.tools.set(id, { item, args, intent: m.intent, open: true, order: ++this.order });
+    this.tools.set(id, { item, raw: String(m.toolName), args, intent, open: true, order: ++this.order });
     if (state && JSON.stringify(state.item) === JSON.stringify(item)) return;
     this.upsert(item);
   }
 
   private toolEnd(m: Json, sub: string | null): void {
     const id = String(m.toolCallId);
-    const name = String(m.toolName);
     const state = this.tools.get(id);
-    const args = state?.args ?? {};
+    // The state has the resolved tool (a device or gateway call); without it, resolve the name alone.
+    const name = state?.item.name ?? resolveTool(String(m.toolName), m.args ?? {}).name;
+    const args = state?.args ?? resolveTool(String(m.toolName), m.args ?? {}).args;
     const result: Json = m.result ?? {};
     const isError = m.isError === true;
     let status: RunStatus = "completed";
@@ -923,7 +959,7 @@ export class OmpRpcUiConverter {
       ...(isError ? { error: textOf(result.content) || "The tool call failed." } : {}),
       ...(sub ? { parentItemId: sub } : {}),
     };
-    this.tools.set(id, { item, args, intent: state?.intent, open: false, order: state?.order ?? ++this.order });
+    this.tools.set(id, { item, raw: state?.raw ?? String(m.toolName), args, intent: state?.intent, open: false, order: state?.order ?? ++this.order });
     this.upsert(item);
     const details: Json = result.details ?? {};
     if (name === "todo" && Array.isArray(details.phases)) this.todo(details.phases);
@@ -992,7 +1028,7 @@ export class OmpRpcUiConverter {
   private toolForApproval(toolName: string | undefined, text = ""): string | undefined {
     const linked = new Set([...this.requests.values()].map((r) => r.request.toolCallItemId).filter(Boolean));
     const candidates = [...this.tools.values()]
-      .filter((t) => t.open && !linked.has(t.item.id) && (toolName === undefined || t.item.name === toolName))
+      .filter((t) => t.open && !linked.has(t.item.id) && (toolName === undefined || t.item.name === toolName || t.raw === toolName))
       .sort((a, b) => a.order - b.order);
     const detail = text.split("\n").slice(1).join("\n");
     if (detail && candidates.length > 1) {
@@ -1083,7 +1119,7 @@ export class OmpRpcUiConverter {
   }
 
   private openToolNamed(name: string): string | undefined {
-    return [...this.tools.values()].filter((t) => t.open && t.item.name === name).sort((a, b) => b.order - a.order)[0]?.item.id;
+    return [...this.tools.values()].filter((t) => t.open && (t.item.name === name || t.raw === name)).sort((a, b) => b.order - a.order)[0]?.item.id;
   }
 }
 

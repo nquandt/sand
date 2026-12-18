@@ -83,6 +83,8 @@ export function WorkspaceTabs({ currentId }: { currentId: string }) {
     }
   };
 
+  // On a phone, one tab is the page itself: the strip only takes the room of the transcript.
+  if (!wide && tabs.length <= 1) return null;
   return (
     <nav className="flex h-10 shrink-0 items-stretch gap-1 overflow-x-auto border-b border-border bg-muted/30 px-2 scrollbar-thin" aria-label="Open sessions">
       {tabs.map((id) => {

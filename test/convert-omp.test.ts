@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { AdapterEvent, type Item } from "../src/contract/session.ts";
-import { OMP_CAPABILITIES, OmpRpcUiConverter, ompReplyForDecision } from "../src/adapters/omp/convert.ts";
+import { OMP_CAPABILITIES, OmpRpcUiConverter, ompReplyForDecision, resolveTool } from "../src/adapters/omp/convert.ts";
 import { FIXTURE, RECORDING, convertRecording, fixtureText } from "../scripts/make-fixture-omp.ts";
 
 type Line =
@@ -188,6 +188,26 @@ describe("OMP rpc-ui fixture", () => {
 });
 
 describe("OmpRpcUiConverter without the fixture", () => {
+  test("a device write (xd://) and a gateway call_tool show the tool that they really call", () => {
+    expect(resolveTool("write", { path: "xd://lsp", content: JSON.stringify({ action: "hover", i: "Checking a type" }) }))
+      .toEqual({ name: "lsp", args: { action: "hover" }, intent: "Checking a type" });
+    const gateway = { path: "xd://mcp__default_call_tool", content: JSON.stringify({ name: "github__get_pull_request", arguments: { number: 7 } }) };
+    expect(resolveTool("write", gateway)).toEqual({ name: "github__get_pull_request", args: { number: 7 } });
+    expect(resolveTool("mcp__gw__call_tool", { name: "ado__list_builds", arguments: { top: 5 } })).toEqual({ name: "ado__list_builds", args: { top: 5 } });
+    // A plain file, a payload that is not JSON, and a call_tool that names no tool stay as they are.
+    expect(resolveTool("write", { path: "notes.txt", content: "hi" })).toEqual({ name: "write", args: { path: "notes.txt", content: "hi" } });
+    expect(resolveTool("write", { path: "xd://todo", content: "not json" })).toEqual({ name: "todo", args: {} });
+    expect(resolveTool("call_tool", { arguments: {} })).toEqual({ name: "call_tool", args: { arguments: {} } });
+
+    const c = new OmpRpcUiConverter();
+    c.push({ type: "agent_start" });
+    const start = c.push({ type: "tool_execution_start", toolCallId: "t1", toolName: "write", args: gateway });
+    expect(start).toContainEqual(expect.objectContaining({ item: expect.objectContaining({ name: "github__get_pull_request", detail: { type: "other", input: { number: 7 } } }) }));
+    const end = c.push({ type: "tool_execution_end", toolCallId: "t1", toolName: "write", result: { content: [{ type: "text", text: "PR #7" }] } });
+    expect(end).toContainEqual(expect.objectContaining({ item: expect.objectContaining({ name: "github__get_pull_request", status: "completed", detail: { type: "other", input: { number: 7 }, output: "PR #7" } }) }));
+    const search = c.push({ type: "tool_execution_start", toolCallId: "t2", toolName: "mcp__default_tool_search", args: { query: "azure pipelines" } });
+    expect(search).toContainEqual(expect.objectContaining({ item: expect.objectContaining({ detail: { type: "search", query: "azure pipelines" } }) }));
+  });
   test("cancel closes the matching ask request and ignores an unknown target", () => {
     const c = new OmpRpcUiConverter();
     c.push({ type: "agent_start" });
