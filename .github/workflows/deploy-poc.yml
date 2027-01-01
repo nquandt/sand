@@ -279,7 +279,7 @@ jobs:
       # The Azure CLI is on the ubuntu-24.04 image.
       - run: az version -o tsv --query '"azure-cli"'
 
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
@@ -345,7 +345,7 @@ jobs:
 
       # Optional (platform ADR 0009): tell the platform dashboard about this deploy. It never fails the deploy.
       # A new login first: the deploy can take longer than the federated token lives (a new disk image: 25 minutes).
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         if: vars.PLATFORM_DASHBOARD_URL != ''
         continue-on-error: true
         with:
